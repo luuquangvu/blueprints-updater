@@ -3,11 +3,13 @@
 import asyncio
 import socket
 from http import HTTPStatus
+from importlib.metadata import PackageNotFoundError
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from homeassistant.exceptions import HomeAssistantError
 
+from custom_components.blueprints_updater import network
 from custom_components.blueprints_updater.const import (
     DOMAIN,
     MAX_RESPONSE_BYTES,
@@ -20,13 +22,23 @@ from custom_components.blueprints_updater.exceptions import BlueprintFetchPolicy
 from custom_components.blueprints_updater.ha_compat import httpcore, httpx
 from custom_components.blueprints_updater.network import (
     SSL_ALPN_HTTP11,
+    SSL_ALPN_HTTP11_HTTP2,
     GuardedAsyncHTTPTransport,
     SafeAsyncNetworkBackend,
     _client_ssl_context,
+    _http2_supported,
     async_resolve_public_addresses,
     get_guarded_async_client,
     normalize_hostname,
 )
+
+
+@pytest.fixture(autouse=True)
+def _reset_http2_cache():
+    """Reset the memoized HTTP/2 compatibility result between tests."""
+    _http2_supported.cache_clear()
+    yield
+    _http2_supported.cache_clear()
 
 
 class _ChunkedStream(httpx.AsyncByteStream):
@@ -121,6 +133,208 @@ def test_guarded_client_normalizes_unsupported_alpn_to_http11(hass):
         http2=False,
         transport=mock_transport.return_value,
     )
+
+
+def test_http2_supported_accepts_compatible_h2(monkeypatch):
+    """The active HTTPX engine's HTTP/2 extra accepts the installed h2."""
+    version_mock = MagicMock(return_value="4.4.1")
+    requires_mock = MagicMock(return_value=["h2<5,>=3; extra == 'http2'"])
+    monkeypatch.setattr(network.metadata, "version", version_mock)
+    monkeypatch.setattr(network.metadata, "requires", requires_mock)
+
+    assert _http2_supported() is True
+    assert _http2_supported() is True
+    version_mock.assert_called_once_with("h2")
+    requires_mock.assert_called_once_with(network.httpx.__name__)
+
+
+def test_http2_supported_rejects_incompatible_h2(monkeypatch):
+    """An h2 outside the active HTTPX engine's range disables HTTP/2."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="5.0.0"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(return_value=["h2<5,>=3; extra == 'http2'"]),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_http2_supported_requires_installed_h2(monkeypatch):
+    """Missing h2 disables HTTP/2."""
+    monkeypatch.setattr(
+        network.metadata,
+        "version",
+        MagicMock(side_effect=PackageNotFoundError),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_http2_supported_requires_engine_h2_requirement(monkeypatch):
+    """An engine without an h2 HTTP/2 extra disables HTTP/2."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="4.4.1"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(return_value=["anyio>=4"]),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_http2_supported_handles_missing_engine_metadata(monkeypatch):
+    """An engine without installed metadata disables HTTP/2."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="4.4.1"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(side_effect=PackageNotFoundError),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_http2_supported_ignores_invalid_engine_metadata(monkeypatch):
+    """Malformed engine requirements do not enable HTTP/2."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="4.4.1"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(return_value=["not a valid requirement ???"]),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_http2_supported_uses_unmarked_engine_h2_requirement(monkeypatch):
+    """A base h2 requirement also enables HTTP/2 when compatible."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="4.4.1"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(return_value=["h2<5,>=3"]),
+    )
+
+    assert _http2_supported() is True
+
+
+def test_http2_supported_ignores_non_http2_extra(monkeypatch):
+    """h2 requirements for another extra do not enable HTTP/2."""
+    monkeypatch.setattr(network.metadata, "version", MagicMock(return_value="4.4.1"))
+    monkeypatch.setattr(
+        network.metadata,
+        "requires",
+        MagicMock(return_value=["h2<5,>=3; extra == 'brotli'"]),
+    )
+
+    assert _http2_supported() is False
+
+
+def test_guarded_client_falls_back_to_http11_when_h2_incompatible(hass):
+    """HTTP/2 requests fall back to HTTP/1.1 when h2 is incompatible."""
+    hass.data.setdefault(DOMAIN, {}).pop("guarded_http_clients", None)
+    expected_client = MagicMock(spec=httpx.AsyncClient)
+    with (
+        patch(
+            "custom_components.blueprints_updater.network._HAS_NATIVE_ALPN_SUPPORT",
+            True,
+        ),
+        patch(
+            "custom_components.blueprints_updater.network._http2_supported",
+            return_value=False,
+        ),
+        patch(
+            "custom_components.blueprints_updater.network.GuardedAsyncHTTPTransport"
+        ) as mock_transport,
+        patch(
+            "custom_components.blueprints_updater.network.create_async_httpx_client",
+            return_value=expected_client,
+        ) as mock_create_client,
+    ):
+        assert (
+            get_guarded_async_client(hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2) is expected_client
+        )
+
+    mock_transport.assert_called_once_with(hass, http2=False)
+    mock_create_client.assert_called_once_with(
+        hass,
+        alpn_protocols=SSL_ALPN_HTTP11,
+        http2=False,
+        transport=mock_transport.return_value,
+    )
+
+
+def test_guarded_client_enables_http2_when_h2_supported(hass):
+    """HTTP/2 is used when the installed h2 satisfies the engine requirement."""
+    hass.data.setdefault(DOMAIN, {}).pop("guarded_http_clients", None)
+    expected_client = MagicMock(spec=httpx.AsyncClient)
+    with (
+        patch(
+            "custom_components.blueprints_updater.network._HAS_NATIVE_ALPN_SUPPORT",
+            True,
+        ),
+        patch(
+            "custom_components.blueprints_updater.network._http2_supported",
+            return_value=True,
+        ),
+        patch(
+            "custom_components.blueprints_updater.network.GuardedAsyncHTTPTransport"
+        ) as mock_transport,
+        patch(
+            "custom_components.blueprints_updater.network.create_async_httpx_client",
+            return_value=expected_client,
+        ) as mock_create_client,
+    ):
+        assert (
+            get_guarded_async_client(hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2) is expected_client
+        )
+
+    mock_transport.assert_called_once_with(hass, http2=True)
+    mock_create_client.assert_called_once_with(
+        hass,
+        alpn_protocols=SSL_ALPN_HTTP11_HTTP2,
+        http2=True,
+        transport=mock_transport.return_value,
+    )
+
+
+def test_guarded_client_reuses_cached_client(hass):
+    """A cached client is returned without checking h2 compatibility again."""
+    cached_client = MagicMock(spec=httpx.AsyncClient)
+    hass.data.setdefault(DOMAIN, {})["guarded_http_clients"] = {True: cached_client}
+    with (
+        patch("custom_components.blueprints_updater.network._http2_supported") as mock_supported,
+        patch(
+            "custom_components.blueprints_updater.network.GuardedAsyncHTTPTransport"
+        ) as mock_transport,
+    ):
+        assert get_guarded_async_client(hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2) is cached_client
+
+    mock_supported.assert_not_called()
+    mock_transport.assert_not_called()
+
+
+def test_guarded_client_falls_back_to_cached_http11_client(hass):
+    """An existing HTTP/1.1 client is reused when HTTP/2 falls back."""
+    cached_client = MagicMock(spec=httpx.AsyncClient)
+    hass.data.setdefault(DOMAIN, {})["guarded_http_clients"] = {False: cached_client}
+    with (
+        patch(
+            "custom_components.blueprints_updater.network._http2_supported",
+            return_value=False,
+        ),
+        patch(
+            "custom_components.blueprints_updater.network.GuardedAsyncHTTPTransport"
+        ) as mock_transport,
+        patch(
+            "custom_components.blueprints_updater.network.create_async_httpx_client"
+        ) as mock_create_client,
+    ):
+        assert get_guarded_async_client(hass, alpn_protocols=SSL_ALPN_HTTP11_HTTP2) is cached_client
+
+    mock_transport.assert_not_called()
+    mock_create_client.assert_not_called()
 
 
 def test_guarded_transport_wires_backend_through_pool_constructor(hass):

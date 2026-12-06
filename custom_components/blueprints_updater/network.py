@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ipaddress
+import logging
 import socket
 import ssl
 import time
 from collections.abc import AsyncIterable, AsyncIterator, Generator, Iterable
+from functools import cache
+from importlib import metadata
 
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.httpx_client import create_async_httpx_client
 from homeassistant.util import ssl as ha_ssl
+from packaging.requirements import InvalidRequirement, Requirement
 
 from .const import DOMAIN, REQUEST_TIMEOUT, SPECIAL_USE_TLDS
 from .ha_compat import httpcore, httpx
@@ -34,6 +38,7 @@ _MAX_CONNECTIONS = 100
 _MAX_KEEPALIVE_CONNECTIONS = 20
 _KEEPALIVE_EXPIRY = 5.0
 _MIN_CONNECT_ATTEMPT_TIMEOUT = 0.5
+_LOGGER = logging.getLogger(__name__)
 
 
 @contextlib.contextmanager
@@ -56,6 +61,44 @@ def _client_ssl_context(alpn_protocols: tuple[str, ...]) -> ssl.SSLContext:
     if _HAS_NATIVE_ALPN_SUPPORT:
         return ha_ssl.client_context(alpn_protocols=alpn_protocols)
     return ha_ssl.client_context()
+
+
+@cache
+def _http2_supported() -> bool:
+    """Return whether installed h2 satisfies the active HTTP engine's HTTP/2 extra.
+
+    Home Assistant installs HTTPX without the ``http2`` extra, so h2 is declared
+    separately. The result is memoized and warmed in an executor during setup.
+    """
+    try:
+        h2_version = metadata.version("h2")
+    except metadata.PackageNotFoundError:
+        return False
+
+    try:
+        requirements = metadata.requires(httpx.__name__) or []
+    except metadata.PackageNotFoundError:
+        return False
+
+    found = False
+    for raw_requirement in requirements:
+        try:
+            requirement = Requirement(raw_requirement)
+        except InvalidRequirement:
+            continue
+        if requirement.name != "h2":
+            continue
+        if requirement.marker is not None and not requirement.marker.evaluate({"extra": "http2"}):
+            continue
+        found = True
+        if not requirement.specifier.contains(h2_version, prereleases=True):
+            return False
+    return found
+
+
+async def async_warm_http2_support(hass: HomeAssistant) -> None:
+    """Resolve HTTP/2 compatibility off the event loop during setup."""
+    await hass.async_add_executor_job(_http2_supported)
 
 
 def normalize_hostname(hostname: str) -> str | None:
@@ -286,6 +329,8 @@ def get_guarded_async_client(
 
     Only the exact ``SSL_ALPN_HTTP11_HTTP2`` tuple enables HTTP/2. ``None``
     and unsupported custom tuples are normalized to ``SSL_ALPN_HTTP11``.
+    HTTP/2 is also disabled when the installed h2 does not satisfy the active
+    HTTPX engine's HTTP/2 requirement.
     """
     effective_alpn = (
         SSL_ALPN_HTTP11_HTTP2 if alpn_protocols == SSL_ALPN_HTTP11_HTTP2 else SSL_ALPN_HTTP11
@@ -294,6 +339,16 @@ def get_guarded_async_client(
     clients = hass.data.setdefault(DOMAIN, {}).setdefault("guarded_http_clients", {})
     if client := clients.get(use_http2):
         return client
+
+    if use_http2 and not _http2_supported():
+        _LOGGER.debug(
+            "Installed h2 does not satisfy %s's HTTP/2 requirement; using HTTP/1.1",
+            httpx.__name__,
+        )
+        effective_alpn = SSL_ALPN_HTTP11
+        use_http2 = False
+        if client := clients.get(use_http2):
+            return client
 
     transport = GuardedAsyncHTTPTransport(hass, http2=use_http2)
     if _HAS_NATIVE_ALPN_SUPPORT:

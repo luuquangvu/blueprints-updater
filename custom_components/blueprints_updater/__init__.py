@@ -29,6 +29,7 @@ from homeassistant.helpers.typing import ConfigType
 from .const import DOMAIN, IntegrationService
 from .coordinator import BlueprintUpdateCoordinator
 from .ha_compat import vol
+from .network import async_warm_http2_support
 from .utils import get_update_interval, normalize_domain
 
 try:
@@ -115,6 +116,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     try:
         await blueprint_coordinator.async_setup()
+        await async_warm_http2_support(hass)
         await blueprint_coordinator.async_config_entry_first_refresh()
         coordinators[entry.entry_id] = blueprint_coordinator
         platform_forwarding_started = True
