@@ -148,15 +148,6 @@ def test_github_provider_unsupported_urls():
     assert provider.normalize_url(url) == url
 
 
-def test_provider_registry_iter():
-    """Test ProviderRegistry iteration."""
-    registry = ProviderRegistry()
-    providers = list(registry)
-    assert len(providers) >= 7
-    assert any(isinstance(p, GitHubProvider) for p in providers)
-    assert any(isinstance(p, GenericProvider) for p in providers)
-
-
 def test_provider_registry_get_generic_fallback():
     """Test ProviderRegistry returning GenericProvider for non-standard schemes."""
     registry = ProviderRegistry()

@@ -106,13 +106,32 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     platform_forwarding_started = False
 
     async def _async_rollback_setup() -> None:
-        """Release resources acquired during a partial config-entry setup."""
+        """Release resources acquired during a partial config-entry setup.
+
+        Rollback failures are logged and swallowed so they never mask the
+        original setup error (or cancellation) being handled by the caller.
+        The coordinator is always dropped from the registry: setup failed,
+        so no loaded entry owns it and a retry creates a fresh coordinator.
+        """
         try:
             if platform_forwarding_started:
-                await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+                try:
+                    await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to unload platforms during setup rollback for entry %s",
+                        entry.entry_id,
+                    )
         finally:
-            coordinators.pop(entry.entry_id, None)
-            await blueprint_coordinator.async_shutdown()
+            try:
+                await blueprint_coordinator.async_shutdown()
+            except Exception:
+                _LOGGER.exception(
+                    "Failed to shut down coordinator during setup rollback for entry %s",
+                    entry.entry_id,
+                )
+            finally:
+                coordinators.pop(entry.entry_id, None)
 
     try:
         await blueprint_coordinator.async_setup()
@@ -488,17 +507,61 @@ async def async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     """
     _LOGGER.debug("Updating options for Blueprints Updater entry: %s", entry.entry_id)
-    blueprint_coordinator: BlueprintUpdateCoordinator = hass.data[DOMAIN]["coordinators"][
-        entry.entry_id
-    ]
+    coordinators = (hass.data.get(DOMAIN) or {}).get("coordinators") or {}
+    blueprint_coordinator = coordinators.get(entry.entry_id)
+    if blueprint_coordinator is None:
+        return
+    # HA has already mutated entry.options before firing this listener, so
+    # read the pre-transition value from the coordinator's cache instead.
+    was_enabled = getattr(
+        blueprint_coordinator,
+        "_check_compatibility_cached",
+        blueprint_coordinator.check_compatibility,
+    )
     interval_hours = get_update_interval(entry)
     blueprint_coordinator.config_entry = entry
     blueprint_coordinator.update_interval = timedelta(hours=interval_hours)
+    is_enabled = blueprint_coordinator.check_compatibility
+    blueprint_coordinator._check_compatibility_cached = is_enabled
+    # Transition token: only the latest enable may schedule the forced pass.
+    transition_token = getattr(blueprint_coordinator, "_compat_transition_token", 0)
+    if is_enabled != was_enabled:
+        transition_token += 1
+        blueprint_coordinator._compat_transition_token = transition_token
 
-    if not blueprint_coordinator.check_compatibility:
-        blueprint_coordinator.async_clear_incompatibility_issues()
+    if not is_enabled:
+        await blueprint_coordinator.async_cancel_post_update_compatibility_guard()
+        # Re-check before clearing: a re-enable may have landed during cancel;
+        # a discarded coordinator must not clear the replacement's issues.
+        coordinators_now = (hass.data.get(DOMAIN) or {}).get("coordinators") or {}
+        if (
+            not blueprint_coordinator.check_compatibility
+            and coordinators_now.get(entry.entry_id) is blueprint_coordinator
+            and transition_token == getattr(blueprint_coordinator, "_compat_transition_token", 0)
+        ):
+            blueprint_coordinator.async_clear_incompatibility_issues()
 
-    await blueprint_coordinator.async_request_refresh()
+    try:
+        # A newer transition may supersede this listener on the same coordinator.
+        coordinators_now = (hass.data.get(DOMAIN) or {}).get("coordinators") or {}
+        if coordinators_now.get(
+            entry.entry_id
+        ) is blueprint_coordinator and transition_token == getattr(
+            blueprint_coordinator, "_compat_transition_token", 0
+        ):
+            await blueprint_coordinator.async_request_refresh()
+    finally:
+        # Schedule even when the refresh is cancelled, unless this listener
+        # was superseded or the coordinator was discarded (unloaded/replaced).
+        coordinators = (hass.data.get(DOMAIN) or {}).get("coordinators") or {}
+        if (
+            is_enabled
+            and not was_enabled
+            and coordinators.get(entry.entry_id) is blueprint_coordinator
+            and blueprint_coordinator.check_compatibility
+            and transition_token == getattr(blueprint_coordinator, "_compat_transition_token", 0)
+        ):
+            blueprint_coordinator.async_schedule_post_update_compatibility_guard(force=True)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -515,8 +578,12 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok and (domain_data := hass.data.get(DOMAIN)):
         coordinators = domain_data.get("coordinators", {})
-        if blueprint_coordinator := coordinators.pop(entry.entry_id, None):
+        if blueprint_coordinator := coordinators.get(entry.entry_id):
+            # Shut down before popping, and pop only on success: a failed
+            # shutdown must stay retryable on a later unload instead of
+            # orphaning the coordinator (and skipping service cleanup).
             await blueprint_coordinator.async_shutdown()
+            coordinators.pop(entry.entry_id, None)
 
         if not coordinators:
             domain_data.pop("translation_cache", None)

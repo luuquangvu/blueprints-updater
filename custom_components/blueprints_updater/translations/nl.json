@@ -148,18 +148,31 @@
             "title": "Blueprint verwijderen",
             "description": "Weet u zeker dat u {name} ({path}) wilt verwijderen?\n\nMomenteel gebruikt door {usage_count} entiteit(en): {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Ik begrijp dat dit afhankelijke automatiseringen/scripts zal breken"
+              "confirm_delete_in_use": "Verwijderen kan de werking van de genoemde entiteiten verstoren. Nieuw ontdekt gebruik vereist opnieuw bevestiging."
             }
           }
         },
         "error": {
           "missing_url": "URL is verplicht.",
           "invalid_url": "Ongeldige of onbereikbare blueprint-URL.",
-          "confirmation_required": "Bevestiging is vereist om een in gebruik zijnde blueprint te verwijderen.",
-          "usage_discovery_failed": "Kan het blueprintgebruik niet bepalen. Probeer het opnieuw."
+          "confirmation_required": "Bevestiging is vereist om deze blueprint te verwijderen.",
+          "usage_discovery_failed": "Kan het blueprintgebruik niet bepalen. Probeer het opnieuw.",
+          "backup_recovery_failed": "Sommige blueprintback-ups konden niet worden hersteld. Bevestig opnieuw om het herstel opnieuw te proberen.",
+          "revision_capture_failed": "Het blueprintbestand kon niet worden gelezen voor controle. Probeer het opnieuw.",
+          "file_changed": "Het blueprintbestand is gewijzigd. Controleer het huidige bestand en bevestig opnieuw."
         },
         "abort": {
-          "missing_issue_data": "Vereiste gegevens voor blueprint-probleem ontbreken."
+          "missing_issue_data": "Vereiste gegevens voor blueprint-probleem ontbreken.",
+          "patch_failed": "Bijwerken van de bron-URL van de blueprint is mislukt: {error}",
+          "file_changed": "Het blueprint-bestand is gewijzigd voordat de reparatie kon worden voltooid: {error}",
+          "delete_failed": "Kan blueprint niet verwijderen: {path}",
+          "backup_verification_failed": "Het verwijderen is gestopt omdat de back-ups van {path} niet konden worden gecontroleerd. Probeer het opnieuw.",
+          "delete_recovery_failed": "Herstel na verwijdering is mislukt en het blueprintbestand ontbreekt nog steeds: {path}",
+          "delete_recovery_unknown": "Het herstel van het blueprintbestand kon niet worden bevestigd. Controleer het bestand op {path}.",
+          "delete_recovery_failed_preserved": "Het reload-herstel voor {path} kon niet worden opgeslagen. Controleer het blueprint-bestand.",
+          "delete_cleanup_failed": "De blueprint is verwijderd, maar het verwijderen van de back-ups kon niet worden bevestigd: {path}",
+          "backup_cleanup_failed": "Het verwijderen van de back-ups kon niet worden bevestigd. Sommige back-ups zijn mogelijk al verwijderd: {path}",
+          "finalize_failed": "Het blueprint-bestand is geïnstalleerd, maar de wijziging van de bron-URL kon niet worden afgerond: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "URL is verplicht.",
           "invalid_url": "Ongeldige of onbereikbare blueprint-URL.",
+          "revision_capture_failed": "Het blueprintbestand kon niet worden gelezen voor controle. Probeer het opnieuw.",
+          "file_changed": "Het blueprintbestand is gewijzigd. Controleer de huidige versie opnieuw.",
           "fork_breaking_error": "Deze fork is niet compatibel met Home Assistant {ha_version}: {error}",
           "confirmation_required": "Vink de bevestiging aan om door te gaan.",
           "unpin_failed": "Kan vastpinnen van blueprint niet opheffen: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Vereiste gegevens voor blueprint-probleem ontbreken.",
           "patch_failed": "Toepassen van de correctie is mislukt: {error}",
           "file_changed": "Het blueprint-bestand is gewijzigd voordat de correctie kon worden toegepast: {error}",
+          "finalize_failed": "Het blueprintbestand is geïnstalleerd, maar de reparatie kon niet worden voltooid: {error}",
           "apply_success": "Correctie succesvol toegepast en blueprint vastgepind.",
           "fork_applied": "Blueprint tracking succesvol overgeschakeld naar fork.",
+          "unpin_failed": "Kan vastpinnen van blueprint niet opheffen: {error}",
           "unpinned_success": "Vastpinnen van blueprint succesvol opgeheven."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Oorspronkelijk blueprint-bestand niet gevonden."
+    },
+    "restore_verification_pending": {
+      "message": "Het terugzetten moet nog worden gecontroleerd. Het actieve bestand en de genummerde back-ups zijn mogelijk al gewijzigd. Zet de back-up niet opnieuw terug."
+    },
+    "restore_finalization_pending": {
+      "message": "Back-up teruggezet. De metagegevens zijn nog niet bevestigd. Zet de back-up niet opnieuw terug."
     },
     "success": {
       "message": "Back-up succesvol hersteld."

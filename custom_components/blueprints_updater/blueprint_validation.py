@@ -7,12 +7,15 @@ import contextlib
 import copy
 import difflib
 import hashlib
+import json
 import logging
 import math
 import os
 import re
-from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from bisect import bisect_right
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Final, TypedDict
@@ -20,6 +23,7 @@ from typing import TYPE_CHECKING, Final, TypedDict
 import homeassistant.components.template.config as template_config
 import orjson
 import yaml
+import yaml.resolver
 from homeassistant.components.automation.config import AUTOMATION_BLUEPRINT_SCHEMA
 from homeassistant.components.automation.const import CONF_TRIGGER_VARIABLES
 from homeassistant.components.blueprint import models
@@ -37,12 +41,16 @@ from homeassistant.const import (
     ATTR_FLOOR_ID,
     ATTR_LABEL_ID,
     CONF_ACTION,
+    CONF_ALIAS,
     CONF_CONDITION,
     CONF_CONDITIONS,
     CONF_DEFAULT,
     CONF_DOMAIN,
     CONF_ELSE,
+    CONF_EVENT,
     CONF_EVENT_DATA,
+    CONF_EVENT_DATA_TEMPLATE,
+    CONF_ID,
     CONF_IF,
     CONF_PARALLEL,
     CONF_PLATFORM,
@@ -51,6 +59,7 @@ from homeassistant.const import (
     CONF_SERVICE,
     CONF_SERVICE_DATA,
     CONF_SERVICE_TEMPLATE,
+    CONF_STOP,
     CONF_TARGET,
     CONF_THEN,
     CONF_TRIGGER,
@@ -81,6 +90,7 @@ from homeassistant.helpers.template import MAX_CUSTOM_TEMPLATE_SIZE, TemplateEnv
 from homeassistant.util import yaml as yaml_util
 from homeassistant.util.yaml.objects import Input
 from jinja2 import nodes
+from jinja2.parser import Parser
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from .const import (
@@ -111,9 +121,11 @@ except ImportError:
 
 _LOGGER = logging.getLogger(__name__)
 
-_raw_template_schema: object = getattr(template_config, "BLUEPRINT_SCHEMA", None)
-TEMPLATE_BLUEPRINT_SCHEMA: vol.Schema | None = (
-    _raw_template_schema if isinstance(_raw_template_schema, vol.Schema) else None
+_raw_template_schema: object = getattr(
+    template_config, "TEMPLATE_BLUEPRINT_SCHEMA", None
+) or getattr(template_config, "BLUEPRINT_SCHEMA", None)
+TEMPLATE_BLUEPRINT_SCHEMA: Callable[[object], object] | None = (
+    _raw_template_schema if callable(_raw_template_schema) else None
 )
 
 
@@ -199,7 +211,6 @@ _CUSTOM_TEMPLATES_FOLDER: Final[str] = "custom_templates"
 _DEFAULT_DUMMY_VALUE: Final[str] = "test.dummy"
 _DEFAULT_SELECT_OPTION: Final[str] = "option1"
 _CONF_SELECTOR: Final[str] = CONF_SELECTOR
-_CONF_SOURCE_URL: Final[str] = CONF_SOURCE_URL
 _CONF_MANDATORY: Final[str] = "mandatory"
 _UTF8_ENCODING: Final[str] = "utf-8"
 _ROOT_PATH: Final[str] = "root"
@@ -653,24 +664,6 @@ def _dummy_target_value(sub_cfg: object) -> dict[str, str]:
     return {ATTR_ENTITY_ID: f"{domain}.dummy"}
 
 
-def get_ha_live_selectors() -> Mapping[str, type]:
-    """Retrieve the live selector registry from Home Assistant Core.
-
-    Returns:
-        Mapping of selector type names to selector classes, or empty dict if unavailable.
-
-    """
-    try:
-        from homeassistant.helpers import selector as ha_selector
-
-        selectors = getattr(ha_selector, "SELECTORS", None)
-        if isinstance(selectors, Mapping):
-            return selectors
-    except Exception:
-        _LOGGER.debug("Home Assistant selector registry unavailable", exc_info=True)
-    return {}
-
-
 _CANDIDATE_DYNAMIC_DUMMIES: Final[tuple[object, ...]] = (
     _DEFAULT_DUMMY_VALUE,
     "",
@@ -910,6 +903,7 @@ _PAYLOAD_ANCESTOR_KEYS: Final[frozenset[str]] = frozenset(
         CONF_SERVICE_DATA_TEMPLATE,
         CONF_SERVICE_TEMPLATE,
         CONF_EVENT_DATA,
+        CONF_EVENT_DATA_TEMPLATE,
         CONF_VARIABLES,
         CONF_TARGET,
         "data",
@@ -919,9 +913,11 @@ _PAYLOAD_ANCESTOR_KEYS: Final[frozenset[str]] = frozenset(
         "event_data",
         "variables",
         "target",
+        "for_each",
     }
 )
 PAYLOAD_ANCESTOR_KEYS: Final[frozenset[str]] = _PAYLOAD_ANCESTOR_KEYS
+LITERAL_ACTION_FIELDS: Final = frozenset({CONF_ALIAS, CONF_EVENT, CONF_ID, CONF_STOP})
 _FIXED_MODERNIZATION_KEYS: Final[frozenset[str]] = frozenset(
     {CONF_SERVICE, CONF_SERVICE_TEMPLATE, CONF_SERVICE_DATA_TEMPLATE, CONF_PLATFORM}
 )
@@ -1102,28 +1098,24 @@ def _discover_ha_math_capabilities() -> tuple[frozenset[str], frozenset[str]]:
 
 
 _ALL_MATH_IDENTIFIERS, _HA_MATH_ROUND_METHODS = _discover_ha_math_capabilities()
-_RE_MATH_CALL: Final[re.Pattern[str]] = re.compile(r"\bmath\.([a-zA-Z_][a-zA-Z0-9_]*)\b")
+TEMPLATE_MATH_NAMES: Final = (
+    _PYTHON_MATH_NAMES | _ALL_MATH_IDENTIFIERS | _HA_MATH_ROUND_METHODS | {_MATH_MODULE}
+)
+_RE_MATH_CALL: Final[re.Pattern[str]] = re.compile(
+    r"(?:\(\s*\bmath\s*\)|\bmath)\s*\.\s*([a-zA-Z_][a-zA-Z0-9_]*)\b"
+)
 _re_math_round_pattern = (
     "|".join(re.escape(m) for m in sorted(_HA_MATH_ROUND_METHODS))
     if _HA_MATH_ROUND_METHODS
     else r"$^"
 )
-_RE_MATH_ROUND_FILTER: Final[re.Pattern[str]] = (
-    re.compile(rf"\bmath\.({_re_math_round_pattern})\b")
-    if _HA_MATH_ROUND_METHODS
-    else re.compile(r"$^")
+_RE_MATH_FLOOR_CEIL: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\(\s*\bmath\s*\)|\bmath)\s*\.\s*({_re_math_round_pattern})\b"
 )
-_RE_MATH_FLOOR_CEIL: Final[re.Pattern[str]] = _RE_MATH_ROUND_FILTER
 _JINJA_STRING_PATTERN: Final[str] = r"""(?:'(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*")"""
 # Match quoted strings first so filter-like text within them is preserved.
 _RE_NUMBER_FILTER: Final[re.Pattern[str]] = re.compile(
     rf"{_JINJA_STRING_PATTERN}|\|\s*(float|int)(?!\s*[\(\w])",
-    re.DOTALL,
-)
-# Closing delimiters within quoted strings do not end a Jinja tag.
-_RE_JINJA_TAG: Final[re.Pattern[str]] = re.compile(
-    rf"""(\{{\{{(?:{_JINJA_STRING_PATTERN}|[^'"])*?\}}\}}"""
-    rf"""|\{{%(?:{_JINJA_STRING_PATTERN}|[^'"])*?%\}})""",
     re.DOTALL,
 )
 
@@ -1202,6 +1194,51 @@ def _has_top_level_comma(s: str) -> bool:
     return False
 
 
+def _has_top_level_keyword_arg(s: str) -> bool:
+    """Check whether ``s`` has a top-level keyword-argument ``=``.
+
+    Args:
+        s: Expression string.
+
+    Returns:
+        True if a ``=`` outside parens/quotes is not part of a comparison.
+
+    """
+    depth = 0
+    in_quote: str | None = None
+    escape = False
+    previous = ""
+    for index, c in enumerate(s):
+        if escape:
+            escape = False
+            previous = c
+            continue
+        if c == "\\" and in_quote:
+            escape = True
+            previous = c
+            continue
+        if in_quote:
+            if c == in_quote:
+                in_quote = None
+            previous = c
+            continue
+        if c in ("'", '"'):
+            in_quote = c
+        elif c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+        elif (
+            c == "="
+            and depth == 0
+            and previous not in "=!<>"
+            and (index + 1 >= len(s) or s[index + 1] != "=")
+        ):
+            return True
+        previous = c
+    return False
+
+
 def _rewrite_floor_ceil_in_expr(text: str, quote: str = '"') -> str:
     """Rewrite math rounding calls into round(0, ...) filter forms.
 
@@ -1219,12 +1256,11 @@ def _rewrite_floor_ceil_in_expr(text: str, quote: str = '"') -> str:
     if not _HA_MATH_ROUND_METHODS:
         return text
 
-    while True:
-        m = _RE_MATH_FLOOR_CEIL.search(text)
-        if not m:
-            break
+    parts: list[str] = []
+    cursor = 0
+    while m := _RE_MATH_FLOOR_CEIL.search(text, cursor):
         func = m.group(1)
-        start = m.start()
+        parts.append(text[cursor : m.start()])
         after_name = m.end()
         idx = after_name
         while idx < len(text) and text[idx] in " \t":
@@ -1234,24 +1270,71 @@ def _rewrite_floor_ceil_in_expr(text: str, quote: str = '"') -> str:
         close_idx = _find_matching_paren(text, idx)
         if close_idx == -1:
             raise ValueError(f"Unmatched parenthesis in math.{func} call")
+        cursor = close_idx + 1
         raw_arg = text[idx + 1 : close_idx].strip()
         if not raw_arg:
             raise ValueError(f"math.{func} called with no arguments")
         if _has_top_level_comma(raw_arg):
             raise ValueError(f"math.{func} called with multiple arguments")
+        if raw_arg.startswith("*"):
+            raise ValueError(f"math.{func} called with argument expansion")
+        if _has_top_level_keyword_arg(raw_arg):
+            raise ValueError(f"math.{func} called with a keyword argument")
 
-        inner = _rewrite_floor_ceil_in_expr(raw_arg, quote=quote)
-        if (
-            inner.startswith("(")
-            and inner.endswith(")")
-            and _find_matching_paren(inner, 0) == len(inner) - 1
+        # Home Assistant's round filter first casts to float. Keep exact
+        # integer literals out of that conversion, including grouped ones.
+        literal = raw_arg
+        while literal.startswith("(") and _find_matching_paren(literal, 0) == len(literal) - 1:
+            literal = literal[1:-1].strip()
+        # Strip unary signs only for the numeric proof. Emit the original
+        # operand, and never drop a sign from a nested rounding call.
+        number = literal
+        while number.startswith(("+", "-")):
+            number = number[1:].strip()
+            while number.startswith("(") and _find_matching_paren(number, 0) == len(number) - 1:
+                number = number[1:-1].strip()
+        if re.fullmatch(
+            r"(?:[0-9](?:_?[0-9])*|0[xX][0-9a-fA-F_]+|0[oO][0-7_]+|0[bB][01_]+)", number
         ):
-            replacement = f"({inner} | round(0, {quote}{func}{quote}))"
-        else:
-            replacement = f"(({inner}) | round(0, {quote}{func}{quote}))"
+            parts.append(f"({raw_arg})")
+            continue
+        nested_call = _RE_MATH_FLOOR_CEIL.match(literal)
+        if nested_call is not None:
+            open_index = nested_call.end()
+            while open_index < len(literal) and literal[open_index] in " \t":
+                open_index += 1
+            if (
+                open_index < len(literal)
+                and literal[open_index] == "("
+                and _find_matching_paren(literal, open_index) == len(literal) - 1
+            ):
+                try:
+                    inner = _rewrite_floor_ceil_in_expr(literal, quote=quote)
+                except RecursionError as err:
+                    raise ValueError("math.floor/ceil expression nested too deeply") from err
+                # The inner rounding operation produces an integer. Rounding it
+                # again is redundant and could instead lose precision.
+                parts.append(inner)
+                continue
+        digits = r"[0-9](?:_?[0-9])*"
+        if not re.fullmatch(
+            rf"{digits}(?:\.{digits}(?:[eE][+-]?{digits})?|[eE][+-]?{digits})",
+            number,
+        ) or not math.isfinite(float(number)):
+            raise ValueError("Cannot prove the rounding filter preserves this operand")
 
-        text = text[:start] + replacement + text[close_idx + 1 :]
-    return text
+        if (
+            raw_arg.startswith("(")
+            and raw_arg.endswith(")")
+            and _find_matching_paren(raw_arg, 0) == len(raw_arg) - 1
+        ):
+            replacement = f"({raw_arg} | round(0, {quote}{func}{quote}))"
+        else:
+            replacement = f"(({raw_arg}) | round(0, {quote}{func}{quote}))"
+
+        parts.append(replacement)
+    parts.append(text[cursor:])
+    return "".join(parts)
 
 
 def _flush_target_chunk(
@@ -1279,25 +1362,21 @@ def _flush_target_chunk(
         other_chunks.append(current_chunk)
 
 
-def _is_service_action_call(sep: str, clean_key: str, val: str) -> bool:
+def _is_service_action_call(value: str) -> bool:
     """Check if key-value pair denotes a Home Assistant service/action invocation.
 
     Args:
-        sep: Key-value separator string (":" or "").
-        clean_key: Cleaned mapping key name.
-        val: Raw string value associated with key.
+        value: Parsed YAML value of the action property.
 
     Returns:
         True if the line defines an action calling a service or template.
 
     """
-    if not (sep and clean_key == CONF_ACTION):
-        return False
-    tokens = val.strip().split("#", 1)[0].split()
+    tokens = value.split(maxsplit=1)
     if not tokens:
         return False
     action_call = tokens[0]
-    return "." in action_call or action_call.startswith(("{", *JINJA_EXPRESSION_MARKERS))
+    return "." in action_call or any(marker in value for marker in ("{", *JINJA_EXPRESSION_MARKERS))
 
 
 def _collect_action_child_lines(
@@ -1305,6 +1384,8 @@ def _collect_action_child_lines(
     start_idx: int,
     action_indent: int,
     has_dash: bool,
+    end_idx: int | None = None,
+    value_continuation_lines: frozenset[int] | set[int] | None = None,
 ) -> tuple[list[str], int | None, int]:
     """Collect indented child lines belonging to an action block.
 
@@ -1313,15 +1394,19 @@ def _collect_action_child_lines(
         start_idx: Starting index to inspect child lines (i + 1).
         action_indent: Indentation level of the parent action line.
         has_dash: Whether the parent action line started with a list bullet.
+        end_idx: Composed YAML end bound for the action mapping, if known.
+        value_continuation_lines: Line indices that continue a composed scalar
+            value rather than starting a sibling mapping key.
 
     Returns:
         Tuple of (child_lines, base_child_indent, next_index).
 
     """
-    n = len(lines)
+    n = len(lines) if end_idx is None else min(len(lines), end_idx)
     j = start_idx
     child_lines: list[str] = []
     base_child_indent: int | None = None
+    continuation_lines = value_continuation_lines or frozenset()
 
     while j < n:
         next_line = lines[j]
@@ -1331,14 +1416,22 @@ def _collect_action_child_lines(
             j += 1
             continue
 
+        if j in continuation_lines:
+            # Scalar continuations: collect without indentation checks.
+            child_lines.append(next_line)
+            j += 1
+            continue
+
         next_indent = len(next_line) - len(next_line.lstrip())
         next_key_token = next_stripped.partition(":")[0].strip().strip("'\"")
         if next_indent < action_indent:
             break
-        if next_indent == action_indent and next_line.lstrip().startswith("- "):
+        if end_idx is None and next_indent == action_indent and next_line.lstrip().startswith("- "):
+            # Bound mappings keep same-indent indentless sequences.
             break
         if (
             not has_dash
+            and j not in continuation_lines
             and next_indent == action_indent
             and (
                 next_key_token in (CONF_ACTION, "service", "service_template")
@@ -1362,7 +1455,7 @@ def _collect_action_child_lines(
 def _partition_target_chunks(
     child_lines: list[str],
     start_line_idx: int,
-    base_child_indent: int,
+    sibling_keys: Mapping[int, str],
     target_keys: frozenset[str],
     skipped_line_indices: frozenset[int] | set[int] | None = None,
 ) -> tuple[bool, list[list[str]], list[list[str]]]:
@@ -1371,7 +1464,7 @@ def _partition_target_chunks(
     Args:
         child_lines: Child lines of the action block.
         start_line_idx: Absolute 0-based index of the first child line.
-        base_child_indent: Base indentation level of child properties.
+        sibling_keys: Composed mapping keys by source line.
         target_keys: Set of recognized target field names from HA Core.
         skipped_line_indices: Optional set of 0-based line indices to preserve unchanged.
 
@@ -1399,17 +1492,14 @@ def _partition_target_chunks(
                 other_chunks.append([blk_line])
             continue
 
-        line_ind = len(blk_line) - len(blk_line.lstrip())
-        if line_ind == base_child_indent:
+        if (key := sibling_keys.get(line_idx)) is not None:
             _flush_target_chunk(
                 current_chunk, current_key, target_keys, target_chunks, other_chunks
             )
             current_chunk = []
-            current_key = None
-            k = blk_stripped.split(":", 1)[0].strip().strip("'\"")
-            if k == CONF_TARGET:
+            if key == CONF_TARGET:
                 has_target = True
-            current_key = k
+            current_key = key
         current_chunk.append(blk_line)
     _flush_target_chunk(current_chunk, current_key, target_keys, target_chunks, other_chunks)
 
@@ -1420,6 +1510,9 @@ def _format_wrapped_target_block(
     base_child_indent: int,
     target_chunks: list[list[str]],
     other_chunks: list[list[str]],
+    *,
+    list_prefix: str = "",
+    protect_trailing_block_scalar: bool = False,
 ) -> list[str]:
     """Construct replacement lines with target fields nested under a 'target:' mapping.
 
@@ -1427,6 +1520,9 @@ def _format_wrapped_target_block(
         base_child_indent: Indentation level for the 'target:' key.
         target_chunks: Property chunks to be indented under 'target:'.
         other_chunks: Non-target property chunks retained as-is.
+        list_prefix: Original sequence indicators to move to the first retained key.
+        protect_trailing_block_scalar: Insert the target block before a final
+            block-scalar body so its value is not changed by an added newline.
 
     Returns:
         List of formatted lines containing other properties followed by target block.
@@ -1435,10 +1531,48 @@ def _format_wrapped_target_block(
     indent_str = " " * base_child_indent
     extra_indent = "  "
     target_lines_flattened: list[str] = []
+    dash_replaced = False
     for chunk in target_chunks:
-        target_lines_flattened.extend(f"{extra_indent}{item}" for item in chunk)
+        for item in chunk:
+            if list_prefix and not dash_replaced and item.startswith(list_prefix):
+                item = f"{indent_str}{item[base_child_indent:]}"
+                dash_replaced = True
+            target_lines_flattened.append(f"{extra_indent}{item}")
     new_target_block = [f"{indent_str}{CONF_TARGET}:{_EOL_LF}", *target_lines_flattened]
     other_lines_flattened = [item for chunk in other_chunks for item in chunk]
+
+    if protect_trailing_block_scalar and other_chunks:
+        trailing_length = len(other_chunks[-1])
+        leading_lines = other_lines_flattened[:-trailing_length]
+        trailing_lines = other_lines_flattened[-trailing_length:]
+        if leading_lines and not leading_lines[-1].endswith(
+            ("\n", "\r", "\x85", "\u2028", "\u2029")
+        ):
+            leading_lines[-1] = f"{leading_lines[-1]}{_EOL_LF}"
+        if new_target_block[-1] and not new_target_block[-1].endswith(
+            ("\n", "\r", "\x85", "\u2028", "\u2029")
+        ):
+            new_target_block[-1] = f"{new_target_block[-1]}{_EOL_LF}"
+        if list_prefix:
+            for index, item in enumerate([*leading_lines, *new_target_block]):
+                if item.strip() and not item.lstrip().startswith("#"):
+                    if index < len(leading_lines):
+                        leading_lines[index] = f"{list_prefix}{item[base_child_indent:]}"
+                    else:
+                        target_index = index - len(leading_lines)
+                        new_target_block[target_index] = f"{list_prefix}{item[base_child_indent:]}"
+                    break
+        return [*leading_lines, *new_target_block, *trailing_lines]
+
+    if list_prefix and other_lines_flattened:
+        for index, item in enumerate(other_lines_flattened):
+            if item.strip() and not item.lstrip().startswith("#"):
+                other_lines_flattened[index] = f"{list_prefix}{item[base_child_indent:]}"
+                break
+    if other_lines_flattened and not other_lines_flattened[-1].endswith(
+        ("\n", "\r", "\x85", "\u2028", "\u2029")
+    ):
+        other_lines_flattened[-1] = f"{other_lines_flattened[-1]}{_EOL_LF}"
     return [*other_lines_flattened, *new_target_block]
 
 
@@ -1461,8 +1595,131 @@ def _wrap_action_target_blocks(
     result: list[str] = []
     i = 0
     n = len(lines)
-    current_root_section: str | None = None
-    ancestor_indents: list[tuple[int, str]] = []
+    action_value_ends: dict[int, int] = {}
+    action_mapping_ends: dict[int, int] = {}
+    action_sibling_keys: dict[int, dict[int, str]] = {}
+    action_key_indents: dict[int, int] = {}
+    visited: set[int] = set()
+    value_continuation_lines: set[int] = set()
+    values_seen: set[int] = set()
+
+    def _collect_value_continuation_lines(node: yaml.Node) -> None:
+        """Record lines that continue a composed scalar value."""
+        if id(node) in values_seen:
+            return
+        values_seen.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for _key, value in node.value:
+                _collect_value_continuation_lines(value)
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                _collect_value_continuation_lines(child)
+        elif (
+            isinstance(node, yaml.ScalarNode)
+            and node.start_mark is not None
+            and node.end_mark is not None
+        ):
+            end_line = node.end_mark.line + (node.end_mark.column > 0)
+            value_continuation_lines.update(range(node.start_mark.line + 1, end_line))
+
+    def _collect_action_lines(
+        node: yaml.Node, limit: int | None = None, from_sequence: bool = False
+    ) -> None:
+        if id(node) in visited:
+            return
+        visited.add(id(node))
+        if isinstance(node, yaml.MappingNode):
+            for key, value in node.value:
+                if isinstance(key, yaml.ScalarNode) and key.value in _PAYLOAD_ANCESTOR_KEYS:
+                    continue
+                if (
+                    isinstance(key, yaml.ScalarNode)
+                    and key.value == CONF_ACTION
+                    and key.start_mark is not None
+                    and isinstance(value, yaml.ScalarNode)
+                    and value.end_mark is not None
+                    and (
+                        (
+                            value.tag == "tag:yaml.org,2002:str"
+                            and _is_service_action_call(value.value)
+                        )
+                        # Per-action ``!input`` services own target siblings in
+                        # single mappings too; a root ``!input`` never reaches here.
+                        or value.tag == "!input"
+                    )
+                ):
+                    end_mark = value.end_mark
+                    action_line = key.start_mark.line
+                    action_value_ends[action_line] = end_mark.line + (end_mark.column > 0)
+                    if node.end_mark is not None:
+                        # Include the end line only when a scalar ends on it.
+                        owned_end_line = False
+                        pending_nodes: list[yaml.Node] = [node]
+                        while pending_nodes and not owned_end_line:
+                            current = pending_nodes.pop()
+                            if isinstance(current, yaml.ScalarNode):
+                                owned_end_line = (
+                                    current.end_mark is not None
+                                    and current.end_mark.line == node.end_mark.line
+                                )
+                            elif isinstance(current, yaml.MappingNode):
+                                for child_key, child_value in current.value:
+                                    pending_nodes.extend((child_key, child_value))
+                            elif isinstance(current, yaml.SequenceNode):
+                                pending_nodes.extend(current.value)
+                        mapping_end = node.end_mark.line + (
+                            1 if owned_end_line and node.end_mark.column > 0 else 0
+                        )
+                        if limit is not None:
+                            # Bound before the next sibling's dash line.
+                            mapping_end = min(mapping_end, limit)
+                        action_mapping_ends[action_line] = mapping_end
+                    # Mapping column = sibling column (explicit keys after "? ").
+                    action_key_indents[action_line] = (
+                        node.start_mark.column
+                        if node.start_mark is not None
+                        else key.start_mark.column
+                    )
+                    siblings = {
+                        sibling.start_mark.line: sibling.value
+                        for sibling, _ in node.value
+                        if isinstance(sibling, yaml.ScalarNode) and sibling.start_mark is not None
+                    }
+                    # A standalone explicit-key indicator is outside the
+                    # composed key span. Leave that mapping's layout alone.
+                    if any(
+                        lines[line].strip().removeprefix("- ").split("#", 1)[0].strip() == "?"
+                        for line in range(
+                            min(siblings) if node.start_mark is None else node.start_mark.line,
+                            max(siblings) + 1,
+                        )
+                        if line not in value_continuation_lines
+                    ):
+                        action_value_ends.pop(action_line)
+                    else:
+                        action_sibling_keys[action_line] = siblings
+                if isinstance(key, yaml.ScalarNode) and key.value in (
+                    _ACTION_PATH_SEGMENTS | {CONF_PARALLEL, "choose", "repeat"}
+                ):
+                    _collect_action_lines(value)
+        elif isinstance(node, yaml.SequenceNode):
+            for index, child in enumerate(node.value):
+                next_start = (
+                    node.value[index + 1].start_mark.line
+                    if index + 1 < len(node.value) and node.value[index + 1].start_mark is not None
+                    else None
+                )
+                _collect_action_lines(child, next_start, from_sequence=True)
+
+    try:
+        root = yaml.compose("".join(lines), Loader=yaml.SafeLoader)
+        if isinstance(root, yaml.MappingNode):
+            _collect_value_continuation_lines(root)
+            for key, value in root.value:
+                if isinstance(key, yaml.ScalarNode) and key.value in _ACTION_PATH_SEGMENTS:
+                    _collect_action_lines(value)
+    except (yaml.YAMLError, RecursionError):
+        return lines
 
     while i < n:
         line = lines[i]
@@ -1478,102 +1735,1164 @@ def _wrap_action_target_blocks(
             i += 1
             continue
 
-        indent = len(line) - len(raw_l)
-        if indent == 0 and ":" in line:
-            root_raw = line.split(":", 1)[0].strip().strip("'\"")
-            if root_raw.isidentifier():
-                current_root_section = root_raw
-                ancestor_indents.clear()
-
-        if current_root_section not in _ACTION_PATH_SEGMENTS:
-            result.append(line)
-            i += 1
-            continue
-
         has_dash = raw_l.startswith("- ")
-        after_dash = raw_l[2:].lstrip() if has_dash else raw_l
-        key, sep, val = after_dash.partition(":")
-        clean_key = key.strip().strip("'\"")
-        key_indent = len(line) - len(after_dash)
-        while ancestor_indents and key_indent <= ancestor_indents[-1][0]:
-            ancestor_indents.pop()
-        in_payload = any(k in _PAYLOAD_ANCESTOR_KEYS for _, k in ancestor_indents)
-        if sep and not val.split("#", 1)[0].strip():
-            ancestor_indents.append((key_indent, clean_key))
-
-        if not _is_service_action_call(sep, clean_key, val) or in_payload:
+        if i not in action_value_ends:
             result.append(line)
             i += 1
             continue
 
         action_indent = len(line) - len(raw_l)
-        child_lines, base_child_indent, j = _collect_action_child_lines(
-            lines, i + 1, action_indent, has_dash
+        child_start = max(i + 1, action_value_ends[i])
+        child_lines, _child_indent, j = _collect_action_child_lines(
+            lines,
+            child_start,
+            action_indent,
+            has_dash,
+            action_mapping_ends.get(i),
+            value_continuation_lines,
         )
 
-        if base_child_indent is None:
-            result.append(line)
-            i += 1
-            continue
-
-        has_target, target_chunks, other_chunks = _partition_target_chunks(
-            child_lines, i + 1, base_child_indent, target_keys, skipped_line_indices
-        )
-
-        if has_target or not target_chunks:
-            result.append(line)
-            result.extend(child_lines)
+        sibling_keys = action_sibling_keys[i]
+        mapping_start = min(sibling_keys)
+        base_child_indent = action_key_indents[i]
+        if CONF_TARGET in sibling_keys.values():
+            result.extend(lines[i:j])
             i = j
             continue
 
-        result.append(line)
-        result.extend(_format_wrapped_target_block(base_child_indent, target_chunks, other_chunks))
+        mapping_prefix = lines[mapping_start:child_start]
+        mapping_lines = [*mapping_prefix, *child_lines]
+        has_target, target_chunks, other_chunks = _partition_target_chunks(
+            mapping_lines, mapping_start, sibling_keys, target_keys, skipped_line_indices
+        )
+
+        # The main loop already emitted a sibling that precedes the action key.
+        prefix_count = i - mapping_start
+        if prefix_count:
+            del result[-prefix_count:]
+
+        if has_target or not target_chunks:
+            result.extend(lines[mapping_start:j])
+            i = j
+            continue
+
+        first_sibling_key = sibling_keys.get(mapping_start)
+        # The composed mapping starts after its own dash. Move the whole
+        # sequence prefix, including any shorthand outer parallel dash.
+        prefix = lines[mapping_start][:base_child_indent]
+        list_prefix = (
+            prefix
+            if first_sibling_key in target_keys and re.fullmatch(r" *(?:- +)+", prefix)
+            else ""
+        )
+        final_line_index = j - 1
+        final_key: str | None = None
+        for line_index in range(final_line_index, mapping_start - 1, -1):
+            if (key_at_line := sibling_keys.get(line_index)) is not None:
+                final_key = key_at_line
+                break
+        protect_trailing_block_scalar = bool(
+            final_key not in target_keys
+            and skipped_line_indices is not None
+            and final_line_index in skipped_line_indices
+            and not lines[final_line_index].endswith(("\n", "\r", "\x85", "\u2028", "\u2029"))
+        )
+        result.extend(
+            _format_wrapped_target_block(
+                base_child_indent,
+                target_chunks,
+                other_chunks,
+                list_prefix=list_prefix,
+                protect_trailing_block_scalar=protect_trailing_block_scalar,
+            )
+        )
         i = j
 
     return result
 
 
-def _modernize_jinja_expressions(text: str) -> str:
-    """Modernize math and conversion functions exclusively inside Jinja template expressions.
+_RE_JINJA_STRING: Final[re.Pattern[str]] = re.compile(_JINJA_STRING_PATTERN, re.DOTALL)
+_RE_JINJA_OPENER: Final[re.Pattern[str]] = re.compile(r"\{[{%#]")
+_RE_JINJA_RAW_START: Final[re.Pattern[str]] = re.compile(r"\{%[-+]?\s*raw\s*[-+]?%\}")
+_RE_JINJA_RAW_END: Final[re.Pattern[str]] = re.compile(r"\{%[-+]?\s*endraw\s*[-+]?%\}")
+
+
+def _jinja_tag_end(text: str, start: int) -> int | None:
+    """Find a tag's end with the same bracket balancing as the Jinja lexer."""
+    delimiter = "}}" if text[start + 1] == "{" else "%}"
+    closing: list[str] = []
+    brackets = {"(": ")", "[": "]", "{": "}"}
+    index = start + 2
+    while index < len(text):
+        if not closing and text.startswith(delimiter, index):
+            return index + len(delimiter)
+        char = text[index]
+        if char in "'\"":
+            literal = _RE_JINJA_STRING.match(text, index)
+            if literal is None:
+                return None
+            index = literal.end()
+            continue
+        if char in brackets:
+            closing.append(brackets[char])
+        elif char in ")]}" and (not closing or closing.pop() != char):
+            return None
+        index += 1
+    return None
+
+
+def _iter_template_tag_spans(text: str) -> Iterator[tuple[int, int]]:
+    """Yield tag spans, skipping Jinja comments and raw bodies."""
+    position = 0
+    while opener := _RE_JINJA_OPENER.search(text, position):
+        start = opener.start()
+        position = opener.end()
+        if opener.group() == "{#":
+            comment_end = text.find("#}", position)
+            if comment_end == -1:
+                return
+            position = comment_end + 2
+        elif raw := _RE_JINJA_RAW_START.match(text, start):
+            raw_end = _RE_JINJA_RAW_END.search(text, raw.end())
+            if raw_end is None:
+                return
+            position = raw_end.end()
+        elif (end := _jinja_tag_end(text, start)) is not None:
+            yield start, end
+            position = end
+
+
+def _yaml_scalar_spans(text: str) -> list[tuple[int, int]]:
+    """Return char spans of every YAML scalar in ``text`` (empty if unparseable)."""
+    try:
+        root = yaml.compose(text)
+    except (yaml.YAMLError, RecursionError):
+        return []
+    if root is None:
+        return []
+
+    def _offset(mark: yaml.Mark) -> int:
+        """Convert a YAML mark to a character offset.
+
+        ``mark.index`` is the loader's absolute character offset. Deriving
+        it from ``mark.column`` undercounts literal U+FEFF characters,
+        which the scanner does not count as a column.
+        """
+        return mark.index
+
+    spans: list[tuple[int, int]] = []
+
+    pending = [root]
+    seen: set[yaml.Node] = set()
+    while pending:
+        node = pending.pop()
+        if node in seen:
+            continue
+        seen.add(node)
+        if isinstance(node, yaml.ScalarNode):
+            if node.start_mark is not None and node.end_mark is not None:
+                spans.append((_offset(node.start_mark), _offset(node.end_mark)))
+        elif isinstance(node, yaml.MappingNode):
+            for key_node, value_node in node.value:
+                pending.extend((key_node, value_node))
+        elif isinstance(node, yaml.SequenceNode):
+            pending.extend(node.value)
+    spans.sort()
+    return spans
+
+
+def _blank_yaml_comments(text: str, scalar_spans: list[tuple[int, int]]) -> str:
+    """Blank YAML comment text (outside scalar spans), preserving offsets."""
+    if not scalar_spans:
+        return text
+    chars = list(text)
+    span_starts = [start for start, _end in scalar_spans]
+
+    def _in_scalar(position: int) -> bool:
+        """Return whether ``position`` lies inside a scalar span."""
+        index = bisect_right(span_starts, position) - 1
+        return index >= 0 and position < scalar_spans[index][1]
+
+    line_start = 0
+    while line_start < len(text):
+        line_end = text.find("\n", line_start)
+        if line_end == -1:
+            line_end = len(text)
+        for index in range(line_start, line_end):
+            if text[index] == "#" and not _in_scalar(index):
+                for blank_index in range(index, line_end):
+                    if chars[blank_index] not in "\r\n":
+                        chars[blank_index] = " "
+                break
+        line_start = line_end + 1
+    return "".join(chars)
+
+
+def _modernize_jinja_tag(
+    tag: str,
+    sites: Sequence[_MathSite],
+    quote: str,
+    *,
+    env: TemplateEnvironment,
+    math_bindings_unknown: bool = False,
+) -> str:
+    """Rewrite bare ``math.<attr>`` references in one tag using walker sites.
+
+    Raises:
+        ValueError: If textual references cannot be aligned with AST sites,
+            or a reference cannot be rewritten safely.
+    """
+    if math_bindings_unknown or (not sites and "math." not in tag):
+        return _RE_NUMBER_FILTER.sub(
+            lambda m: f"| {m.group(1)}(0)" if m.group(1) else m.group(0), tag
+        )
+
+    def _candidates(text: str) -> list[re.Match[str]]:
+        """Return bare math references outside string literals in ``text``."""
+        # Jinja names include Unicode continuations (e.g. the middle dot)
+        # that Python's regex word boundaries do not recognize.
+        names: dict[int, str] = {}
+        receivers: set[int] = set()
+        previous = before_previous = ""
+        previous_kind = ""
+        offset = 0
+        # Preserve source offsets across Jinja's newline normalization.
+        aligned = text.replace("\r\n", " \n").replace("\r", "\n")
+        for _, kind, value in env.lex(aligned):
+            if not aligned.startswith(value, offset):
+                raise ValueError("Math reference alignment failed")
+            if kind == "name":
+                names[offset] = value
+                if value == "math" and previous != ".":
+                    receivers.add(offset)
+            elif value == "(":
+                # Exclude postfix calls such as f (math).pi; operators like
+                # `not` instead introduce a grouped bare receiver.
+                if previous_kind == "name":
+                    if before_previous != "." and previous in {
+                        "and",
+                        "or",
+                        "not",
+                        "in",
+                        "if",
+                        "elif",
+                        "else",
+                        "do",
+                        "print",
+                    }:
+                        receivers.add(offset)
+                elif previous_kind not in {"integer", "float", "string"} and previous not in {
+                    ".",
+                    ")",
+                    "]",
+                    "}",
+                }:
+                    receivers.add(offset)
+            if kind != "whitespace":
+                before_previous, previous = previous, value
+                previous_kind = kind
+            offset += len(value)
+        found: list[re.Match[str]] = []
+        for match in _RE_MATH_CALL.finditer(text):
+            pos = match.start()
+            if pos not in receivers or names.get(match.start(1)) != match.group(1):
+                continue
+            found.append(match)
+        return found
+
+    candidates = _candidates(tag)
+    if len(candidates) != len(sites):
+        raise ValueError("Math reference alignment failed")
+    for match, site in zip(candidates, sites, strict=True):
+        if match.group(1) != site.attr:
+            raise ValueError("Math reference alignment failed")
+
+    def _is_bound(site: _MathSite) -> bool:
+        """Return whether either name may be locally bound for this site."""
+        return site.math_may_bound or site.attr_may_bound
+
+    def _is_round_call(match: re.Match[str]) -> bool:
+        """Identify a rounding call without copying the unprocessed tag."""
+        if match.group(1) not in _HA_MATH_ROUND_METHODS:
+            return False
+        end = match.end()
+        while end < len(tag) and tag[end] in " \t":
+            end += 1
+        return tag.startswith("(", end)
+
+    active_sites = list(sites)
+    result = tag
+    if _HA_MATH_ROUND_METHODS:
+        round_indexes = [
+            index
+            for index, (match, site) in enumerate(zip(candidates, sites, strict=True))
+            if not _is_bound(site) and _is_round_call(match)
+        ]
+        if round_indexes:
+            bare_round_starts = {
+                match.start() for match in candidates if match.group(1) in _HA_MATH_ROUND_METHODS
+            }
+            all_round = list(_RE_MATH_FLOOR_CEIL.finditer(tag))
+            if {m.start() for m in all_round} != bare_round_starts:
+                raise ValueError("Unsafe math round rewrite")
+            if any(
+                site.math_may_bound or site.attr_may_bound
+                for match, site in zip(candidates, sites, strict=True)
+                if _is_round_call(match)
+            ):
+                raise ValueError("Mixed bound and unbound math round calls")
+            result = _rewrite_floor_ceil_in_expr(tag, quote=quote)
+            consumed = set(round_indexes)
+            active_sites = [site for i, site in enumerate(sites) if i not in consumed]
+            candidates = _candidates(result)
+            if len(candidates) != len(active_sites) or any(
+                match.group(1) != site.attr
+                for match, site in zip(candidates, active_sites, strict=True)
+            ):
+                raise ValueError("Math reference alignment failed after round rewrite")
+
+    parts: list[str] = []
+    last = 0
+    for match, site in zip(candidates, active_sites, strict=True):
+        parts.append(result[last : match.start()])
+        # Core's log converts both operands to floats. Python's math.log
+        # also accepts integers too large for that conversion.
+        if _is_bound(site) or site.attr == "log":
+            parts.append(match.group(0))
+        elif match.group(1) not in _ALL_MATH_IDENTIFIERS:
+            raise ValueError("Unresolved math identifier in Jinja template")
+        elif (
+            match.start()
+            and match.group(0).startswith("(")
+            and ("_" + result[match.start() - 1]).isidentifier()
+        ):
+            # Preserve the separator in expressions such as not(math).pi.
+            parts.append(f"({match.group(1)})")
+        else:
+            parts.append(match.group(1))
+        last = match.end()
+    parts.append(result[last:])
+    result = "".join(parts)
+    return _RE_NUMBER_FILTER.sub(
+        lambda m: f"| {m.group(1)}(0)" if m.group(1) else m.group(0), result
+    )
+
+
+_UNKNOWN_VARIABLES_BINDING: Final[str] = "\0unknown_variables"
+"""Sentinel for names bound by an unresolved ``variables: !input``."""
+
+
+def _document_level_variable_names(text: str) -> dict[str, set[str]]:
+    """Return attach-time and run-time bindings keyed by their YAML section."""
+    try:
+        root = yaml.compose(text)
+    except (yaml.YAMLError, RecursionError):
+        return {}
+    if not isinstance(root, yaml.MappingNode):
+        return {}
+    bindings: dict[str, set[str]] = {}
+    for key_node, value_node in root.value:
+        if (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value in _HA_VARIABLE_BLOCK_KEYS
+            and isinstance(value_node, yaml.ScalarNode)
+            and value_node.tag == "!input"
+        ):
+            # The instance-supplied mapping keys are statically unknown.
+            bindings.setdefault(key_node.value, set()).add(_UNKNOWN_VARIABLES_BINDING)
+        elif (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value in _HA_VARIABLE_BLOCK_KEYS
+            and isinstance(value_node, yaml.MappingNode)
+        ):
+            for subkey_node, _subvalue_node in value_node.value:
+                if (
+                    isinstance(subkey_node, yaml.ScalarNode)
+                    and subkey_node.tag == "tag:yaml.org,2002:str"
+                    and isinstance(subkey_node.value, str)
+                ):
+                    bindings.setdefault(key_node.value, set()).add(subkey_node.value)
+    return bindings
+
+
+def _modernize_jinja_expressions(
+    text: str,
+    quote_hint: str | None = None,
+    mask_yaml_comments: bool = True,
+    initial_variable_names: Iterable[str] | None = None,
+) -> str:
+    """Modernize math references inside Jinja tags using one AST scope analysis.
+
+    The walker records, per textual tag, whether ``math`` or the referenced
+    name may be locally bound at that reference. Textual candidates are
+    aligned with walker sites; any mismatch aborts via ``ValueError`` so the
+    caller keeps the original content.
 
     Args:
         text: YAML or template string content.
+        quote_hint: Quote character to use for inserted literals when the
+            text is a decoded YAML scalar whose original quoting context
+            is known to the caller.
+        mask_yaml_comments: Blank YAML comments before parsing. Must be
+            False for extracted scalar content, where ``#`` is literal
+            text and masking could hide Jinja bindings.
+        initial_variable_names: Names already bound in the outermost
+            template scope (for example the blueprint's top-level
+            ``variables:`` keys), preserved instead of rewritten.
 
     Returns:
         String with Jinja template tags modernized.
 
     Raises:
         ValueError: If safe conversion is not possible.
-
     """
     if all(marker not in text for marker in JINJA_EXPRESSION_MARKERS):
         return text
+    blanked = _blank_yaml_comments(text, _yaml_scalar_spans(text)) if mask_yaml_comments else text
+    env = TemplateEnvironment(None)
+    try:
+        parser = _ElseRecordingParser(env, blanked)
+        ast = parser.parse()
+    except Exception as err:
+        raise ValueError("Unparseable Jinja template") from err
+    walker = _TemplateScopeWalker(env, parser.argument_positions, parser.print_ids)
+    initial_names = set(initial_variable_names or ())
+    try:
+        walker.run(
+            ast,
+            initial_scope=_TemplateScope(initial_names.copy(), initial_names.copy()),
+            explicit_else_ids=parser.explicit_else_ids,
+        )
+    except RecursionError as err:
+        # Deeply chained/nested expressions exhaust the walker recursion;
+        # honor the ValueError contract so callers keep the original text.
+        raise ValueError("Jinja template nested too deeply to modernize") from err
+    spans = list(_iter_template_tag_spans(blanked))
+    if len(spans) != len(walker.tag_sites):
+        raise ValueError("Jinja tag alignment failed")
+    parts: list[str] = []
+    last = 0
+    quote_parity = 0
+    previous_start = 0
+    for (start, end), sites in zip(spans, walker.tag_sites, strict=True):
+        parts.append(text[last:start])
+        quote = quote_hint
+        if quote is None:
+            line_break = max(
+                text.rfind("\n", previous_start, start),
+                text.rfind("\r", previous_start, start),
+            )
+            if line_break >= 0:
+                quote_parity = 0
+            quote_parity ^= text.count('"', max(previous_start, line_break + 1), start) % 2
+            previous_start = start
+            quote = "'" if quote_parity else '"'
+        parts.append(
+            _modernize_jinja_tag(
+                text[start:end],
+                sites,
+                quote,
+                env=env,
+                math_bindings_unknown=_UNKNOWN_VARIABLES_BINDING in initial_names,
+            )
+        )
+        last = end
+    parts.append(text[last:])
+    result = "".join(parts)
+    if result != text:
+        # Safety net: a rewritten template must still parse as Jinja.
+        # (Per-tag reparsing is impossible: statement fragments such as a
+        # lone ``{% macro %}`` opener do not parse standalone.)
+        try:
+            env.parse(result)
+        except Exception as err:
+            raise ValueError("Rewritten Jinja does not parse") from err
+    return result
 
-    def _sub_math(m: re.Match[str]) -> str:
-        ident = m.group(1)
-        return ident if ident in _ALL_MATH_IDENTIFIERS else m.group(0)
 
-    def _sub_number_filter(m: re.Match[str]) -> str:
-        ident = m.group(1)
-        return f"| {ident}(0)" if ident else m.group(0)
+def _is_plain_yaml_safe(value: str) -> bool:
+    """Return whether ``value`` can be emitted as a plain YAML scalar."""
+    if not value or value != value.strip():
+        return False
+    if "\n" in value or "\r" in value or ": " in value or " #" in value:
+        return False
+    if value.endswith(":") or value[0] in "-?:,[]{}#&*!|>'\"%@`":
+        return False
+    # U+0085 (NEL), U+2028 (LS), and U+2029 (PS) are YAML line breaks:
+    # emitted raw they break plain scalars (and fold to spaces in quoted
+    # forms on reparse), so they must never use plain/single-quoted forms.
+    return all(
+        ord(char) >= 0x20
+        and not 0x7F <= ord(char) <= 0x9F
+        and not 0xD800 <= ord(char) <= 0xDFFF
+        and char not in "\u2028\u2029\ufffe\uffff"
+        for char in value
+    )
 
-    def _sub_jinja(m: re.Match[str]) -> str:
-        s = m.group(0)
-        start_pos = m.start()
-        before_tag = text[:start_pos]
-        line_start = max(before_tag.rfind(_EOL_LF), before_tag.rfind(_EOL_CR)) + 1
-        prefix_on_line = before_tag[line_start:]
-        quote = "'" if prefix_on_line.count('"') % 2 == 1 else '"'
-        if _HA_MATH_ROUND_METHODS and _RE_MATH_ROUND_FILTER.search(s):
-            s = _rewrite_floor_ceil_in_expr(s, quote=quote)
-        s = _RE_NUMBER_FILTER.sub(_sub_number_filter, s)
-        if "math." in s:
-            s = _RE_MATH_CALL.sub(_sub_math, s)
-            if "math." in s:
-                raise ValueError("Unresolved math identifier in Jinja template")
-        return s
 
-    return _RE_JINJA_TAG.sub(_sub_jinja, text)
+def _encode_rewritten_yaml_scalar(style: str | None, new_value: str) -> str:
+    """Encode a rewritten scalar value in its original YAML style."""
+    has_surrogate = any(0xD800 <= ord(char) <= 0xDFFF for char in new_value)
+    if (
+        style == "'"
+        and not has_surrogate
+        and "\n" not in new_value
+        and "\r" not in new_value
+        and "\x85" not in new_value
+        and "\u2028" not in new_value
+        and "\u2029" not in new_value
+    ):
+        return "'" + new_value.replace("'", "''") + "'"
+    if style in (None, "") and _is_plain_yaml_safe(new_value):
+        return new_value
+    # Escape YAML-non-printable chars; ensure_ascii would break non-BMP pairs.
+    encoded = json.dumps(new_value, ensure_ascii=False)
+    for codepoint in (*range(0x7F, 0xA0), *range(0xD800, 0xE000), 0xFFFE, 0xFFFF):
+        encoded = encoded.replace(chr(codepoint), f"\\u{codepoint:04x}")
+    return encoded.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029")
+
+
+def _action_trigger_scalar_records(text: str) -> list[tuple[int, int, yaml.ScalarNode, bool]]:
+    """Return scalar spans, nodes, and whether they can render at run time."""
+    try:
+        root = yaml.compose(text)
+    except (yaml.YAMLError, RecursionError):
+        return []
+    if not isinstance(root, yaml.MappingNode):
+        return []
+
+    def _offset(mark: yaml.Mark) -> int:
+        """Convert a YAML mark to a character offset.
+
+        ``mark.index`` is the loader's absolute character offset. Deriving
+        it from ``mark.column`` undercounts literal U+FEFF characters,
+        which the scanner does not count as a column.
+        """
+        return mark.index
+
+    records: dict[tuple[int, int], tuple[yaml.ScalarNode, bool]] = {}
+    visited: set[tuple[int, bool, bool, bool]] = set()
+    literal_spans: set[tuple[int, int]] = set()
+
+    def _collect(
+        node: yaml.Node, run_time: bool, in_payload: bool = False, literal: bool = False
+    ) -> None:
+        """Collect scalar records, including both contexts for shared aliases."""
+        visit = (id(node), run_time, in_payload, literal)
+        if visit in visited:
+            return
+        visited.add(visit)
+        if isinstance(node, yaml.ScalarNode):
+            if node.start_mark is not None and node.end_mark is not None:
+                span = (_offset(node.start_mark), _offset(node.end_mark))
+                if literal:
+                    literal_spans.add(span)
+                previous = records.get(span)
+                records[span] = (node, run_time or (previous is not None and previous[1]))
+        elif isinstance(node, yaml.MappingNode):
+            for key_node, value_node in node.value:
+                field = key_node.value if isinstance(key_node, yaml.ScalarNode) else None
+                _collect(key_node, run_time, in_payload, literal)
+                _collect(
+                    value_node,
+                    run_time,
+                    in_payload or field in _PAYLOAD_ANCESTOR_KEYS,
+                    literal or (not in_payload and field in LITERAL_ACTION_FIELDS),
+                )
+        elif isinstance(node, yaml.SequenceNode):
+            for child in node.value:
+                _collect(child, run_time, in_payload, literal)
+
+    section_keys = _ACTION_PATH_SEGMENTS | _TRIGGER_PATH_SEGMENTS
+    for key_node, value_node in root.value:
+        if (
+            isinstance(key_node, yaml.ScalarNode)
+            and isinstance(key_node.value, str)
+            and key_node.value in section_keys
+        ):
+            _collect(value_node, run_time=key_node.value not in (CONF_TRIGGER, CONF_TRIGGERS))
+    return [
+        (start, end, *records[(start, end)])
+        for start, end in sorted(records.keys() - literal_spans)
+    ]
+
+
+def _zero_timeout(node: yaml.Node) -> bool:
+    """Recognize static zero durations without evaluating templates or inputs."""
+    if isinstance(node, yaml.ScalarNode):
+        return node.tag.startswith("tag:yaml.org,2002:") and bool(
+            re.fullmatch(r"0+(?::0+){0,2}(?:\.0+)?", node.value)
+        )
+    return (
+        isinstance(node, yaml.MappingNode)
+        and bool(node.value)
+        and all(
+            isinstance(key, yaml.ScalarNode)
+            and key.value in {"days", "hours", "minutes", "seconds", "milliseconds"}
+            and isinstance(value, yaml.ScalarNode)
+            and _zero_timeout(value)
+            for key, value in node.value
+        )
+    )
+
+
+def _variables_action_names(item: yaml.Node) -> set[str]:
+    """Return names bound by one ``variables:`` action mapping item."""
+    names: set[str] = set()
+    if not isinstance(item, yaml.MappingNode):
+        return names
+    for key_node, value_node in item.value:
+        if (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value == "variables"
+            and isinstance(value_node, yaml.ScalarNode)
+            and value_node.tag == "!input"
+        ):
+            # The instance-supplied mapping keys are statically unknown.
+            names.add(_UNKNOWN_VARIABLES_BINDING)
+        elif (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value == "variables"
+            and isinstance(value_node, yaml.MappingNode)
+        ):
+            for subkey_node, _subvalue_node in value_node.value:
+                if (
+                    isinstance(subkey_node, yaml.ScalarNode)
+                    and subkey_node.tag == "tag:yaml.org,2002:str"
+                    and isinstance(subkey_node.value, str)
+                ):
+                    names.add(subkey_node.value)
+    return names
+
+
+def _response_variable_name(item: yaml.Node) -> set[str]:
+    """Return the name bound by one action's ``response_variable`` key."""
+    if not isinstance(item, yaml.MappingNode):
+        return set()
+    for key_node, value_node in item.value:
+        if (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value == "response_variable"
+            and isinstance(value_node, yaml.ScalarNode)
+            and value_node.tag == "!input"
+        ):
+            # The instance-supplied response name is statically unknown.
+            return {_UNKNOWN_VARIABLES_BINDING}
+        if (
+            isinstance(key_node, yaml.ScalarNode)
+            and key_node.tag == "tag:yaml.org,2002:str"
+            and key_node.value == "response_variable"
+            and isinstance(value_node, yaml.ScalarNode)
+            and value_node.tag == "tag:yaml.org,2002:str"
+            and isinstance(value_node.value, str)
+            and value_node.value
+        ):
+            return {value_node.value}
+    return set()
+
+
+def _scalar_preceding_action_names(
+    text: str, domain: FunctionalDomain | str | None = None
+) -> dict[int, frozenset[str]]:
+    """Map scalar start offsets to names bound by preceding actions.
+
+    A ``variables:`` action binds its names for the actions that follow
+    it in the same sequence (and nested sequences executed after it), so
+    a later scalar referencing ``math`` must keep a user ``math`` instead
+    of rewriting to the HA global. Scalars inside the ``variables``
+    action itself see only the names bound before it.
+    """
+    result: dict[int, frozenset[str]] = {}
+    try:
+        root = yaml.compose(text)
+    except (yaml.YAMLError, RecursionError):
+        return result
+    if not isinstance(root, yaml.MappingNode):
+        return result
+
+    _executable_value_keys = (
+        _ACTION_PATH_SEGMENTS | _TRIGGER_PATH_SEGMENTS | {CONF_PARALLEL, "choose", "repeat"}
+    )
+
+    binding_summaries: dict[tuple[int, bool, bool], set[str]] = {}
+    relevant_names = (
+        _ALL_MATH_IDENTIFIERS | _HA_MATH_ROUND_METHODS | {"math", _UNKNOWN_VARIABLES_BINDING}
+    )
+    discovering = True
+
+    def _collect(
+        node: yaml.Node,
+        inherited: frozenset[str],
+        in_payload: bool = False,
+        in_executable_sequence: bool = False,
+        branch_kind: str | None = None,
+    ) -> set[str]:
+        """Discover bindings or collect scalar scopes using the discovered summaries."""
+        key = (id(node), in_payload, in_executable_sequence)
+        if discovering and key in binding_summaries:
+            return binding_summaries[key]
+        names = _walk(node, inherited, in_payload, in_executable_sequence, branch_kind)
+        names.intersection_update(relevant_names)
+        if discovering:
+            binding_summaries[key] = names
+        return names
+
+    def _walk(
+        node: yaml.Node,
+        inherited: frozenset[str],
+        in_payload: bool,
+        in_executable_sequence: bool,
+        branch_kind: str | None,
+    ) -> set[str]:
+        """Visit each child in the current pass."""
+        if isinstance(node, yaml.ScalarNode):
+            if (
+                not discovering
+                and node.start_mark is not None
+                and any(marker in node.value for marker in JINJA_EXPRESSION_MARKERS)
+            ):
+                result[node.start_mark.index] = inherited
+            if node.tag == "!input" and in_executable_sequence and not in_payload:
+                # Instance-supplied actions and trigger lists can introduce bindings.
+                return {_UNKNOWN_VARIABLES_BINDING}
+            return set()
+        if isinstance(node, yaml.MappingNode):
+            discovered: set[str] = set()
+            # A repeat body runs ``sequence`` before testing ``until``/``while``,
+            # so those fields see sequence bindings; ``count``/``for_each`` see entry scope.
+            # Earlier-iteration writes are live in the body itself.
+            repeat_bindings: set[str] = set()
+            repeat_sequence_ids: set[int] = set()
+            repeat_count = None
+            if not in_payload:
+                field_names = {
+                    key_node.value
+                    for key_node, _value in node.value
+                    if isinstance(key_node, yaml.ScalarNode) and isinstance(key_node.value, str)
+                }
+                if "sequence" in field_names and field_names & {
+                    "until",
+                    "while",
+                    "count",
+                    "for_each",
+                }:
+                    repeat_count = next(
+                        (
+                            value.value
+                            for key, value in node.value
+                            if isinstance(key, yaml.ScalarNode)
+                            and key.value == "count"
+                            and isinstance(value, yaml.ScalarNode)
+                            and value.tag in ("tag:yaml.org,2002:int", "tag:yaml.org,2002:str")
+                        ),
+                        None,
+                    )
+                    for key_node, value_node in node.value:
+                        if isinstance(key_node, yaml.ScalarNode) and key_node.value == "sequence":
+                            repeat_sequence_ids.add(id(value_node))
+                            if not discovering and repeat_count not in ("0", "1"):
+                                repeat_bindings.update(
+                                    binding_summaries[(id(value_node), False, True)]
+                                )
+            for key_node, value_node in node.value:
+                _collect(key_node, inherited, in_payload)
+                if id(value_node) in repeat_sequence_ids:
+                    writes = _collect(
+                        value_node,
+                        inherited | repeat_bindings,
+                        in_executable_sequence=True,
+                    )
+                    if repeat_count != "0":
+                        discovered.update(writes)
+                    continue
+                # A genuine ``variables:`` action mapping binds sequentially;
+                # every other payload-ancestor value is inert data.
+                is_payload_value = in_payload or (
+                    isinstance(key_node, yaml.ScalarNode)
+                    and isinstance(key_node.value, str)
+                    and key_node.value in _PAYLOAD_ANCESTOR_KEYS
+                    and not (
+                        key_node.value == "variables" and isinstance(value_node, yaml.MappingNode)
+                    )
+                )
+                if (
+                    not is_payload_value
+                    and isinstance(key_node, yaml.ScalarNode)
+                    and key_node.tag == "tag:yaml.org,2002:str"
+                    and key_node.value == "variables"
+                    and isinstance(value_node, yaml.MappingNode)
+                ):
+                    # Entries bind sequentially: an initializer sees only
+                    # preceding entries, never the name it assigns.
+                    current = set(inherited)
+                    for subkey_node, subvalue_node in value_node.value:
+                        _collect(subkey_node, frozenset(current))
+                        _collect(subvalue_node, frozenset(current), in_payload=True)
+                        if (
+                            isinstance(subkey_node, yaml.ScalarNode)
+                            and subkey_node.tag == "tag:yaml.org,2002:str"
+                            and subkey_node.value in relevant_names
+                        ):
+                            current.add(subkey_node.value)
+                elif is_payload_value:
+                    # Payload data is not executed: visit scalars with the
+                    # outer bindings but let nothing bound here escape.
+                    _collect(value_node, inherited, in_payload=True)
+                else:
+                    effective = inherited
+                    if (
+                        repeat_bindings
+                        and isinstance(key_node, yaml.ScalarNode)
+                        and key_node.value in ("until", "while")
+                    ):
+                        effective = frozenset(set(inherited) | repeat_bindings)
+                    key_name = (
+                        key_node.value
+                        if isinstance(key_node, yaml.ScalarNode) and isinstance(key_node.value, str)
+                        else None
+                    )
+                    child_executable = (
+                        (
+                            key_name in _executable_value_keys
+                            or (
+                                in_executable_sequence
+                                and isinstance(value_node, (yaml.MappingNode, yaml.SequenceNode))
+                            )
+                        )
+                        and key_name not in ("condition", "conditions")
+                        # A scalar service/action name (``action: !input svc``)
+                        # cannot bind variables; only block-shaped values can.
+                        and not (
+                            isinstance(value_node, yaml.ScalarNode)
+                            and key_name in _HA_SERVICE_ACTION_KEYS
+                        )
+                    )
+                    bindings = _collect(
+                        value_node,
+                        effective,
+                        in_executable_sequence=child_executable,
+                        branch_kind=key_name
+                        if child_executable
+                        and (
+                            key_name in _TRIGGER_PATH_SEGMENTS
+                            or key_name in (CONF_PARALLEL, "choose")
+                        )
+                        else None,
+                    )
+                    # Core handles an immediate timeout before attaching triggers.
+                    if key_name != CONF_WAIT_FOR_TRIGGER or not any(
+                        isinstance(k, yaml.ScalarNode) and k.value == "timeout" and _zero_timeout(v)
+                        for k, v in node.value
+                    ):
+                        discovered.update(bindings)
+            if not in_payload:
+                # A skipped action exports neither its own bindings nor
+                # those of nested sequences. Dynamic guards may still run.
+                if in_executable_sequence and any(
+                    isinstance(key, yaml.ScalarNode)
+                    and key.value == "enabled"
+                    and isinstance(value, yaml.ScalarNode)
+                    and value.tag == "tag:yaml.org,2002:bool"
+                    and value.value.lower() in ("false", "no", "off")
+                    for key, value in node.value
+                ):
+                    return set()
+                # A single (non-list) action mapping binds like a list item.
+                discovered.update(_variables_action_names(node))
+                discovered.update(_response_variable_name(node))
+            return set() if in_payload else discovered
+        if isinstance(node, yaml.SequenceNode):
+            if in_payload:
+                for child in node.value:
+                    _collect(child, inherited, in_payload=True)
+                return set()
+            bound = set(inherited)
+            discovered = set()
+            if node.tag == "!input" and in_executable_sequence:
+                discovered.add(_UNKNOWN_VARIABLES_BINDING)
+                bound.add(_UNKNOWN_VARIABLES_BINDING)
+            sibling_writes: Counter[str] = Counter()
+            if branch_kind == CONF_PARALLEL and not discovering:
+                for child in node.value:
+                    sibling_writes.update(binding_summaries[id(child), False, True])
+            for child in node.value:
+                child_scope = frozenset(bound)
+                if sibling_writes:
+                    own_writes = binding_summaries[id(child), False, True]
+                    child_scope |= {
+                        name
+                        for name, count in sibling_writes.items()
+                        if count > 1 or name not in own_writes
+                    }
+                child_bound = _collect(
+                    child, child_scope, in_executable_sequence=in_executable_sequence
+                )
+                if branch_kind is None:
+                    bound.update(child_bound)
+                discovered.update(child_bound)
+            return discovered
+        return set()
+
+    # Trigger ``variables:`` merge into the run scope: collect each
+    # trigger from a fresh scope and seed actions with their union.
+    trigger_values: list[yaml.Node] = []
+    action_values: list[yaml.Node] = []
+    is_script = False
+    for key_node, value_node in root.value:
+        if not (isinstance(key_node, yaml.ScalarNode) and isinstance(key_node.value, str)):
+            continue
+        if key_node.value in _TRIGGER_PATH_SEGMENTS:
+            trigger_values.append(value_node)
+        elif key_node.value in _ACTION_PATH_SEGMENTS:
+            action_values.append(value_node)
+        elif key_node.value == CONF_BLUEPRINT and isinstance(value_node, yaml.MappingNode):
+            is_script = any(
+                isinstance(field, yaml.ScalarNode)
+                and field.value == "domain"
+                and isinstance(value, yaml.ScalarNode)
+                and value.value == FunctionalDomain.SCRIPT
+                for field, value in value_node.value
+            )
+    for value_node in (*trigger_values, *action_values):
+        _collect(value_node, frozenset(), in_executable_sequence=True)
+    discovering = False
+    trigger_seed: set[str] = set()
+    for value_node in trigger_values:
+        if isinstance(value_node, yaml.SequenceNode):
+            if value_node.tag == "!input":
+                trigger_seed.add(_UNKNOWN_VARIABLES_BINDING)
+            for child in value_node.value:
+                trigger_seed.update(_collect(child, frozenset(), in_executable_sequence=True))
+        else:
+            trigger_seed.update(_collect(value_node, frozenset(), in_executable_sequence=True))
+    if is_script or domain == FunctionalDomain.SCRIPT:
+        # Script callers can pass arbitrary run variables, including math or pi.
+        trigger_seed.add(_UNKNOWN_VARIABLES_BINDING)
+    for value_node in action_values:
+        _collect(value_node, frozenset(trigger_seed), in_executable_sequence=True)
+    return result
+
+
+def _verified_folded_offsets(text: str, expected: Mapping[int, str]) -> set[int]:
+    """Compose once and identify rebuilt folded scalars with exact decoded values."""
+    try:
+        root = yaml.compose(text)
+    except (yaml.YAMLError, RecursionError):
+        return set()
+    stack: list[yaml.Node] = [root] if root is not None else []
+    visited: set[int] = set()
+    verified: set[int] = set()
+    while stack:
+        current = stack.pop()
+        if id(current) in visited:
+            continue
+        visited.add(id(current))
+        if isinstance(current, yaml.ScalarNode):
+            if (
+                current.style == ">"
+                and current.tag == "tag:yaml.org,2002:str"
+                and current.start_mark is not None
+                and current.value == expected.get(current.start_mark.index)
+            ):
+                verified.add(current.start_mark.index)
+        elif isinstance(current, yaml.MappingNode):
+            for key_node, value_node in current.value:
+                stack.append(key_node)
+                stack.append(value_node)
+        elif isinstance(current, yaml.SequenceNode):
+            stack.extend(current.value)
+    return verified
+
+
+def _block_scalar_body_start(raw: str) -> int | None:
+    """Return the offset after the first YAML line break."""
+    terminator = re.search(r"\r\n|[\r\n\x85\u2028\u2029]", raw)
+    return terminator.end() if terminator else None
+
+
+def _encode_folded_scalar(text: str, start: int, raw: str, value: str) -> tuple[str, str] | None:
+    """Rebuild a folded scalar and return its expected value for batch verification."""
+    body_start = _block_scalar_body_start(raw)
+    if body_start is None:
+        return None
+    body = raw[body_start:]
+    terminator = "\r\n" if raw[:body_start].endswith("\r\n") else raw[body_start - 1]
+    indent = ""
+    header = re.search(r">(?:[-+]?([1-9])|([1-9])[-+]?)", raw[:body_start])
+    if header is not None:
+        # An explicit indent is relative to the owner, not the first
+        # content line (which may contain significant extra whitespace).
+        explicit_indent = int(header.group(1) or header.group(2))
+        line_start = max(text.rfind(c, 0, start) for c in "\r\n\x85\u2028\u2029") + 1
+        prefix = text[line_start:start]
+        rest = prefix.lstrip(" ")
+        owner_column = rest_column = len(prefix) - len(rest)
+        while rest.startswith("- "):
+            after_dash = rest[2:]
+            after_stripped = after_dash.lstrip(" ")
+            after_column = rest_column + 2 + len(after_dash) - len(after_stripped)
+            if ":" in after_stripped:
+                owner_column = after_column
+                break
+            owner_column = rest_column
+            rest = after_stripped
+            rest_column = after_column
+        indent = " " * (owner_column + explicit_indent)
+    else:
+        for line in body.splitlines():
+            if line.strip():
+                indent = line[: len(line) - len(line.lstrip(" "))]
+                break
+    core = value.rstrip("\n")
+    lines = core.split("\n")
+    # Preserve the separator before the following key even when chomped.
+    physical_trailing = 0
+    end = len(body)
+    while end and body[end - 1] in "\r\n\x85\u2028\u2029":
+        end -= 2 if body.endswith("\r\n", 0, end) else 1
+        physical_trailing += 1
+    parts: list[str] = []
+    previous = 0
+    for index, line in enumerate(lines):
+        if not line:
+            continue
+        breaks = index - previous
+        # Only adjacent base-indented lines need an extra blank line.
+        if (
+            parts
+            and not lines[previous].startswith((" ", "\t"))
+            and not line.startswith((" ", "\t"))
+        ):
+            breaks += 1
+        parts.append(terminator * breaks + indent + line)
+        previous = index
+    trailing = max(len(value) - len(core), physical_trailing)
+    return raw[:body_start] + "".join(parts) + terminator * trailing, value
+
+
+def _modernize_yaml_scalar_values(text: str, domain: FunctionalDomain | str | None = None) -> str:
+    """Modernize Jinja in each action/trigger scalar in its own scope.
+
+    Every scalar is analyzed from its YAML-decoded value with a fresh
+    Jinja scope, so assignments in one scalar never bind references in
+    another, and YAML escapes are parsed as the text they decode to.
+    Scalars that cannot be aligned are left unchanged.
+    """
+    records = _action_trigger_scalar_records(text)
+    if not any(
+        node.tag == "tag:yaml.org,2002:str"
+        and any(marker in node.value for marker in JINJA_EXPRESSION_MARKERS)
+        for _start, _end, node, _run_time in records
+    ):
+        return text
+    bindings = _document_level_variable_names(text)
+    trigger_names = bindings.get(CONF_TRIGGER_VARIABLES, set())
+    run_time_names = trigger_names | bindings.get(CONF_VARIABLES, set())
+    preceding_names = _scalar_preceding_action_names(text, domain)
+    replacements: list[tuple[int, int, str]] = []
+    folded_values: dict[int, str] = {}
+    for start, end, node, run_time in records:
+        variable_names = run_time_names if run_time else trigger_names
+        record_initial_names = variable_names | preceding_names.get(start, frozenset())
+        # Only str-tagged scalars may be rewritten (else tags are lost).
+        if node.tag != "tag:yaml.org,2002:str":
+            continue
+        raw = text[start:end]
+        if node.style == ">":
+            # Folded: analyze decoded value; re-encode by inverse folding, verified.
+            decoded_folded = node.value
+            if not isinstance(decoded_folded, str) or all(
+                marker not in decoded_folded for marker in JINJA_EXPRESSION_MARKERS
+            ):
+                continue
+            try:
+                folded_new_value = _modernize_jinja_expressions(
+                    decoded_folded,
+                    mask_yaml_comments=False,
+                    initial_variable_names=record_initial_names,
+                )
+            except ValueError:
+                continue
+            if folded_new_value == decoded_folded:
+                continue
+            if encoded := _encode_folded_scalar(text, start, raw, folded_new_value):
+                replacement, folded_values[start] = encoded
+                replacements.append((start, end, replacement))
+            continue
+        if node.style == "|":
+            body_start = _block_scalar_body_start(raw)
+            if body_start is None:
+                continue
+            body = raw[body_start:]
+            if all(marker not in body for marker in JINJA_EXPRESSION_MARKERS):
+                continue
+            try:
+                new_body = _modernize_jinja_expressions(
+                    body, mask_yaml_comments=False, initial_variable_names=record_initial_names
+                )
+            except ValueError:
+                continue
+            if new_body != body:
+                replacements.append((start, end, raw[:body_start] + new_body))
+            continue
+        decoded = node.value
+        if not isinstance(decoded, str) or all(
+            marker not in decoded for marker in JINJA_EXPRESSION_MARKERS
+        ):
+            continue
+        try:
+            new_value = _modernize_jinja_expressions(
+                decoded,
+                quote_hint="'" if node.style == '"' else None,
+                mask_yaml_comments=False,
+                initial_variable_names=record_initial_names,
+            )
+        except ValueError:
+            continue
+        if new_value != decoded:
+            replacements.append((start, end, _encode_rewritten_yaml_scalar(node.style, new_value)))
+    if not replacements:
+        return text
+
+    def _render() -> tuple[str, dict[int, str], dict[int, int]]:
+        """Build the candidate and map folded source offsets to candidate offsets."""
+        parts: list[str] = []
+        last = 0
+        shift = 0
+        expected: dict[int, str] = {}
+        source_offsets: dict[int, int] = {}
+        for start, end, replacement in replacements:
+            parts.extend((text[last:start], replacement))
+            if start in folded_values:
+                expected[start + shift] = folded_values[start]
+                source_offsets[start + shift] = start
+            shift += len(replacement) - (end - start)
+            last = end
+        parts.append(text[last:])
+        return "".join(parts), expected, source_offsets
+
+    candidate, expected, source_offsets = _render()
+    if expected:
+        invalid = expected.keys() - _verified_folded_offsets(candidate, expected)
+        if invalid:
+            rejected = {source_offsets[offset] for offset in invalid}
+            replacements = [edit for edit in replacements if edit[0] not in rejected]
+            candidate, expected, _ = _render()
+            # Restoring a rejected edit can change the context of another one.
+            if expected and expected.keys() - _verified_folded_offsets(candidate, expected):
+                replacements = [edit for edit in replacements if edit[0] not in folded_values]
+                candidate, _, _ = _render()
+    try:
+        yaml_util.parse_yaml(candidate)
+    except (HomeAssistantError, ValueError, KeyError, AttributeError, IndexError, RecursionError):
+        _LOGGER.debug("Per-scalar Jinja modernization produced invalid YAML; reverting")
+        return text
+    return candidate
 
 
 def _derive_value_for_path(path: str) -> object | None:
@@ -1964,19 +3283,6 @@ class SyntheticDummyValues(set[str]):
         """
         super().__init__(synthetic_ids)
         self.entries: tuple[SyntheticDummyEntry, ...] = tuple(entries)
-        self._entries_by_input: dict[str, SyntheticDummyEntry] = {
-            entry.input_name: entry for entry in self.entries
-        }
-
-    @property
-    def entries_by_input(self) -> Mapping[str, SyntheticDummyEntry]:
-        """Mapping of input names to their corresponding dummy entries.
-
-        Returns:
-            Dictionary mapping input names to SyntheticDummyEntry records.
-
-        """
-        return self._entries_by_input
 
     def maps_failing_path_to_input(
         self,
@@ -2673,6 +3979,141 @@ def is_dummy_validation_error(
     return False
 
 
+def _infer_template_macros(
+    ast: nodes.Template,
+) -> tuple[dict[int, list[nodes.Call]], dict[int, nodes.Macro]]:
+    """Infer macro call sites and top-level call-block callback macros."""
+    macros = list(ast.find_all(nodes.Macro))
+    counts = Counter(macro.name for macro in macros)
+    rebound = {name.name for name in ast.find_all(nodes.Name) if name.ctx != "load"}
+    rebound.update(node.target for node in ast.find_all(nodes.Import))
+    rebound.update(
+        item if isinstance(item, str) else item[1]
+        for node in ast.find_all(nodes.FromImport)
+        for item in node.names
+    )
+    call_sites = [call for call in ast.find_all(nodes.Call) if isinstance(call.node, nodes.Name)]
+    direct_call_name_ids = {id(call.node) for call in call_sites}
+    calls_by_name: dict[str, list[nodes.Call]] = {}
+    for call in call_sites:
+        if isinstance(call.node, nodes.Name):
+            calls_by_name.setdefault(call.node.name, []).append(call)
+    reused_as_value = {
+        name.name
+        for name in ast.find_all(nodes.Name)
+        if name.ctx == _AST_CTX_LOAD and id(name) not in direct_call_name_ids
+    }
+    macro_calls: dict[int, list[nodes.Call]] = {}
+    for macro in macros:
+        if (
+            counts[macro.name] == 1
+            and macro.name not in rebound
+            and macro.name not in reused_as_value
+        ):
+            macro_calls[id(macro)] = list(calls_by_name.get(macro.name, ()))
+    callback_macros: dict[int, nodes.Macro] = {}
+    top_level_macros: dict[str, nodes.Macro] = {}
+    for node in ast.body:
+        if isinstance(node, nodes.Macro) and counts[node.name] == 1 and node.name not in rebound:
+            top_level_macros[node.name] = node
+        elif (
+            isinstance(node, nodes.CallBlock)
+            and isinstance(node.call.node, nodes.Name)
+            and (macro := top_level_macros.get(node.call.node.name)) is not None
+        ):
+            callback_macros[id(node)] = macro
+    return macro_calls, callback_macros
+
+
+def _literal_expansion_keyword_names(node: nodes.Node) -> set[str] | None:
+    """Return keyword names from a literal ``**`` mapping, or None if unknown."""
+    if not isinstance(node, nodes.Dict):
+        return None
+    names: set[str] = set()
+    for pair in node.items:
+        key = pair.key
+        if not isinstance(key, nodes.Const) or not isinstance(key.value, str):
+            return None
+        names.add(key.value)
+    return names
+
+
+def _call_supplied_parameter_names(
+    call: nodes.Call,
+    parameter_names: Sequence[str],
+) -> set[str] | None:
+    """Return parameter names a call supplies, or None for an unresolved expansion.
+
+    Literal ``*[a, b]`` and ``**{'name': value}`` expansions are resolved so
+    callers can recognize arguments that are supplied through them. Any
+    non-literal expansion makes the full supplied set unknown.
+    """
+    names = set(parameter_names)
+    supplied = {str(keyword.key) for keyword in call.kwargs} & names
+    supplied.update(
+        parameter_names[index]
+        for index, _argument in enumerate(call.args)
+        if index < len(parameter_names)
+    )
+    if call.dyn_args is not None:
+        if not isinstance(call.dyn_args, (nodes.List, nodes.Tuple)):
+            return None
+        start = len(call.args)
+        supplied.update(parameter_names[start : start + len(call.dyn_args.items)])
+    if call.dyn_kwargs is not None:
+        expanded = _literal_expansion_keyword_names(call.dyn_kwargs)
+        if expanded is None:
+            return None
+        supplied.update(expanded & names)
+    return supplied
+
+
+def _call_explicit_parameter_names(
+    call: nodes.Call,
+    parameter_names: Sequence[str],
+) -> set[str]:
+    """Return parameter names a call supplies through explicit arguments only.
+
+    Positional and keyword arguments are always known; unresolved
+    ``*args``/``**kwargs`` expansions contribute nothing here, so a name
+    is reported only when this call provably supplies it.
+    """
+    supplied = {str(keyword.key) for keyword in call.kwargs} & set(parameter_names)
+    supplied.update(
+        parameter_names[index]
+        for index, _argument in enumerate(call.args)
+        if index < len(parameter_names)
+    )
+    return supplied
+
+
+def _default_evaluation_scopes(
+    calls: Sequence[nodes.Call],
+    parameter_names: Sequence[str],
+    index: int,
+    arg_name: str | None,
+) -> tuple[list[set[str]], bool]:
+    """Return known supplied names for calls that evaluate one default.
+
+    The boolean result reports whether an unresolved expansion prevents the
+    caller from proving which names are available while the default runs.
+    """
+    definite: list[set[str]] = []
+    uncertain = False
+    for call in calls:
+        supplied = _call_supplied_parameter_names(call, parameter_names)
+        if supplied is None:
+            if arg_name not in _call_explicit_parameter_names(call, parameter_names):
+                uncertain = True
+            continue
+        if arg_name is not None and arg_name in supplied:
+            continue
+        if index < len(call.args) and call.dyn_args is None:
+            continue
+        definite.append(supplied)
+    return definite, uncertain
+
+
 def _extract_target_names(target: nodes.Node, names: set[str]) -> None:
     """Extract variable names targeted by an assignment or iteration node.
 
@@ -2705,6 +4146,11 @@ def _check_math_getattr_usage(
 
     """
     attr_name = node.attr
+    if attr_name == "log" and attr_name in env.globals:
+        return (
+            f"line {node.lineno}: {_MATH_UNAVAILABLE_MSG} "
+            "Review 'math.log' manually: Home Assistant's 'log' converts its operands to floats."
+        )
     if attr_name in env.globals:
         return (
             f"line {node.lineno}: {_MATH_UNAVAILABLE_MSG} "
@@ -2723,75 +4169,634 @@ def _check_math_getattr_usage(
     )
 
 
-class _ScopedMathInspector:
-    """Jinja AST inspector for undeclared math usages honoring local scopes and shadowing."""
+@dataclass
+class _MathSite:
+    """One ``math.<attr>`` reference with scope facts at its evaluation point."""
 
-    def __init__(self, env: TemplateEnvironment) -> None:
-        """Initialize inspector with template environment.
+    attr: str
+    math_may_bound: bool
+    attr_may_bound: bool
+
+
+@dataclass
+class _TemplateScope:
+    """Definite and may-bound name sets at one program point."""
+
+    definite: set[str]
+    may: set[str]
+    local_may: set[str] = field(default_factory=set)
+
+    def copy(self) -> _TemplateScope:
+        """Return an independent copy of both sets."""
+        return _TemplateScope(set(self.definite), set(self.may), set(self.local_may))
+
+    def child(self) -> _TemplateScope:
+        """Inherit visible names and start a fresh lexical binding set."""
+        return _TemplateScope(set(self.definite), set(self.may))
+
+    def bind(self, name: str) -> None:
+        """Record a name as definitely and possibly bound."""
+        self.definite.add(name)
+        self.may.add(name)
+        self.local_may.add(name)
+
+    def bind_all(self, names: Iterable[str]) -> None:
+        """Record every name as definitely and possibly bound."""
+        for name in names:
+            self.bind(name)
+
+
+def _target_names(target: nodes.Node) -> set[str]:
+    """Return bare names bound by an assignment or iteration target."""
+    names: set[str] = set()
+    _extract_target_names(target, names)
+    return names
+
+
+def _collect_may_assignment_names(statements: Sequence[nodes.Node], names: set[str]) -> None:
+    """Collect names possibly bound by statements, respecting nested scopes."""
+    for statement in statements:
+        if isinstance(statement, (nodes.Assign, nodes.AssignBlock)):
+            names.update(_target_names(statement.target))
+        elif isinstance(statement, nodes.If):
+            _collect_may_assignment_names(statement.body, names)
+            for elif_node in statement.elif_:
+                _collect_may_assignment_names(elif_node.body, names)
+            _collect_may_assignment_names(statement.else_, names)
+        elif isinstance(statement, nodes.Macro):
+            names.add(statement.name)
+        elif isinstance(statement, nodes.Import):
+            if isinstance(statement.target, str):
+                names.add(statement.target)
+        elif isinstance(statement, nodes.FromImport):
+            for item in statement.names:
+                names.add(str(item[1]) if isinstance(item, tuple) else str(item))
+
+
+def _definite_assignment_names(statements: Sequence[nodes.Node]) -> set[str]:
+    """Return names bound on every execution path through a statement list."""
+    definite: set[str] = set()
+    for statement in statements:
+        if isinstance(statement, (nodes.Assign, nodes.AssignBlock)):
+            definite.update(_target_names(statement.target))
+        elif isinstance(statement, nodes.Macro):
+            definite.add(statement.name)
+        elif isinstance(statement, nodes.Import):
+            if isinstance(statement.target, str):
+                definite.add(statement.target)
+        elif isinstance(statement, nodes.FromImport):
+            for item in statement.names:
+                definite.add(str(item[1]) if isinstance(item, tuple) else str(item))
+        elif isinstance(statement, nodes.If):
+            branches = [_definite_assignment_names(statement.body)]
+            for elif_node in statement.elif_:
+                branches.append(_definite_assignment_names(elif_node.body))
+            if statement.else_:
+                branches.append(_definite_assignment_names(statement.else_))
+            else:
+                # No else: the implicit empty branch assigns nothing.
+                branches.append(set())
+            if branches:
+                definite.update(set.intersection(*branches))
+    return definite
+
+
+class _ElseRecordingParser(Parser):
+    """Jinja parser recording ``If``/``For`` nodes with an explicit else.
+
+    Jinja's AST cannot distinguish an explicit empty ``else`` from an
+    absent one (both yield ``else_ == []``), but textual tag alignment
+    counts the ``{% else %}`` tag either way.
+    """
+
+    def __init__(
+        self,
+        environment: TemplateEnvironment,
+        source: str,
+        name: str | None = None,
+        filename: str | None = None,
+        state: str | None = None,
+    ) -> None:
+        """Initialize the recording parser state."""
+        super().__init__(environment, source, name, filename, state)
+        self.explicit_else_ids: set[int] = set()
+        self._else_seen_stack: list[bool] = []
+        self.argument_positions: dict[int, int] = {}
+        self.print_ids: set[int] = set()
+        self._argument_position = 0
+
+    def parse_print(self) -> nodes.Output:
+        """Record print statements, which may contain several expressions in one tag."""
+        node = super().parse_print()
+        self.print_ids.add(id(node))
+        return node
+
+    def parse_expression(self, with_condexpr: bool = True) -> nodes.Expr:
+        """Record expression order, including interleaved call argument kinds."""
+        self._argument_position += 1
+        position = self._argument_position
+        expression = super().parse_expression(with_condexpr)
+        self.argument_positions[id(expression)] = position
+        return expression
+
+    def parse_statements(
+        self, end_tokens: tuple[str, ...], drop_needle: bool = False
+    ) -> list[nodes.Node]:
+        """Record when an if/for body terminates at an explicit else tag."""
+        result = super().parse_statements(end_tokens, drop_needle=drop_needle)
+        if self._else_seen_stack and not drop_needle and self.stream.current.test("name:else"):
+            self._else_seen_stack[-1] = True
+        return result
+
+    def parse_if(self) -> nodes.If:
+        """Parse an if statement, recording explicit-else ownership."""
+        self._else_seen_stack.append(False)
+        try:
+            node = super().parse_if()
+        finally:
+            has_else = self._else_seen_stack.pop()
+        if has_else:
+            self.explicit_else_ids.add(id(node))
+        return node
+
+    def parse_for(self) -> nodes.For:
+        """Parse a for statement, recording explicit-else ownership."""
+        self._else_seen_stack.append(False)
+        try:
+            node = super().parse_for()
+        finally:
+            has_else = self._else_seen_stack.pop()
+        if has_else:
+            self.explicit_else_ids.add(id(node))
+        return node
+
+
+class _TemplateScopeWalker:
+    """Walk a Jinja AST once, recording math sites per tag and inspector errors.
+
+    Scope semantics mirror Jinja evaluation: ``if`` assignments persist as a
+    union, loop/with/macro/call/filter/capture bodies do not leak bindings,
+    filter arguments are evaluated after their body, and macro bodies and
+    defaults may see later enclosing bindings (call-time evaluation).
+    """
+
+    def __init__(
+        self,
+        env: TemplateEnvironment,
+        argument_positions: Mapping[int, int] | None = None,
+        print_ids: set[int] | None = None,
+    ) -> None:
+        """Initialize walker with template environment.
 
         Args:
             env: Template environment.
-
+            argument_positions: Source order of parsed expressions, when available.
+            print_ids: Output nodes produced by print statements.
         """
         self._env = env
+        self._argument_positions = argument_positions or {}
+        self._print_ids = print_ids or set()
         ha_math_globals = sorted(_PYTHON_MATH_NAMES & set(env.globals.keys()))
         self._math_globals_desc = (
             f" (available globals: {', '.join(ha_math_globals)})" if ha_math_globals else ""
         )
         self.errors: list[str] = []
         self.reported_math_lines: set[int] = set()
+        self.tag_sites: list[list[_MathSite]] = []
+        self._owner_stack: list[list[_MathSite]] = []
+        self._suppress_errors = 0
+        self._explicit_else_ids: set[int] = set()
+        self._frame_may_stack: list[set[str]] = []
+        self._macro_calls: dict[int, list[nodes.Call]] = {}
+        self._callback_macros: dict[int, nodes.Macro] = {}
+        self._call_definite: dict[int, frozenset[str]] = {}
+        self._call_may_frames: dict[int, tuple[tuple[int, frozenset[str]], ...]] = {}
+        self._call_raw_may: dict[int, frozenset[str]] = {}
+        self._call_enclosing_macro: dict[int, int] = {}
+        self._deferred_macro_errors: dict[int, list[str]] = {}
+        # Errors from one parameter's default, tagged with that parameter
+        # so only calls evaluating the default are judged against them.
+        self._deferred_default_errors: dict[int, list[tuple[str | None, str]]] = {}
+        # Frame ids + live definite sets: macros see only defining frames.
+        self._frame_stack: list[tuple[int, set[str]]] = []
+        self._lexical_scopes: list[_TemplateScope] = []
+        self._next_frame_id = 0
+        self._macro_def_frames: dict[int, tuple[int, ...]] = {}
+        self._macro_node_by_id: dict[int, nodes.Macro] = {}
+        self._macro_id_by_name: dict[str, int] = {}
+        self._call_frames: dict[int, tuple[tuple[int, frozenset[str]], ...]] = {}
+        # Macro body/default sites with body-local and in-defaults facts.
+        self._macro_context_stack: list[tuple[int, frozenset[str], int]] = []
+        self._call_checked_macros: dict[int, frozenset[int]] = {}
+        self._resolved_call_cache: dict[
+            tuple[int, frozenset[int]],
+            tuple[dict[int, frozenset[str]], dict[int, frozenset[str]]] | None,
+        ] = {}
+        self._macro_defaults_depth = 0
+        self._macro_sites: dict[int, list[tuple[_MathSite, bool, bool, bool, bool, bool]]] = {}
 
-    def inspect(self, ast: nodes.Node) -> list[str]:
-        """Inspect the AST and return collected error messages.
+    def _enclosing_frame_may(self) -> set[str]:
+        """Return names possibly bound later in any enclosing lexical frame."""
+        names: set[str] = set()
+        for frame_names in self._frame_may_stack:
+            names.update(frame_names)
+        return names
+
+    def run(
+        self,
+        ast: nodes.Node,
+        initial_scope: _TemplateScope | None = None,
+        explicit_else_ids: set[int] | None = None,
+    ) -> list[str]:
+        """Walk the AST, filling ``tag_sites`` and ``errors``.
 
         Args:
             ast: Root Jinja AST node.
+            initial_scope: Scope to start from, or None for an empty scope.
+            explicit_else_ids: Ids of If/For nodes with an explicit else tag.
 
         Returns:
-            List of compatibility error strings.
-
+            Collected inspector error strings.
         """
-        self._visit(ast, set())
+        scope = initial_scope or _TemplateScope(set(), set())
+        scope.local_may.update(scope.may)
+        if explicit_else_ids is not None:
+            self._explicit_else_ids = explicit_else_ids
+        if isinstance(ast, nodes.Template):
+            self._macro_calls, self._callback_macros = _infer_template_macros(ast)
+            for macro in ast.find_all(nodes.Macro):
+                self._macro_node_by_id[id(macro)] = macro
+                if id(macro) in self._macro_calls:
+                    self._macro_id_by_name[macro.name] = id(macro)
+            self._visit_statements(ast.body, scope)
+        else:
+            self._visit(ast, scope)
+        self._resolve_deferred_macro_errors()
+        self._resolve_macro_body_sites()
         return self.errors
 
-    def _check_math_getattr(self, node: nodes.Getattr, scope: set[str]) -> bool:
-        """Check for math attribute access when math is not in scope.
+    def _call_supplied_names(self, call: nodes.Call, macro_id: int) -> set[str]:
+        """Return parameters one call supplies to its macro (explicit if unresolved)."""
+        macro = self._macro_node_by_id.get(macro_id)
+        if macro is None:
+            return set()
+        param_names = [arg.name for arg in macro.args if isinstance(arg, nodes.Name)]
+        supplied = _call_supplied_parameter_names(call, param_names)
+        return _call_explicit_parameter_names(call, param_names) if supplied is None else supplied
 
-        Args:
-            node: Getattr node to check.
-            scope: Currently active variable scope.
+    def _call_checked_macro_ids(self, call: nodes.Call) -> frozenset[int]:
+        """Return macros whose visiting membership can affect this call."""
+        checked: set[int] = set()
+        seen_calls: set[int] = set()
+        stack: list[nodes.Call] = [call]
+        while stack:
+            current = stack.pop()
+            if id(current) in seen_calls:
+                continue
+            seen_calls.add(id(current))
+            if (cached := self._call_checked_macros.get(id(current))) is not None:
+                checked.update(cached)
+                continue
+            if isinstance(current.node, nodes.Name):
+                callee = self._macro_id_by_name.get(current.node.name)
+                if callee is not None:
+                    checked.add(callee)
+            enclosing = self._call_enclosing_macro.get(id(current))
+            if enclosing is not None:
+                checked.add(enclosing)
+                stack.extend(self._macro_calls.get(enclosing) or [])
+        result = self._call_checked_macros[id(call)] = frozenset(checked)
+        return result
 
-        Returns:
-            True if an undeclared math attribute usage was reported.
+    def _resolved_call_frame_maps(
+        self, call: nodes.Call, visiting: frozenset[int] = frozenset()
+    ) -> tuple[dict[int, frozenset[str]], dict[int, frozenset[str]]] | None:
+        """Return cached resolved maps; key on the visiting subset that matters."""
+        if visiting:
+            checked = self._call_checked_macros.get(id(call))
+            if checked is None:
+                checked = self._call_checked_macro_ids(call)
+            visiting_key = visiting & checked
+        else:
+            visiting_key = visiting
+        cache_key = (id(call), visiting_key)
+        if cache_key in self._resolved_call_cache:
+            return self._resolved_call_cache[cache_key]
+        resolved = self._resolve_call_frame_maps_uncached(call, visiting)
+        self._resolved_call_cache[cache_key] = resolved
+        return resolved
 
+    def _resolve_call_frame_maps_uncached(
+        self, call: nodes.Call, visiting: frozenset[int] = frozenset()
+    ) -> tuple[dict[int, frozenset[str]], dict[int, frozenset[str]]] | None:
+        """Return shared-frame definite/may maps for one known macro call."""
+        if not isinstance(call.node, nodes.Name) or call.node.ctx != _AST_CTX_LOAD:
+            return None
+        macro_id = self._macro_id_by_name.get(call.node.name)
+        if macro_id is None or macro_id in visiting:
+            return None
+        def_frames = self._macro_def_frames.get(macro_id)
+        if def_frames is None:
+            return None
+        definite: dict[int, frozenset[str]] = dict(self._call_frames.get(id(call), ()))
+        may: dict[int, frozenset[str]] = dict(self._call_may_frames.get(id(call), ()))
+        enclosing_id = self._call_enclosing_macro.get(id(call))
+        if enclosing_id is not None:
+            if enclosing_id == macro_id or enclosing_id in visiting:
+                return None
+            enclosing_calls = self._macro_calls.get(enclosing_id) or []
+            if not enclosing_calls:
+                return None
+            resolved_enclosing: list[
+                tuple[dict[int, frozenset[str]], dict[int, frozenset[str]]]
+            ] = []
+            for enclosing_call in enclosing_calls:
+                resolved = self._resolved_call_frame_maps(enclosing_call, visiting | {macro_id})
+                if resolved is None:
+                    return None
+                resolved_enclosing.append(resolved)
+            for frame_id in self._macro_def_frames.get(enclosing_id, ()):
+                if frame_id in definite:
+                    common = set(resolved_enclosing[0][0].get(frame_id, frozenset()))
+                    for item in resolved_enclosing[1:]:
+                        common.intersection_update(item[0].get(frame_id, frozenset()))
+                    definite[frame_id] = frozenset(common)
+                    may[frame_id] = frozenset().union(
+                        *(item[1].get(frame_id, frozenset()) for item in resolved_enclosing)
+                    )
+        shared = set(def_frames)
+        return (
+            {fid: names for fid, names in definite.items() if fid in shared},
+            {fid: names for fid, names in may.items() if fid in shared},
+        )
+
+    def _call_shadowed_unsupplied_params(self, call: nodes.Call, macro_id: int) -> set[str]:
+        """Return params this call omits without a default, shadowing outer names."""
+        macro = self._macro_node_by_id.get(macro_id)
+        if macro is None:
+            return set()
+        param_names = [arg.name for arg in macro.args if isinstance(arg, nodes.Name)]
+        supplied = _call_supplied_parameter_names(call, param_names)
+        if supplied is None:
+            return set()
+        defaulted: set[str] = set()
+        if macro.defaults:
+            defaulted = set(param_names[len(param_names) - len(macro.defaults) :])
+        return set(param_names) - supplied - defaulted
+
+    def _call_visible_definite(self, call: nodes.Call) -> frozenset[str] | None:
+        """Return names definitely visible to the callee macro at one call point."""
+        raw = self._call_definite.get(id(call))
+        if not isinstance(call.node, nodes.Name) or call.node.ctx != _AST_CTX_LOAD:
+            return raw
+        macro_id = self._macro_id_by_name.get(call.node.name)
+        if macro_id is None or self._call_frames.get(id(call)) is None:
+            return raw
+        resolved = self._resolved_call_frame_maps(call)
+        if resolved is None:
+            return None
+        visible: set[str] = set()
+        for names in resolved[0].values():
+            visible.update(names)
+        visible.update(self._call_supplied_names(call, macro_id))
+        visible.difference_update(self._call_shadowed_unsupplied_params(call, macro_id))
+        return frozenset(visible)
+
+    def _call_visible_may(self, call: nodes.Call) -> frozenset[str] | None:
+        """Return names possibly visible to the callee macro at one call point."""
+        raw = self._call_raw_may.get(id(call))
+        if not isinstance(call.node, nodes.Name) or call.node.ctx != _AST_CTX_LOAD:
+            return raw
+        macro_id = self._macro_id_by_name.get(call.node.name)
+        if macro_id is None or self._call_frames.get(id(call)) is None:
+            return raw
+        resolved = self._resolved_call_frame_maps(call)
+        if resolved is None:
+            return None
+        visible: set[str] = set()
+        for names in resolved[1].values():
+            visible.update(names)
+        visible.update(self._call_supplied_names(call, macro_id))
+        visible.difference_update(self._call_shadowed_unsupplied_params(call, macro_id))
+        return frozenset(visible)
+
+    def _resolve_deferred_macro_errors(self) -> None:
+        """Publish deferred macro errors not covered by every call site.
+
+        A macro body error (e.g. ``math`` not definite at definition) is
+        suppressed only when every known direct call had the flagged name
+        definitely bound in a frame shared with the definition; unknown,
+        missing, or unbound calls keep the diagnostic. Errors tagged with
+        one parameter's default are judged only against calls that omit
+        that parameter (and therefore evaluate its default); calls that
+        supply it never evaluate the default and cannot affect it.
         """
+        if not self._deferred_macro_errors and not self._deferred_default_errors:
+            return
+        deferred = self._deferred_macro_errors
+        self._deferred_macro_errors = {}
+        deferred_defaults = self._deferred_default_errors
+        self._deferred_default_errors = {}
+        macro_ids = set(deferred) | set(deferred_defaults)
+        for macro_id in macro_ids:
+            calls = self._macro_calls.get(macro_id) or []
+            macro = self._macro_node_by_id.get(macro_id)
+            param_names = (
+                [arg.name for arg in macro.args if isinstance(arg, nodes.Name)]
+                if macro is not None
+                else []
+            )
+
+            def _covered(
+                error: str,
+                applicable: list[nodes.Call],
+                *,
+                default_parameter: str | None = None,
+                parameters: Sequence[str] = tuple(param_names),
+                callee_id: int = macro_id,
+            ) -> bool:
+                """Return whether every applicable call definitely binds the flagged name."""
+                match = re.search(r"'([A-Za-z_][A-Za-z0-9_]*)(\(\))?' is not available", error)
+                name = match.group(1) if match else None
+                if name is None or not applicable:
+                    return False
+                if default_parameter is not None and name in parameters:
+                    # Parameters shadow outer names. Earlier defaults were
+                    # already accounted for when visiting this expression.
+                    return name != default_parameter and all(
+                        name in self._call_supplied_names(call, callee_id) for call in applicable
+                    )
+                snapshots = [self._call_visible_definite(call) for call in applicable]
+                return all(snapshot is not None and name in snapshot for snapshot in snapshots)
+
+            for error in deferred.get(macro_id, []):
+                if not _covered(error, calls):
+                    self.errors.append(error)
+            for param_name, error in deferred_defaults.get(macro_id, []):
+                if param_name is None:
+                    if not _covered(error, calls):
+                        self.errors.append(error)
+                    continue
+                applicable = [
+                    call
+                    for call in calls
+                    if param_name not in self._call_supplied_names(call, macro_id)
+                ]
+                if calls and not applicable:
+                    # Every known call supplies the parameter: its
+                    # default is never evaluated, so no diagnostic.
+                    continue
+                if not _covered(error, applicable, default_parameter=param_name):
+                    self.errors.append(error)
+
+    def _resolve_macro_body_sites(self) -> None:
+        """Reconcile macro body/default sites with call-time visibility.
+
+        Sites are recorded at definition time against every name that
+        may ever be bound in the enclosing frame, which over-approximates
+        may-bound for macros invoked before that assignment. Recompute
+        each flagged name from the call snapshots instead: a name may be
+        bound at invocation iff some known call definitely supplies it
+        (directly, through a shared frame, or via a parameter default).
+        Macros with no known calls, an unknown snapshot, or an
+        unresolved ``*``/``**`` expansion keep their recorded facts
+        (the safe direction: no rewrite).
+        """
+        for macro_id, sites in self._macro_sites.items():
+            calls = self._macro_calls.get(macro_id) or []
+            macro = self._macro_node_by_id.get(macro_id)
+            if not calls or macro is None:
+                continue
+            param_names = [arg.name for arg in macro.args if isinstance(arg, nodes.Name)]
+            if any(_call_supplied_parameter_names(call, param_names) is None for call in calls):
+                continue
+            snapshots = [self._call_visible_definite(call) for call in calls]
+            may_snapshots = [self._call_visible_may(call) for call in calls]
+            if any(snapshot is None for snapshot in snapshots) or any(
+                snapshot is None for snapshot in may_snapshots
+            ):
+                continue
+            defaulted: set[str] = set()
+            if macro.defaults:
+                defaulted = set(param_names[len(param_names) - len(macro.defaults) :])
+
+            # Body-local/default-visible binds always; other defaults bind body-only.
+            for site, local_math, local_attr, in_defaults, default_math, default_attr in sites:
+                site.math_may_bound = (
+                    local_math
+                    or default_math
+                    or _MATH_MODULE in param_names
+                    or any(
+                        snapshot is not None and _MATH_MODULE in snapshot for snapshot in snapshots
+                    )
+                    or any(
+                        snapshot is not None and _MATH_MODULE in snapshot
+                        for snapshot in may_snapshots
+                    )
+                )
+                site.attr_may_bound = (
+                    local_attr
+                    or default_attr
+                    or (site.attr in param_names and site.attr not in defaulted)
+                    or (not in_defaults and site.attr in defaulted)
+                    or any(snapshot is not None and site.attr in snapshot for snapshot in snapshots)
+                    or any(
+                        snapshot is not None and site.attr in snapshot for snapshot in may_snapshots
+                    )
+                )
+
+    def _push_owner(self) -> None:
+        """Begin recording sites for the next textual tag."""
+        owner: list[_MathSite] = []
+        self.tag_sites.append(owner)
+        self._owner_stack.append(owner)
+
+    def _pop_owner(self) -> None:
+        """Finish recording sites for the current textual tag."""
+        if self._owner_stack:
+            self._owner_stack.pop()
+
+    def _record_math_getattr(self, node: nodes.Getattr, scope: _TemplateScope) -> None:
+        """Record one ``math.<attr>`` site and flag it if math may be unbound."""
+        site = _MathSite(
+            attr=node.attr,
+            math_may_bound=_MATH_MODULE in scope.may,
+            attr_may_bound=node.attr in scope.may,
+        )
+        if self._owner_stack:
+            self._owner_stack[-1].append(site)
+        if self._macro_context_stack:
+            macro_id, param_names, outer_depth = self._macro_context_stack[-1]
+            in_defaults = self._macro_defaults_depth > 0
+
+            def _locally_bound(name: str) -> bool:
+                """Return whether the macro body itself binds ``name`` (definitely or maybe)."""
+                return (
+                    not in_defaults
+                    and name not in param_names
+                    and (
+                        name in scope.local_may
+                        or any(
+                            name in lexical.local_may
+                            for lexical in self._lexical_scopes[outer_depth:]
+                        )
+                    )
+                )
+
+            def _default_visible(name: str) -> bool:
+                """Return whether an earlier/defaulted parameter binds ``name`` here."""
+                return in_defaults and name in param_names and name in scope.may
+
+            if in_defaults and node.attr in param_names:
+                # Any parameter named like the attribute shadows it:
+                # rewriting would resolve to the parameter, not the global.
+                site.attr_may_bound = True
+
+            self._macro_sites.setdefault(macro_id, []).append(
+                (
+                    site,
+                    _locally_bound(_MATH_MODULE),
+                    _locally_bound(node.attr),
+                    in_defaults,
+                    _default_visible(_MATH_MODULE),
+                    _default_visible(node.attr) or (in_defaults and node.attr in param_names),
+                )
+            )
         if (
-            isinstance(node.node, nodes.Name)
-            and node.node.ctx == _AST_CTX_LOAD
-            and node.node.name == _MATH_MODULE
-            and _MATH_MODULE not in scope
+            self._suppress_errors == 0
+            and _MATH_MODULE not in scope.definite
             and _MATH_MODULE not in self._env.globals
         ):
             self.reported_math_lines.add(node.lineno)
             self.errors.append(_check_math_getattr_usage(node, self._env, self._math_globals_desc))
-            return True
-        return False
 
-    def _check_math_call(self, node: nodes.Call, scope: set[str]) -> None:
-        """Check for direct call of unsupported Python math functions.
+    def _check_bare_math(self, node: nodes.Name, scope: _TemplateScope) -> None:
+        """Flag a bare ``math`` load that is not definitely bound."""
+        if (
+            self._suppress_errors == 0
+            and node.ctx == _AST_CTX_LOAD
+            and node.name == _MATH_MODULE
+            and _MATH_MODULE not in scope.definite
+            and _MATH_MODULE not in self._env.globals
+            and node.lineno not in self.reported_math_lines
+        ):
+            self.errors.append(
+                f"line {node.lineno}: {_MATH_UNAVAILABLE_MSG} "
+                f"Use direct math globals/filters instead{self._math_globals_desc}."
+            )
+            self.reported_math_lines.add(node.lineno)
 
-        Args:
-            node: Call node to check.
-            scope: Currently active variable scope.
-
-        """
+    def _check_math_call(self, node: nodes.Call, scope: _TemplateScope) -> None:
+        """Flag direct calls of math builtin names unavailable in HA."""
+        if self._suppress_errors:
+            return
         func_node = node.node
         if (
             isinstance(func_node, nodes.Name)
             and func_node.ctx == _AST_CTX_LOAD
             and func_node.name in _PYTHON_MATH_NAMES
             and func_node.name not in self._env.globals
-            and func_node.name not in scope
+            and func_node.name not in scope.definite
         ):
             if func_node.name in self._env.filters:
                 hint = (
@@ -2805,219 +4810,487 @@ class _ScopedMathInspector:
                 f"Home Assistant ({hint})."
             )
 
-    def _check_math_name(self, node: nodes.Name, scope: set[str]) -> None:
-        """Check for bare math module usage.
-
-        Args:
-            node: Name node to check.
-            scope: Currently active variable scope.
-
-        """
-        if (
-            node.ctx == _AST_CTX_LOAD
-            and node.name == _MATH_MODULE
-            and _MATH_MODULE not in scope
-            and _MATH_MODULE not in self._env.globals
-            and node.lineno not in self.reported_math_lines
-        ):
-            self.errors.append(
-                f"line {node.lineno}: {_MATH_UNAVAILABLE_MSG} "
-                f"Use direct math globals/filters instead{self._math_globals_desc}."
+    def _visit_defaults(
+        self,
+        node: nodes.Macro | nodes.CallBlock,
+        scope: _TemplateScope,
+        calls: list[nodes.Call] | None,
+        *,
+        include_future: bool,
+    ) -> None:
+        """Visit parameter defaults with the scope visible at evaluation time."""
+        params: list[str | None] = [
+            arg.name if isinstance(arg, nodes.Name) else None for arg in node.args
+        ]
+        param_names = [name for name in params if name is not None]
+        param_set = set(param_names)
+        default_start = len(node.args) - len(node.defaults)
+        prior: set[str] = set()
+        for index in range(default_start, len(node.args)):
+            default = node.defaults[index - default_start]
+            arg_name = params[index]
+            if calls is None:
+                guaranteed: set[str] = set()
+                # With unknown calls (including alias call sites) any other
+                # parameter may be caller-supplied when this default runs:
+                # earlier required parameters are visible just like later
+                # ones, so both count as possibly bound here.
+                possible = {
+                    name
+                    for other_index, name in enumerate(params)
+                    if name is not None and other_index != index
+                }
+                evaluating = True
+            else:
+                definite_list, uncertain = _default_evaluation_scopes(
+                    calls, param_names, index, arg_name
+                )
+                guaranteed = (
+                    set.intersection(*definite_list) if definite_list and not uncertain else set()
+                )
+                possible = set().union(*definite_list) if definite_list else set()
+                if uncertain:
+                    possible.update(
+                        name
+                        for other_index, name in enumerate(params)
+                        if name is not None and other_index != index and name not in prior
+                    )
+                evaluating = bool(definite_list or uncertain)
+            definite_scope = (set(scope.definite) - param_set) | prior | guaranteed
+            may_scope = (
+                (
+                    (set(scope.may) | (self._enclosing_frame_may() if include_future else set()))
+                    - param_set
+                )
+                | prior
+                | possible
             )
-            self.reported_math_lines.add(node.lineno)
+            if arg_name is not None:
+                definite_scope.discard(arg_name)
+                may_scope.discard(arg_name)
+            # An unbound parameter still shadows the intended global;
+            # report it if needed, but do not rewrite the reference.
+            if _MATH_MODULE in param_set:
+                may_scope.add(_MATH_MODULE)
+            default_scope = _TemplateScope(definite_scope, may_scope)
+            error_start = len(self.errors)
+            reported_lines = self.reported_math_lines
+            if isinstance(node, nodes.Macro):
+                self.reported_math_lines = set()
+            try:
+                if evaluating:
+                    self._visit(default, default_scope)
+                else:
+                    self._suppress_errors += 1
+                    try:
+                        self._visit(default, default_scope)
+                    finally:
+                        self._suppress_errors -= 1
+            finally:
+                self.reported_math_lines = reported_lines
+            if isinstance(node, nodes.Macro) and len(self.errors) > error_start:
+                # Tag errors from this default with its parameter; the
+                # macro-body deferral then only sees body errors.
+                tagged = self._deferred_default_errors.setdefault(id(node), [])
+                tagged.extend((arg_name, error) for error in self.errors[error_start:])
+                del self.errors[error_start:]
+            if arg_name is not None:
+                prior.add(arg_name)
 
-    def _visit_for(self, node: nodes.For, scope: set[str]) -> None:
-        """Visit for-loop honoring target variable scope.
+    def _caller_calls_for(self, node: nodes.CallBlock) -> list[nodes.Call] | None:
+        """Return validated ``caller()`` calls for a call block, or None."""
+        macro = self._callback_macros.get(id(node))
+        if macro is None:
+            return None
+        uses = [name for name in macro.find_all(nodes.Name) if name.name == "caller"]
+        calls = [
+            call
+            for call in macro.find_all(nodes.Call)
+            if isinstance(call.node, nodes.Name) and call.node.name == "caller"
+        ]
+        if not calls or {id(name) for name in uses} != {id(call.node) for call in calls}:
+            return None
+        return calls
 
-        Args:
-            node: For node to inspect.
-            scope: Currently active variable scope.
+    def _visit_filter_and_body(
+        self,
+        filter_node: nodes.Node | None,
+        body: list[nodes.Node],
+        scope: _TemplateScope,
+    ) -> None:
+        """Visit a filtered block: filter args see body assigns, nothing leaks."""
+        self._push_owner()
+        kept_frame = False
+        try:
+            # Visit the body first; keep its frame live so filter-arg calls
+            # snapshot the body's exit frame, local to this block only.
+            body_scope = scope.child()
+            kept_frame = self._visit_statements(body, body_scope, keep_frame=True)
+            if filter_node is not None:
+                self._visit(filter_node, body_scope)
+        finally:
+            if kept_frame:
+                self._frame_may_stack.pop()
+                self._frame_stack.pop()
+                self._lexical_scopes.pop()
+            self._pop_owner()
 
+    def _visit_statements(
+        self,
+        statements: Sequence[nodes.Node],
+        scope: _TemplateScope,
+        *,
+        new_frame: bool = True,
+        keep_frame: bool = False,
+    ) -> bool:
+        """Visit a statement list in order, mutating ``scope`` bindings.
+
+        ``new_frame`` statement lists (template/macro/for/with bodies)
+        open a lexical frame; ``if`` branches share the enclosing frame
+        because Jinja ``if`` introduces no scope of its own. With
+        ``keep_frame`` the caller owns popping a frame if one was pushed.
         """
-        self._visit(node.iter, scope)
-        child_scope = set(scope)
-        _extract_target_names(node.target, child_scope)
-        for child in node.body:
-            self._visit(child, child_scope)
-        for child in node.else_:
-            self._visit(child, scope)
+        frame_names: set[str] = set()
+        _collect_may_assignment_names(statements, frame_names)
+        pushed = new_frame or not self._frame_stack
+        if pushed:
+            self._next_frame_id += 1
+            frame_definite = set(scope.definite)
+            self._frame_stack.append((self._next_frame_id, frame_definite))
+            self._lexical_scopes.append(scope)
+        else:
+            frame_definite = self._frame_stack[-1][1]
+        self._frame_may_stack.append(frame_names)
+        previous_scope = self._lexical_scopes[-1]
+        if not pushed:
+            self._lexical_scopes[-1] = scope
+        try:
+            for statement in statements:
+                self._visit(statement, scope)
+                frame_definite.update(scope.definite)
+        except BaseException:
+            self._frame_may_stack.pop()
+            if pushed:
+                self._frame_stack.pop()
+                self._lexical_scopes.pop()
+            raise
+        finally:
+            if not pushed:
+                self._lexical_scopes[-1] = previous_scope
+        if pushed and keep_frame:
+            return True
+        self._frame_may_stack.pop()
+        if pushed:
+            self._frame_stack.pop()
+            self._lexical_scopes.pop()
+        return False
 
-    def _visit_macro(self, node: nodes.Macro, scope: set[str]) -> None:
-        """Visit macro definition honoring argument variable scope.
-
-        Args:
-            node: Macro node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        scope.add(node.name)
-        child_scope = set(scope)
-        for arg in node.args:
-            if isinstance(arg, nodes.Name):
-                child_scope.add(arg.name)
-        for default in node.defaults:
-            self._visit(default, scope)
-        for child in node.body:
-            self._visit(child, child_scope)
-
-    def _visit_with(self, node: nodes.With, scope: set[str]) -> None:
-        """Visit with statement honoring bound variable scope.
-
-        Args:
-            node: With node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        for val in getattr(node, "values", ()):
-            self._visit(val, scope)
-        child_scope = set(scope)
-        for target in getattr(node, "targets", ()):
-            _extract_target_names(target, child_scope)
-        for child in node.body:
-            self._visit(child, child_scope)
-
-    def _visit_assign(self, node: nodes.Assign, scope: set[str]) -> None:
-        """Visit assignment statement updating current scope.
-
-        Args:
-            node: Assign node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        self._visit(node.node, scope)
-        _extract_target_names(node.target, scope)
-
-    def _visit_assign_block(self, node: nodes.AssignBlock, scope: set[str]) -> None:
-        """Visit assignment block updating current scope.
-
-        Args:
-            node: AssignBlock node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        for child in node.body:
-            self._visit(child, scope)
-        _extract_target_names(node.target, scope)
-
-    def _visit_import(self, node: nodes.Import, scope: set[str]) -> None:
-        """Register imported module alias in current scope.
-
-        Args:
-            node: Import node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        if isinstance(node.target, str):
-            scope.add(node.target)
-
-    def _visit_from_import(self, node: nodes.FromImport, scope: set[str]) -> None:
-        """Register imported names and aliases in current scope.
-
-        Args:
-            node: FromImport node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        for item in getattr(node, "names", ()):
-            if isinstance(item, tuple) and len(item) == 2:
-                scope.add(str(item[1]))
-            elif isinstance(item, str):
-                scope.add(item)
-
-    def _visit_children(self, node: nodes.Node, scope: set[str]) -> None:
-        """Recursively visit all child fields of an unhandled node.
-
-        Args:
-            node: AST node to inspect.
-            scope: Currently active variable scope.
-
-        """
-        for _, field_val in node.iter_fields():
-            if isinstance(field_val, list):
-                for item in field_val:
+    def _visit_children(self, node: nodes.Node, scope: _TemplateScope) -> None:
+        """Visit child fields, keeping call-like argument lists in source order."""
+        if self._argument_positions and isinstance(node, (nodes.Call, nodes.Filter, nodes.Test)):
+            self._visit(node.node, scope)
+            arguments = [
+                *node.args,
+                *(keyword.value for keyword in node.kwargs),
+                *(arg for arg in (node.dyn_args, node.dyn_kwargs) if arg is not None),
+            ]
+            for argument in sorted(
+                arguments, key=lambda arg: self._argument_positions.get(id(arg), 0)
+            ):
+                self._visit(argument, scope)
+            return
+        for _field, value in node.iter_fields():
+            if isinstance(value, list):
+                for item in value:
                     self._visit(item, scope)
-            elif isinstance(field_val, nodes.Node):
-                self._visit(field_val, scope)
+            elif isinstance(value, nodes.Node):
+                self._visit(value, scope)
 
-    def _visit(self, node: object, scope: set[str]) -> None:
-        """Recursively inspect node for math usages honoring local scopes and shadowing.
-
-        Args:
-            node: Jinja AST node or object.
-            scope: Set of variable names currently in scope.
-
-        """
+    def _visit(self, node: object, scope: _TemplateScope) -> None:
+        """Recursively walk one node honoring Jinja scope semantics."""
         if not isinstance(node, nodes.Node):
             return
-
-        if isinstance(node, nodes.Getattr) and self._check_math_getattr(node, scope):
+        if (
+            isinstance(node, nodes.Getattr)
+            and isinstance(node.node, nodes.Name)
+            and node.node.ctx == _AST_CTX_LOAD
+            and node.node.name == _MATH_MODULE
+        ):
+            self._record_math_getattr(node, scope)
             return
-
-        if isinstance(node, nodes.Call):
-            self._check_math_call(node, scope)
-
         if isinstance(node, nodes.Name):
-            self._check_math_name(node, scope)
-
-        if isinstance(node, nodes.For):
-            self._visit_for(node, scope)
-        elif isinstance(node, nodes.Macro):
-            self._visit_macro(node, scope)
-        elif isinstance(node, nodes.With):
-            self._visit_with(node, scope)
+            self._check_bare_math(node, scope)
+            return
+        if isinstance(node, nodes.Call):
+            if (
+                isinstance(node.node, nodes.Name)
+                and node.node.ctx == _AST_CTX_LOAD
+                and node.node.name in self._macro_id_by_name
+            ):
+                self._call_definite[id(node)] = TEMPLATE_MATH_NAMES & scope.definite
+                self._call_frames[id(node)] = tuple(
+                    (frame_id, TEMPLATE_MATH_NAMES & names) for frame_id, names in self._frame_stack
+                )
+                self._call_may_frames[id(node)] = tuple(
+                    (frame_id, TEMPLATE_MATH_NAMES & lexical.local_may)
+                    for (frame_id, _), lexical in zip(
+                        self._frame_stack, self._lexical_scopes, strict=True
+                    )
+                )
+                self._call_raw_may[id(node)] = TEMPLATE_MATH_NAMES & scope.may
+                if self._macro_context_stack:
+                    self._call_enclosing_macro[id(node)] = self._macro_context_stack[-1][0]
+            self._check_math_call(node, scope)
+            self._visit_children(node, scope)
+            return
+        if isinstance(node, nodes.CondExpr):
+            # Source order is expr1, then test, then expr2; iter_fields
+            # yields test first, which would misalign textual references.
+            self._visit(node.expr1, scope)
+            self._visit(node.test, scope)
+            self._visit(node.expr2, scope)
+            return
+        if isinstance(node, nodes.Output):
+            if id(node) in self._print_ids:
+                self._push_owner()
+                self._visit_children(node, scope)
+                self._pop_owner()
+                return
+            # Adjacent expression tags merge into one Output node; each
+            # non-data child corresponds to its own textual tag.
+            for child in node.nodes:
+                if isinstance(child, nodes.TemplateData):
+                    continue
+                self._push_owner()
+                self._visit(child, scope)
+                self._pop_owner()
         elif isinstance(node, nodes.Assign):
-            self._visit_assign(node, scope)
+            self._push_owner()
+            self._visit(node.node, scope)
+            self._pop_owner()
+            scope.bind_all(_target_names(node.target))
         elif isinstance(node, nodes.AssignBlock):
-            self._visit_assign_block(node, scope)
+            self._visit_filter_and_body(node.filter, node.body, scope)
+            self._push_owner()
+            self._pop_owner()
+            scope.bind_all(_target_names(node.target))
+        elif isinstance(node, nodes.FilterBlock):
+            self._visit_filter_and_body(node.filter, node.body, scope)
+            self._push_owner()
+            self._pop_owner()
+        elif isinstance(node, nodes.For):
+            self._push_owner()
+            self._visit(node.iter, scope)
+            body_scope = scope.child()
+            body_scope.bind_all(_target_names(node.target))
+            if node.test is not None:
+                self._visit(node.test, body_scope)
+            self._pop_owner()
+            self._visit_statements(node.body, body_scope)
+            if node.else_ or id(node) in self._explicit_else_ids:
+                self._push_owner()
+                self._pop_owner()
+                self._visit_statements(node.else_, scope.child())
+            self._push_owner()
+            self._pop_owner()
+        elif isinstance(node, nodes.If):
+            self._visit_if(node, scope)
+        elif isinstance(node, nodes.Macro):
+            self._macro_def_frames[id(node)] = tuple(
+                frame_id for frame_id, _names in self._frame_stack
+            )
+            scope.bind(node.name)
+            error_start = len(self.errors)
+            self._macro_context_stack.append(
+                (
+                    id(node),
+                    frozenset(arg.name for arg in node.args if isinstance(arg, nodes.Name)),
+                    len(self._lexical_scopes),
+                )
+            )
+            self._macro_defaults_depth += 1
+            self._push_owner()
+            try:
+                self._visit_defaults(
+                    node, scope, self._macro_calls.get(id(node)) or None, include_future=True
+                )
+            finally:
+                self._macro_defaults_depth -= 1
+            self._pop_owner()
+            body_scope = _TemplateScope(
+                set(scope.definite), set(scope.may) | self._enclosing_frame_may()
+            )
+            body_scope.bind_all(arg.name for arg in node.args if isinstance(arg, nodes.Name))
+            reported_lines = self.reported_math_lines
+            self.reported_math_lines = set()
+            try:
+                self._visit_statements(node.body, body_scope)
+            finally:
+                self.reported_math_lines = reported_lines
+                self._macro_context_stack.pop()
+            # Call-time evaluation: defer scope errors to call sites.
+            body_errors = self.errors[error_start:]
+            del self.errors[error_start:]
+            if body_errors:
+                self._deferred_macro_errors[id(node)] = body_errors
+            self._push_owner()
+            self._pop_owner()
+        elif isinstance(node, nodes.CallBlock):
+            self._push_owner()
+            self._visit_defaults(node, scope, self._caller_calls_for(node), include_future=False)
+            self._visit(node.call, scope)
+            self._pop_owner()
+            body_scope = scope.child()
+            body_scope.bind_all(arg.name for arg in node.args if isinstance(arg, nodes.Name))
+            self._visit_statements(node.body, body_scope)
+            self._push_owner()
+            self._pop_owner()
+        elif isinstance(node, nodes.With):
+            self._push_owner()
+            for value in node.values:
+                self._visit(value, scope)
+            self._pop_owner()
+            body_scope = scope.child()
+            for target in node.targets:
+                body_scope.bind_all(_target_names(target))
+            self._visit_statements(node.body, body_scope)
+            self._push_owner()
+            self._pop_owner()
+        elif isinstance(node, nodes.Scope):
+            # Autoescape: options on opener tag; body in child scope; closer empty.
+            self._push_owner()
+            modifier_seen = False
+            for child in node.body:
+                if isinstance(child, nodes.ScopedEvalContextModifier):
+                    modifier_seen = True
+                    for option in child.options:
+                        self._visit(option, scope)
+                    self._pop_owner()
+                    self._visit_statements(child.body, scope.child())
+                    self._push_owner()
+                    self._pop_owner()
+                else:
+                    self._visit(child, scope.copy())
+            if not modifier_seen:
+                self._pop_owner()
+        elif isinstance(node, nodes.Block):
+            self._push_owner()
+            self._pop_owner()
+            self._visit_statements(node.body, scope.child())
+            self._push_owner()
+            self._pop_owner()
         elif isinstance(node, nodes.Import):
-            self._visit_import(node, scope)
+            self._push_owner()
+            self._visit(node.template, scope)
+            self._pop_owner()
+            if isinstance(node.target, str):
+                scope.bind(node.target)
         elif isinstance(node, nodes.FromImport):
-            self._visit_from_import(node, scope)
+            self._push_owner()
+            self._visit(node.template, scope)
+            self._pop_owner()
+            for item in node.names:
+                scope.bind(str(item[1]) if isinstance(item, tuple) else str(item))
+        elif isinstance(node, nodes.ExprStmt):
+            # ``{% do %}``: expression belongs to this tag.
+            self._push_owner()
+            self._visit(node.node, scope)
+            self._pop_owner()
+        elif isinstance(node, (nodes.Include, nodes.Extends)):
+            self._push_owner()
+            self._visit(node.template, scope)
+            self._pop_owner()
+        elif isinstance(node, (nodes.Break, nodes.Continue)):
+            # Loop-control tags own a site-less tag for alignment.
+            self._push_owner()
+            self._pop_owner()
         else:
             self._visit_children(node, scope)
 
+    def _visit_if(self, node: nodes.If, scope: _TemplateScope) -> None:
+        """Visit an if/elif/else chain, merging branch scopes by union/intersection."""
+        # Snapshot/restore live frame per branch: no cross-branch leaks.
+        frame_snapshot = set(self._frame_stack[-1][1]) if self._frame_stack else None
+        pre_definite = set(scope.definite)
 
-def _inspect_scoped_math(
-    node: object,
-    env: TemplateEnvironment,
-    current_scope: set[str],
-    reported_math_lines: set[int],
-    errors: list[str],
-    math_globals_desc: str,
-) -> None:
-    """Recursively inspect node for math usages honoring local scopes and shadowing.
+        def _reset_live_frame() -> None:
+            """Restore the shared frame set to its pre-if snapshot."""
+            if frame_snapshot is not None and self._frame_stack:
+                live_frame = self._frame_stack[-1][1]
+                live_frame.clear()
+                live_frame.update(frame_snapshot)
 
-    Args:
-        node: Jinja AST node or object.
-        env: Template environment.
-        current_scope: Set of variable names currently in scope.
-        reported_math_lines: Set of line numbers where a math usage was already flagged.
-        errors: Output list of error messages.
-        math_globals_desc: Description string of available HA math globals.
-
-    """
-    inspector = _ScopedMathInspector(env)
-    inspector.reported_math_lines = reported_math_lines
-    inspector.errors = errors
-    inspector._math_globals_desc = math_globals_desc
-    inspector._visit(node, current_scope)
+        self._push_owner()
+        self._visit(node.test, scope)
+        self._pop_owner()
+        branch_scopes: list[_TemplateScope] = []
+        branch_scope = scope.copy()
+        self._visit_statements(node.body, branch_scope, new_frame=False)
+        branch_scopes.append(branch_scope)
+        for elif_node in node.elif_:
+            _reset_live_frame()
+            self._push_owner()
+            self._visit(elif_node.test, scope)
+            self._pop_owner()
+            elif_scope = scope.copy()
+            self._visit_statements(elif_node.body, elif_scope, new_frame=False)
+            branch_scopes.append(elif_scope)
+        if node.else_ or id(node) in self._explicit_else_ids:
+            _reset_live_frame()
+            self._push_owner()
+            self._pop_owner()
+            else_scope = scope.copy()
+            self._visit_statements(node.else_, else_scope, new_frame=False)
+            branch_scopes.append(else_scope)
+        else:
+            branch_scopes.append(scope.copy())
+        self._push_owner()
+        self._pop_owner()
+        scope.definite = set.intersection(*(branch.definite for branch in branch_scopes))
+        scope.may = set().union(*(branch.may for branch in branch_scopes))
+        scope.local_may = set().union(*(branch.local_may for branch in branch_scopes))
+        if frame_snapshot is not None and self._frame_stack:
+            live_frame = self._frame_stack[-1][1]
+            live_frame.clear()
+            live_frame.update(frame_snapshot)
+            live_frame.update(scope.definite - pre_definite)
 
 
 def _check_math_module_usages(
     ast: nodes.Node,
     env: TemplateEnvironment,
+    definite_variable_names: Iterable[str] | None = None,
 ) -> list[str]:
-    """Flag undeclared 'math' module usage honoring local scopes, shadowing, and aliases.
+    """Flag undeclared 'math' module usage honoring local scopes and shadowing.
 
     Args:
         ast: Root Jinja AST node.
         env: Template environment.
+        definite_variable_names: Names the enclosing blueprint field
+            definitely binds at this template's program point (for
+            example top-level ``variables:`` keys in a run-time field).
+            Only definite bindings suppress a finding; merely possible
+            bindings do not, because the receiver may still be unbound.
 
     Returns:
         List of error strings.
-
     """
-    return [] if _MATH_MODULE in env.globals else _ScopedMathInspector(env).inspect(ast)
+    if _MATH_MODULE in env.globals:
+        return []
+    try:
+        walker = _TemplateScopeWalker(env)
+        if definite_variable_names:
+            definite_names = set(definite_variable_names)
+            return walker.run(
+                ast,
+                initial_scope=_TemplateScope(set(definite_names), set(definite_names)),
+            )
+        return walker.run(ast)
+    except RecursionError:
+        # Report instead of propagating: validation must fail closed on
+        # templates too deeply nested for the recursive walker.
+        line = getattr(ast, "lineno", 1)
+        return [f"line {line}: Template is too deeply nested to inspect for math module usage."]
 
 
 def _check_mutating_method_calls(ast: nodes.Node) -> list[str]:
@@ -3277,6 +5550,7 @@ def check_ha_template_ast_compatibility(
     ast: nodes.Node,
     env: TemplateEnvironment,
     available_paths: set[str] | None = None,
+    definite_variable_names: Iterable[str] | None = None,
 ) -> list[str]:
     """Inspect Jinja2 AST for structures and math expressions incompatible with Home Assistant.
 
@@ -3284,15 +5558,20 @@ def check_ha_template_ast_compatibility(
         ast: Root Jinja AST node.
         env: Template environment.
         available_paths: Optional pre-extracted set of available custom template paths.
+        definite_variable_names: Names the enclosing blueprint field
+            definitely binds at this template's program point.
 
     Returns:
         List of compatibility error strings.
 
     """
-    errors: list[str] = []
-    errors.extend(_check_math_module_usages(ast, env))
-    errors.extend(_check_mutating_method_calls(ast))
-    errors.extend(_check_template_imports(ast, env, available_paths=available_paths))
+    errors = _check_math_module_usages(ast, env, definite_variable_names)
+    try:
+        errors.extend(_check_mutating_method_calls(ast))
+        errors.extend(_check_template_imports(ast, env, available_paths=available_paths))
+    except RecursionError:
+        line = getattr(ast, "lineno", 1)
+        return [f"line {line}: Template is too deeply nested to inspect for compatibility."]
     return errors
 
 
@@ -3501,20 +5780,20 @@ def canonicalize_source_url(source_url: str) -> str:
         return clean_url
 
 
-def get_blueprint_schema(domain: str) -> vol.Schema | vol.All:
+def get_blueprint_schema(domain: str) -> Callable[[object], object]:
     """Return the appropriate Home Assistant blueprint schema for a given domain.
 
     Args:
         domain: The blueprint domain (automation, script, or template).
 
     Returns:
-        The corresponding voluptuous Schema.
+        The corresponding Home Assistant schema (Voluptuous or Probatio).
 
     """
     if domain == FunctionalDomain.AUTOMATION:
         return AUTOMATION_BLUEPRINT_SCHEMA
     if domain == FunctionalDomain.TEMPLATE:
-        if isinstance(TEMPLATE_BLUEPRINT_SCHEMA, vol.Schema):
+        if TEMPLATE_BLUEPRINT_SCHEMA is not None:
             return TEMPLATE_BLUEPRINT_SCHEMA
         return BLUEPRINT_SCHEMA
     return BLUEPRINT_SCHEMA
@@ -3700,12 +5979,15 @@ def ensure_source_url(
         bp.update_metadata(source_url=clean_url)
         if sort_selectors:
             _sort_selector_keys(bp.data)
+        original_data = getattr(bp, "_original_data", None)
+        original_meta = (
+            original_data.get(CONF_BLUEPRINT) if isinstance(original_data, dict) else None
+        )
+        if core_parity and isinstance(original_meta, dict):
+            original_meta[CONF_SOURCE_URL] = clean_url
         if domain_was_absent:
             bp.data[CONF_BLUEPRINT].pop(CONF_DOMAIN, None)
-            original_data = getattr(bp, "_original_data", None)
-            if isinstance(original_data, dict) and isinstance(
-                original_meta := original_data.get(CONF_BLUEPRINT), dict
-            ):
+            if isinstance(original_meta, dict):
                 original_meta.pop(CONF_DOMAIN, None)
         if not core_parity:
             canonical_meta = bp.data.get(CONF_BLUEPRINT)
@@ -3724,7 +6006,6 @@ def ensure_source_url(
                 # empty input ahead of ``source_url`` so canonical output and
                 # semantic hashes stay identical for raw and Core-imported content.
                 canonical_meta[CONF_SOURCE_URL] = canonical_meta.pop(CONF_SOURCE_URL)
-            original_data = getattr(bp, "_original_data", None)
             if isinstance(original_data, dict):
                 # Home Assistant 2026.12 serializes the original parsed data to
                 # preserve formatting, while older releases serialize validated data.
@@ -3889,6 +6170,24 @@ def read_and_diff(
         A unified diff string.
 
     """
+    with open(local_path, encoding=_UTF8_ENCODING) as f:
+        local_text = f.read()
+
+    return diff_blueprint_texts(local_text, local_path, remote_text, source_url, expected_domain)
+
+
+def diff_blueprint_texts(
+    local_text: str | None,
+    local_path: str,
+    remote_text: str,
+    source_url: str,
+    expected_domain: object = None,
+) -> str:
+    """Diff already-read local text against remote content with normalization.
+
+    Callers that must bind the diff to a reviewed revision pass the exact
+    text they captured a precondition from, or None for confirmed absence.
+    """
     domain = expected_domain
     if domain is None:
         normalized_path = local_path.replace("\\", "/")
@@ -3897,13 +6196,11 @@ def read_and_diff(
                 domain = d
                 break
 
-    with open(local_path, encoding=_UTF8_ENCODING) as f:
-        local_text = f.read()
-
-    local_text = ensure_source_url(local_text, source_url, expected_domain=domain)
+    if local_text is not None:
+        local_text = ensure_source_url(local_text, source_url, expected_domain=domain)
     remote_text = ensure_source_url(remote_text, source_url, expected_domain=domain)
 
-    local_lines = local_text.splitlines(keepends=True)
+    local_lines = local_text.splitlines(keepends=True) if local_text is not None else []
     remote_lines = remote_text.splitlines(keepends=True)
     return "".join(
         difflib.unified_diff(
@@ -4027,6 +6324,271 @@ def dedupe_risks(risks: Iterable[StructuredRisk]) -> list[StructuredRisk]:
     return unique_risks
 
 
+@dataclass
+class _YamlMappingFrame:
+    """One collection frame while walking the YAML event stream."""
+
+    kind: str
+    path: tuple[str, ...]
+    keys: list[tuple[str, str, str, int, str, bool]]
+    expecting_key: bool = False
+    pending_key: str | None = None
+    path_indents: tuple[int, ...] = ()
+    pending_indent: int = 0
+
+
+def _iter_yaml_mappings(
+    content: str,
+    editable_lines: set[int] | None = None,
+) -> Iterator[tuple[tuple[str, ...], list[tuple[str, str, str, int, str, bool]], tuple[int, ...]]]:
+    """Yield ``(ancestor_key_path, key_identities, ancestor_indents)`` per mapping.
+
+    Each key identity is ``(tag, value, style, key_indent, emitter_key, editable)``:
+    the decoded value plus its scalar style (so projected identities can
+    be re-resolved under the emitted style), the key column after any
+    sequence dash and whitespace, the raw inner spelling
+    the emitter matches renames against (quotes stripped, escapes intact),
+    and whether the emitter's per-line parse sees this key at a rename
+    site (same-line colon whose token matches). Yields nothing on bad YAML.
+    """
+    try:
+        events = list(yaml.parse(content))
+    except (yaml.YAMLError, RecursionError):
+        return
+    # Match PyYAML's line breaks so Mark.line indexes these bounds directly.
+    lines: list[tuple[int, str | None]] = []
+    line_start = 0
+    for line_break in re.finditer(r"\r\n|[\r\n\x85\u2028\u2029]|\Z", content):
+        line = content[line_start : line_break.start()]
+        stripped = line.lstrip()
+        after_dash = stripped[2:].lstrip() if stripped.startswith("- ") else stripped
+        token, sep, _ = after_dash.partition(":")
+        lines.append((len(line) - len(after_dash), token.strip().strip("'\"") if sep else None))
+        line_start = line_break.end()
+    stack: list[_YamlMappingFrame] = []
+    resolver = yaml.resolver.Resolver()
+
+    # Anchored scalar identities, so an alias used as a key resolves to the
+    # anchored scalar instead of desyncing key/value slot tracking.
+    def _scalar_tag(event: yaml.ScalarEvent) -> str:
+        """Resolve quoted and plain scalars just as the composer does."""
+        if event.tag not in (None, "!"):
+            return str(event.tag)
+        return str(
+            resolver.resolve(yaml.ScalarNode, str(event.value), event.implicit or (True, True))
+        )
+
+    anchors: dict[str, tuple[str, str, str]] = {}
+    for event in events:
+        if isinstance(event, yaml.ScalarEvent) and getattr(event, "anchor", None):
+            anchors[str(event.anchor)] = (
+                _scalar_tag(event),
+                str(event.value),
+                str(event.style or ""),
+            )
+        if isinstance(event, (yaml.MappingStartEvent, yaml.SequenceStartEvent)):
+            path: tuple[str, ...] = ()
+            path_indents: tuple[int, ...] = ()
+            if stack:
+                parent = stack[-1]
+                path = parent.path + ((parent.pending_key,) if parent.pending_key else ())
+                path_indents = parent.path_indents + (
+                    (parent.pending_indent,) if parent.pending_key else ()
+                )
+                if parent.kind == "mapping":
+                    parent.expecting_key = False
+            if getattr(event, "anchor", None):
+                anchors[str(event.anchor)] = ("__complex__", str(event.anchor), "")
+            if isinstance(event, yaml.MappingStartEvent):
+                stack.append(
+                    _YamlMappingFrame(
+                        "mapping", path, [], expecting_key=True, path_indents=path_indents
+                    )
+                )
+            else:
+                stack.append(_YamlMappingFrame("sequence", path, [], path_indents=path_indents))
+        elif isinstance(event, (yaml.MappingEndEvent, yaml.SequenceEndEvent)):
+            if not stack:
+                continue
+            frame = stack.pop()
+            if frame.kind == "mapping":
+                yield frame.path, list(frame.keys), frame.path_indents
+            if stack and stack[-1].kind == "mapping":
+                stack[-1].expecting_key = True
+                stack[-1].pending_key = None
+                stack[-1].pending_indent = 0
+        elif isinstance(event, yaml.AliasEvent) and stack and stack[-1].kind == "mapping":
+            frame = stack[-1]
+            if frame.expecting_key:
+                anchor = anchors.get(str(event.anchor or ""))
+                indent, editable_key = (
+                    lines[event.start_mark.line] if event.start_mark is not None else (0, None)
+                )
+                raw_token = (
+                    content[event.start_mark.index : event.end_mark.index]
+                    if event.start_mark is not None and event.end_mark is not None
+                    else str(event.anchor or "")
+                )
+                emitter_key = raw_token.strip().strip("'\"")
+                if anchor is not None and anchor[0] != "__complex__":
+                    identity_tag, key_value, key_style = anchor
+                else:
+                    identity_tag, key_value, key_style = ("__alias__", str(event.anchor or ""), "")
+                frame.keys.append(
+                    (
+                        str(identity_tag),
+                        str(key_value),
+                        str(key_style or ""),
+                        indent,
+                        emitter_key,
+                        editable_key == emitter_key,
+                    )
+                )
+                frame.pending_key = key_value if isinstance(key_value, str) else None
+                frame.pending_indent = indent
+                frame.expecting_key = False
+            else:
+                # Alias value consumed; the next scalar is a key.
+                frame.expecting_key = True
+                frame.pending_key = None
+                frame.pending_indent = 0
+        elif isinstance(event, yaml.ScalarEvent) and stack and stack[-1].kind == "mapping":
+            frame = stack[-1]
+            if frame.expecting_key:
+                identity_tag = _scalar_tag(event)
+                indent, editable_key = (
+                    lines[event.start_mark.line] if event.start_mark is not None else (0, None)
+                )
+                raw_token = (
+                    content[event.start_mark.index : event.end_mark.index]
+                    if event.start_mark is not None and event.end_mark is not None
+                    else str(event.value)
+                )
+                emitter_key = raw_token.strip().strip("'\"")
+                if (
+                    editable_lines is not None
+                    and event.start_mark is not None
+                    and editable_key == emitter_key
+                ):
+                    editable_lines.add(event.start_mark.line)
+                frame.keys.append(
+                    (
+                        str(identity_tag),
+                        str(event.value),
+                        str(event.style or ""),
+                        indent,
+                        emitter_key,
+                        editable_key == emitter_key,
+                    )
+                )
+                # The line emitter recognizes root sections by raw spelling.
+                frame.pending_key = emitter_key if len(stack) == 1 else event.value
+                frame.pending_indent = indent
+                frame.expecting_key = False
+            else:
+                # Scalar value consumed; the next scalar is a key.
+                frame.expecting_key = True
+                frame.pending_key = None
+                frame.pending_indent = 0
+    return
+
+
+def _yaml_constructed_key(tag: str, value: str) -> object:
+    """Construct the Python mapping key the pinned loader builds for a scalar.
+
+    Collisions follow constructed-key semantics (``01``/``0x1``/``1`` are
+    all int ``1``; ``on``/``true`` are ``True``) while ``1`` and ``"1"``
+    stay distinct. Falls back to the raw ``(tag, value)`` pair when the
+    loader cannot construct the scalar.
+    """
+    try:
+        loader = yaml.SafeLoader("")
+        return loader.construct_object(yaml.ScalarNode(tag, value), deep=True)
+    except Exception:
+        return ("__yaml_raw_key__", tag, value)
+
+
+def _yaml_has_duplicate_keys(content: str) -> bool:
+    """Return whether any YAML mapping repeats a constructed key identity."""
+    for _path, keys, _indents in _iter_yaml_mappings(content):
+        constructed = [
+            _yaml_constructed_key(tag, value) for tag, value, _style, _i, _raw, _editable in keys
+        ]
+        if len(constructed) != len(set(constructed)):
+            return True
+    return False
+
+
+def _yaml_rename_collides(
+    content: str,
+    dynamic_replacements: Mapping[str, str] | None,
+    editable_lines: set[int] | None = None,
+) -> bool:
+    """Return whether a planned key rename would collide within one mapping.
+
+    Each key is projected through the one-pass rewrite exactly as the
+    emitter applies it (dynamic replacement once, then the fixed
+    service/data or platform rename for its context); a collision exists
+    only when two projected keys in one mapping become identical.
+    """
+    dynamic = dynamic_replacements or {}
+    resolver = yaml.resolver.Resolver()
+    for path, keys, path_indents in _iter_yaml_mappings(content, editable_lines):
+        # Mirror the emitter: a parent renamed into a payload key (e.g.
+        # ``custom_data`` -> ``data``) makes its children payload keys.
+        projected_path = tuple(
+            dynamic[ancestor]
+            if ancestor in dynamic and ancestor not in _FIXED_MODERNIZATION_KEYS
+            else ancestor
+            for ancestor in path
+        )
+        if any(ancestor in _PAYLOAD_ANCESTOR_KEYS for ancestor in projected_path):
+            continue
+        # Root-section eligibility mirrors the emitter.
+        if not path or (
+            path[0] not in _ACTION_PATH_SEGMENTS and path[0] not in _TRIGGER_PATH_SEGMENTS
+        ):
+            continue
+        root_is_trigger = path[0] in _TRIGGER_PATH_SEGMENTS
+        root_is_action = path[0] in _ACTION_PATH_SEGMENTS
+        emitted: list[object] = []
+        for tag, value, style, key_indent, emitter_key, editable in keys:
+            # A column-zero dash still introduces an indented key.
+            trigger_context = (root_is_trigger and key_indent > 0) or any(
+                ancestor in _TRIGGER_PATH_SEGMENTS and ancestor_indent < key_indent
+                for ancestor, ancestor_indent in zip(path, path_indents, strict=True)
+            )
+            action_context = root_is_action and key_indent > 0 and not trigger_context
+            projected = value
+            if editable and (action_context or trigger_context):
+                # Renames key off the emitter's raw spelling, not the
+                # decoded value: an escaped spelling is never renamed.
+                if emitter_key in dynamic and emitter_key not in _FIXED_MODERNIZATION_KEYS:
+                    projected = dynamic[emitter_key]
+                if projected != value or emitter_key == value:
+                    if trigger_context:
+                        if projected == CONF_PLATFORM:
+                            projected = CONF_TRIGGER
+                    elif projected in (CONF_SERVICE, CONF_SERVICE_TEMPLATE):
+                        projected = CONF_ACTION
+                    elif projected == "data_template":
+                        projected = "data"
+            if projected == value:
+                # Unchanged keys keep their source tag.
+                emitted_tag = tag
+            else:
+                # Renamed keys re-resolve under emitted style.
+                emitted_tag = (
+                    "tag:yaml.org,2002:str"
+                    if style in ("'", '"')
+                    else str(resolver.resolve(yaml.ScalarNode, projected, (True, False)))
+                )
+            emitted.append(_yaml_constructed_key(emitted_tag, projected))
+        if len(emitted) != len(set(emitted)):
+            return True
+    return False
+
+
 def inspect_blueprint_yaml_ast(content: str) -> tuple[str | None, set[int]]:
     """Inspect blueprint YAML event stream for unsupported constructs and block scalars.
 
@@ -4131,24 +6693,6 @@ def detect_unsupported_yaml_constructs(content: str) -> str | None:
     return reason
 
 
-def get_ast_block_scalar_lines(content: str) -> set[int]:
-    """Identify line indices strictly contained inside YAML multiline block scalars.
-
-    Extracts start and end markers from PyYAML ScalarEvents with literal ('|')
-    or folded ('>') block styles to prevent accidental restructuring of multiline
-    string bodies.
-
-    Args:
-        content: Raw YAML blueprint content string.
-
-    Returns:
-        Set of 0-indexed line numbers falling inside block scalar bodies.
-
-    """
-    _, lines = inspect_blueprint_yaml_ast(content)
-    return lines
-
-
 def modernize_legacy_blueprint_yaml(
     content: str,
     domain: FunctionalDomain | str | None = None,
@@ -4185,14 +6729,25 @@ def modernize_legacy_blueprint_yaml(
 
     try:
         yaml_util.parse_yaml(content)
-    except Exception as err:
+    except (
+        HomeAssistantError,
+        ValueError,
+        KeyError,
+        AttributeError,
+        IndexError,
+        RecursionError,
+    ) as err:
         _LOGGER.debug("Blueprint YAML parsing failed prior to modernization: %s", err)
+        return content
+
+    editable_lines: set[int] = set()
+    if _yaml_rename_collides(content, dynamic_replacements, editable_lines):
+        _LOGGER.debug("Blueprint YAML rename would collide, reverting to original")
         return content
 
     lines = content.splitlines(keepends=True)
     res_lines: list[str] = []
 
-    trigger_indents: list[int] = []
     ancestor_indents: list[tuple[int, str]] = []
     current_root_section: str | None = None
 
@@ -4202,24 +6757,19 @@ def modernize_legacy_blueprint_yaml(
             res_lines.append(line)
             continue
 
-        if idx in ast_scalar_lines:
+        if idx not in editable_lines or idx in ast_scalar_lines:
             res_lines.append(line)
             continue
 
         indent = len(line) - len(line.lstrip())
 
         # Track root-level section transitions
-        if indent == 0 and ":" in line:
+        if indent == 0 and ":" in line and not line.startswith(("- ", "-\t")):
             root_raw = line.split(":", 1)[0].strip().strip("'\"")
-            if root_raw.isidentifier():
-                current_root_section = root_raw
+            current_root_section = root_raw if root_raw.isidentifier() else None
 
         in_action_section = current_root_section in _ACTION_PATH_SEGMENTS
         in_trigger_section = current_root_section in _TRIGGER_PATH_SEGMENTS
-
-        # Pop trigger indentation levels that have been exited
-        while trigger_indents and indent <= trigger_indents[-1]:
-            trigger_indents.pop()
 
         raw_l = line.lstrip()
         has_dash = raw_l.startswith("- ")
@@ -4241,15 +6791,11 @@ def modernize_legacy_blueprint_yaml(
         is_double_quoted = key_token.strip().startswith('"') and key_token.strip().endswith('"')
         quote_char = "'" if is_single_quoted else ('"' if is_double_quoted else "")
 
-        # Check if line initiates a trigger block (trigger:, triggers:, wait_for_trigger:)
-        if sep and val_clean == "" and clean_key in _TRIGGER_PATH_SEGMENTS:
-            trigger_indents.append(indent)
-
         is_trigger_context = bool(
-            (in_trigger_section and indent > 0)
-            or (trigger_indents and indent > trigger_indents[-1])
+            (in_trigger_section and key_indent > 0)
+            or ancestor_keys.intersection(_TRIGGER_PATH_SEGMENTS)
         )
-        is_action_context = bool(in_action_section and indent > 0 and not is_trigger_context)
+        is_action_context = bool(in_action_section and key_indent > 0 and not is_trigger_context)
 
         # Dynamic schema migrations
         if (
@@ -4261,9 +6807,7 @@ def modernize_legacy_blueprint_yaml(
             and clean_key not in _FIXED_MODERNIZATION_KEYS
         ):
             new_key = dynamic_replacements[clean_key]
-            prefix = line[: len(line) - len(raw_l)]
-            dash_prefix = "- " if has_dash else ""
-            line = f"{prefix}{dash_prefix}{quote_char}{new_key}{quote_char}:{after_sep}"
+            line = f"{line[:key_indent]}{quote_char}{new_key}{quote_char}:{after_sep}"
             raw_l = line.lstrip()
             has_dash = raw_l.startswith("- ")
             after_dash = raw_l[2:].lstrip() if has_dash else raw_l
@@ -4276,9 +6820,7 @@ def modernize_legacy_blueprint_yaml(
         # Service / data template modernization (strictly in action context)
         if is_action_context and not is_payload_context and sep:
             if clean_key in ("service_template", CONF_SERVICE):
-                prefix = line[: len(line) - len(raw_l)]
-                dash_prefix = "- " if has_dash else ""
-                line = f"{prefix}{dash_prefix}{quote_char}{CONF_ACTION}{quote_char}:{after_sep}"
+                line = f"{line[:key_indent]}{quote_char}{CONF_ACTION}{quote_char}:{after_sep}"
                 raw_l = line.lstrip()
                 has_dash = raw_l.startswith("- ")
                 after_dash = raw_l[2:].lstrip() if has_dash else raw_l
@@ -4292,9 +6834,7 @@ def modernize_legacy_blueprint_yaml(
                 )
                 quote_char = "'" if is_single_quoted else ('"' if is_double_quoted else "")
             elif clean_key == "data_template":
-                prefix = line[: len(line) - len(raw_l)]
-                dash_prefix = "- " if has_dash else ""
-                line = f"{prefix}{dash_prefix}{quote_char}data{quote_char}:{after_sep}"
+                line = f"{line[:key_indent]}{quote_char}data{quote_char}:{after_sep}"
                 raw_l = line.lstrip()
                 has_dash = raw_l.startswith("- ")
                 after_dash = raw_l[2:].lstrip() if has_dash else raw_l
@@ -4310,9 +6850,7 @@ def modernize_legacy_blueprint_yaml(
 
         # Trigger platform modernization (strictly in trigger context)
         if is_trigger_context and not is_payload_context and sep and clean_key == "platform":
-            prefix = line[: len(line) - len(raw_l)]
-            dash_prefix = "- " if has_dash else ""
-            line = f"{prefix}{dash_prefix}{quote_char}{CONF_TRIGGER}{quote_char}:{after_sep}"
+            line = f"{line[:key_indent]}{quote_char}{CONF_TRIGGER}{quote_char}:{after_sep}"
             raw_l = line.lstrip()
             has_dash = raw_l.startswith("- ")
             after_dash = raw_l[2:].lstrip() if has_dash else raw_l
@@ -4329,45 +6867,25 @@ def modernize_legacy_blueprint_yaml(
     wrapped_lines = _wrap_action_target_blocks(
         res_lines, target_keys, skipped_line_indices=ast_scalar_lines
     )
-    # Restrict Jinja modernization strictly to action and trigger sections
-    blocks: list[tuple[str | None, list[str]]] = []
-    curr_section: str | None = None
-    curr_lines: list[str] = []
+    # Jinja per-scalar, action/trigger sections only.
+    output = _modernize_yaml_scalar_values("".join(wrapped_lines), domain)
 
-    for blk_l in wrapped_lines:
-        ind = len(blk_l) - len(blk_l.lstrip())
-        if ind == 0 and ":" in blk_l:
-            root_candidate = blk_l.split(":", 1)[0].strip().strip("'\"")
-            if root_candidate.isidentifier():
-                if curr_lines:
-                    blocks.append((curr_section, curr_lines))
-                    curr_lines = []
-                curr_section = root_candidate
-        curr_lines.append(blk_l)
-    if curr_lines:
-        blocks.append((curr_section, curr_lines))
-
-    modernized_blocks: list[str] = []
-    for sec, blk_lines in blocks:
-        blk_text = "".join(blk_lines)
-        if sec in _ACTION_PATH_SEGMENTS or sec in _TRIGGER_PATH_SEGMENTS:
-            try:
-                blk_text = _modernize_jinja_expressions(blk_text)
-            except ValueError:
-                _LOGGER.debug(
-                    "Safe Jinja expression modernization not possible, reverting to original"
-                )
-                return content
-        modernized_blocks.append(blk_text)
-
-    output = "".join(modernized_blocks)
-
-    # Round-trip syntax validation: ensure modernized YAML is syntactically valid
+    # Round-trip check: valid YAML, no duplicate keys.
     if output != content:
         try:
             yaml_util.parse_yaml(output)
-        except Exception:
+        except (
+            HomeAssistantError,
+            ValueError,
+            KeyError,
+            AttributeError,
+            IndexError,
+            RecursionError,
+        ):
             _LOGGER.debug("Modernized YAML candidate failed parsing, reverting to original")
+            return content
+        if _yaml_has_duplicate_keys(output):
+            _LOGGER.debug("Modernized YAML candidate has duplicate keys, reverting")
             return content
 
     return output

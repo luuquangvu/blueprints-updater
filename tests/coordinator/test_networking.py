@@ -817,7 +817,7 @@ async def test_async_fetch_content_pacing_logic_max(coordinator):
     mock_response.raise_for_status = MagicMock()
 
     coordinator._async_get_bounded_response = AsyncMock(return_value=mock_response)
-    coordinator._last_request_time = 0.0
+    coordinator._last_request_times = {"_default_": 0.0}
 
     with (
         patch(
@@ -849,8 +849,8 @@ async def test_async_fetch_content_pacing_logic_max(coordinator):
 
 @pytest.mark.asyncio
 async def test_async_fetch_content_pacing_synchronization(coordinator):
-    """Test that multiple concurrent requests result in strictly increasing _last_request_time."""
-    coordinator._last_request_time = 100.0
+    """Test that multiple concurrent requests result in strictly increasing last-request times."""
+    coordinator._last_request_times = {"_default_": 100.0}
 
     async_client = httpx.AsyncClient()
     try:
@@ -889,7 +889,7 @@ async def test_async_fetch_content_pacing_synchronization(coordinator):
 
             await asyncio.gather(*tasks)
 
-            assert coordinator._last_request_time >= 107.0
+            assert max(coordinator._last_request_times.values(), default=0.0) >= 107.0
 
             sleep_args = [round(call.args[0], 1) for call in mock_sleep.call_args_list]
             assert len(sleep_args) == 2

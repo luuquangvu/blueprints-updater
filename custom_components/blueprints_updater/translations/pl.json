@@ -148,18 +148,31 @@
             "title": "Usuń blueprint",
             "description": "Czy na pewno chcesz usunąć „{name}” ({path})?\n\nObecnie używane przez {usage_count} encji: {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Rozumiem, że spowoduje to uszkodzenie zależnych automatyzacji/skryptów"
+              "confirm_delete_in_use": "Usunięcie może zakłócić działanie wymienionych encji. Każde nowo wykryte użycie wymaga ponownego potwierdzenia."
             }
           }
         },
         "error": {
           "missing_url": "Adres URL jest wymagany.",
           "invalid_url": "Nieprawidłowy lub nieosiągalny adres URL blueprintu.",
-          "confirmation_required": "Wymagane jest potwierdzenie, aby usunąć używany blueprint.",
-          "usage_discovery_failed": "Nie można określić użycia blueprintu. Spróbuj ponownie."
+          "confirmation_required": "Wymagane jest potwierdzenie, aby usunąć ten blueprint.",
+          "usage_discovery_failed": "Nie można określić użycia blueprintu. Spróbuj ponownie.",
+          "backup_recovery_failed": "Nie udało się przywrócić niektórych kopii zapasowych blueprintu. Potwierdź ponownie, aby ponowić przywracanie.",
+          "revision_capture_failed": "Nie można odczytać pliku blueprintu do weryfikacji. Spróbuj ponownie.",
+          "file_changed": "Plik blueprintu został zmieniony. Przejrzyj bieżący plik i potwierdź ponownie."
         },
         "abort": {
-          "missing_issue_data": "Brak wymaganych danych problemu blueprintu."
+          "missing_issue_data": "Brak wymaganych danych problemu blueprintu.",
+          "patch_failed": "Nie udało się zaktualizować źródłowego adresu URL blueprintu: {error}",
+          "file_changed": "Plik blueprintu uległ zmianie przed zakończeniem naprawy: {error}",
+          "delete_failed": "Nie udało się usunąć blueprintu: {path}",
+          "backup_verification_failed": "Przerwano usuwanie, ponieważ nie udało się zweryfikować kopii zapasowych pliku {path}. Spróbuj ponownie.",
+          "delete_recovery_failed": "Nie udało się odzyskać blueprintu po usunięciu i nadal brakuje jego pliku: {path}",
+          "delete_recovery_unknown": "Nie udało się potwierdzić przywrócenia pliku blueprintu. Sprawdź plik w lokalizacji {path}.",
+          "delete_recovery_failed_preserved": "Nie udało się zapisać informacji o oczekującym przeładowaniu dla {path}. Sprawdź plik blueprintu.",
+          "delete_cleanup_failed": "Blueprint został usunięty, ale nie udało się potwierdzić usunięcia kopii zapasowych: {path}",
+          "backup_cleanup_failed": "Nie udało się potwierdzić usunięcia kopii zapasowych. Niektóre mogły już zostać usunięte: {path}",
+          "finalize_failed": "Plik blueprintu został zainstalowany, ale nie udało się sfinalizować zmiany źródłowego adresu URL: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "Adres URL jest wymagany.",
           "invalid_url": "Nieprawidłowy lub nieosiągalny adres URL blueprintu.",
+          "revision_capture_failed": "Nie można odczytać pliku blueprintu do weryfikacji. Spróbuj ponownie.",
+          "file_changed": "Plik blueprintu uległ zmianie. Sprawdź ponownie jego aktualną wersję.",
           "fork_breaking_error": "Ten fork nie jest zgodny z Home Assistant {ha_version}: {error}",
           "confirmation_required": "Zaznacz pole potwierdzenia, aby kontynuować.",
           "unpin_failed": "Nie udało się odpiąć blueprintu: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Brak wymaganych danych problemu blueprintu.",
           "patch_failed": "Nie udało się zastosować poprawki: {error}",
           "file_changed": "Plik blueprintu został zmodyfikowany przed zastosowaniem poprawki: {error}",
+          "finalize_failed": "Plik blueprintu został zainstalowany, ale naprawa nie mogła zostać ukończona: {error}",
           "apply_success": "Poprawka została zastosowana, a blueprint został przypięty.",
           "fork_applied": "Śledzenie blueprintu zostało pomyślnie przełączone na fork.",
+          "unpin_failed": "Nie udało się odpiąć blueprintu: {error}",
           "unpinned_success": "Blueprint został pomyślnie odpięty."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Nie znaleziono oryginalnego pliku Blueprint."
+    },
+    "restore_verification_pending": {
+      "message": "Przywracanie oczekuje na weryfikację. Aktywny plik i numerowane kopie zapasowe mogły już ulec zmianie. Nie powtarzaj przywracania."
+    },
+    "restore_finalization_pending": {
+      "message": "Przywrócono kopię zapasową. Trwa oczekiwanie na potwierdzenie metadanych. Nie powtarzaj przywracania."
     },
     "success": {
       "message": "Kopia zapasowa przywrócona pomyślnie."

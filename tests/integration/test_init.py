@@ -18,6 +18,7 @@ from custom_components.blueprints_updater.const import (
 from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoordinator
 from custom_components.blueprints_updater.ha_compat import httpx
 from tests.ha_test_harness import MockConfigEntry
+from tests.integration.utils import wait_coordinator_done
 
 
 @pytest.mark.asyncio
@@ -95,7 +96,7 @@ async def test_full_update_lifecycle(
     assert await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
-    await coordinator.async_wait_until_done()
+    await wait_coordinator_done(coordinator)
 
     unique_id = BlueprintUpdateCoordinator.generate_unique_id(entry.entry_id, relative_path)
     entity_id = entity_registry.async_get_entity_id("update", DOMAIN, unique_id)
@@ -157,7 +158,7 @@ async def test_auto_update_lifecycle(hass: HomeAssistant, respx_mock) -> None:
     await hass.async_block_till_done()
 
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
-    await coordinator.async_wait_until_done()
+    await wait_coordinator_done(coordinator)
 
     assert "Auto Updated" in bp_path.read_text(encoding="utf-8")
     assert coordinator.data[str(bp_path)]["updatable"] is False

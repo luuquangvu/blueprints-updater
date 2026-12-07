@@ -5,7 +5,7 @@ import hashlib
 import html
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
 from pathlib import Path
 from urllib.parse import ParseResult, urlparse, urlunparse
 
@@ -794,10 +794,6 @@ class ProviderRegistry:
         for host, ptype in host_to_provider_type.items():
             if ptype in provider_by_type:
                 self._host_to_provider[host] = provider_by_type[ptype]
-
-    def __iter__(self) -> Iterator[SourceProvider]:
-        """Iterate over registered providers."""
-        return iter(self._providers)
 
     def get_provider(self, url: str) -> SourceProvider | None:
         """Get the appropriate provider for the given URL."""

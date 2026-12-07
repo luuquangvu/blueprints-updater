@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import hashlib
 import logging
+import secrets
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from functools import partial
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from homeassistant.components.repairs import RepairsFlow, RepairsFlowResult
@@ -21,10 +26,10 @@ from difflib import unified_diff
 from homeassistant import data_entry_flow
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
-from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.selector import (
     SelectOptionDict,
+    Selector,
     SelectSelector,
     SelectSelectorConfig,
     SelectSelectorMode,
@@ -34,8 +39,8 @@ from homeassistant.helpers.selector import (
 )
 
 from .blueprint_validation import (
-    ensure_source_url,
-    read_and_diff,
+    diff_blueprint_texts,
+    hash_content,
 )
 from .const import (
     CONF_FILTER_MODE,
@@ -52,8 +57,17 @@ from .const import (
     RepairIssueType,
     RepairRiskAction,
 )
-from .coordinator import BlueprintUpdateCoordinator, StructuredRisk
-from .exceptions import FileRevisionMismatchError
+from .coordinator import (
+    BlueprintInstallProgress,
+    BlueprintUpdateCoordinator,
+    StructuredRisk,
+    _await_owned_task,
+)
+from .exceptions import (
+    FileDeletionSyncError,
+    FileReplacementVerificationError,
+    FileRevisionMismatchError,
+)
 from .file_store import BlueprintFileStore, FileRevisionPrecondition
 from .ha_compat import httpx, vol
 from .utils import (
@@ -65,6 +79,10 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+
+class _ReviewSnapshotError(Exception):
+    """The installed blueprint could not be read for a repair review."""
 
 
 def _set_flow_issue_id(flow: RepairsFlow, issue_id: str) -> None:
@@ -79,6 +97,17 @@ def _set_flow_issue_id(flow: RepairsFlow, issue_id: str) -> None:
         flow.context = {**flow.context, "issue_id": issue_id}
         return
     flow.issue_id = issue_id
+
+
+class _ReviewSelectSelector(Selector[SelectSelectorConfig]):
+    """Display current choices and let the flow handle expired submissions."""
+
+    CONFIG_SCHEMA = SelectSelector.CONFIG_SCHEMA
+    selector_type = "select"
+
+    def __call__(self, data: object) -> str:
+        """Validate the type; the flow checks the choice against its current token."""
+        return vol.Schema(str)(data)
 
 
 class WithdrawnBlueprintRepairFlow(RepairsFlow):
@@ -109,6 +138,18 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
         self._is_semantic_sync: bool = False
         self._detected_risks: list[StructuredRisk] = []
         self._pending_precondition: FileRevisionPrecondition | None = None
+        self._risk_review_token: str | None = None
+        self._apply_in_progress = False
+        self._review_in_progress = False
+        self._delete_precondition: FileRevisionPrecondition | None = None
+        self._delete_precondition_failed = False
+        self._file_changed_pending = False
+        self._delete_in_progress = False
+        self._delete_reviewed_consumers: frozenset[str] | None = None
+        self._delete_review_token: str | None = None
+        self._delete_reviewed_bytes: bytes | None = None
+        self._delete_recapture_pending = False
+        self._delete_backup_recovery = False
 
     async def async_step_init(
         self, user_input: dict[str, object] | None = None
@@ -135,6 +176,12 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
         self, user_input: dict[str, object] | None = None
     ) -> RepairsFlowResult:
         """Stop tracking the blueprint by updating config entry filter options."""
+        if self._apply_in_progress:
+            return await self.async_step_confirm_risks()
+        if self._review_in_progress or self._delete_in_progress:
+            # A review or deletion owns the shared pending slots; redisplay
+            # the menu instead of dispatching underneath it.
+            return await self.async_step_init()
         return await self._async_execute_stop_tracking()
 
     async def _async_execute_stop_tracking(self) -> RepairsFlowResult:
@@ -168,9 +215,47 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
         user_input: dict[str, object] | None = None,
         errors: dict[str, str] | None = None,
     ) -> RepairsFlowResult:
-        """Handle URL input and validation step."""
+        """Handle URL input and validation step, serialized per flow.
+
+        HA does not serialize concurrent submissions to one flow: two
+        overlapping change_url runs would rewrite the shared pending
+        slots across await epochs and could pair one run's diff with
+        the other's candidate. A second submission while a review is
+        running redisplays the form instead of touching pending state.
+        """
+        if user_input is not None:
+            if self._review_in_progress or self._apply_in_progress:
+                return self.async_show_form(
+                    step_id="change_url",
+                    data_schema=vol.Schema(
+                        {
+                            vol.Required("url", default=self._pending_url or ""): TextSelector(
+                                TextSelectorConfig(type=TextSelectorType.URL)
+                            )
+                        }
+                    ),
+                    errors=dict(errors) if errors else {},
+                    description_placeholders={
+                        "name": self.blueprint_name,
+                        "path": self.relative_path,
+                    },
+                )
+            self._review_in_progress = True
+            try:
+                return await self._async_change_url_review(user_input, errors)
+            finally:
+                self._review_in_progress = False
+        return await self._async_change_url_review(user_input, errors)
+
+    async def _async_change_url_review(
+        self,
+        user_input: dict[str, object] | None = None,
+        errors: dict[str, str] | None = None,
+    ) -> RepairsFlowResult:
+        """Run one URL review against the snapshot-bound pending slots."""
         flow_errors: dict[str, str] = dict(errors) if errors else {}
         if user_input is not None:
+            self._risk_review_token = None
             self._pending_url = None
             self._pending_content = None
             self._pending_canonical_url = None
@@ -187,20 +272,37 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                         _author,
                         _name,
                         _resp,
-                    ) = await self.coordinator.async_fetch_import_data(new_url)
+                    ) = await self.coordinator._async_fetch_import_data(new_url)
                     self._pending_url = new_url
                     self._pending_content = content
                     self._pending_canonical_url = new_url
 
-                    self._pending_precondition = await self.hass.async_add_executor_job(
-                        BlueprintFileStore.capture_precondition,
-                        self.path,
-                    )
+                    # Read the file once: the reviewed diff and the install
+                    # precondition are bound to the exact same bytes, so an
+                    # ABA change-restore cannot smuggle a foreign diff past
+                    # a precondition comparison.
+                    try:
+                        (
+                            local_text,
+                            self._pending_precondition,
+                        ) = await self.hass.async_add_executor_job(
+                            BlueprintFileStore.read_revision_snapshot,
+                            self.path,
+                            True,
+                        )
+                    except FileRevisionMismatchError:
+                        # A subclass of OSError: let it reach the outer
+                        # file-changed classification instead of being
+                        # reported as an unreadable snapshot.
+                        raise
+                    except (OSError, UnicodeDecodeError) as err:
+                        raise _ReviewSnapshotError(str(err)) from err
 
                     # Generate git diff between existing local blueprint and new remote content
                     try:
                         self._pending_diff = await self.hass.async_add_executor_job(
-                            read_and_diff,
+                            diff_blueprint_texts,
+                            local_text if self._pending_precondition.must_exist else None,
                             self.path,
                             content,
                             new_url,
@@ -213,20 +315,36 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                         )
                         self._pending_diff = None
 
-                    local_hash = self.coordinator.data.get(self.path, {}).get("local_hash")
+                    # Classify against the reviewed snapshot itself, not
+                    # the cached scan-time hash: a file edited after the
+                    # last scan must not be mislabeled a semantic sync
+                    # when the remote matches the stale scan.
+                    snapshot_hash = ""
+                    if self._pending_precondition.must_exist:
+                        try:
+                            snapshot_hash = hash_content(
+                                local_text, new_url, expected_domain=self.domain
+                            )
+                        except (ValueError, TypeError, HomeAssistantError) as err:
+                            _LOGGER.warning(
+                                "Failed to hash reviewed blueprint snapshot for %s: %s",
+                                self.path,
+                                err,
+                            )
                     self._is_semantic_sync = (
                         self.coordinator._is_semantically_equal(
                             content,
-                            str(local_hash or ""),
+                            snapshot_hash,
                             new_url,
                             expected_domain=self.domain,
                         )
-                        if local_hash
+                        if snapshot_hash
                         else False
                     )
 
-                    # Detect breaking risks against current local version
-                    risks = await self.coordinator.async_detect_risks_for_update(
+                    # Detect breaking risks against the same snapshot
+                    # revision used for the diff above, never a re-read.
+                    risks = await self.coordinator._detect_risks_for_update(
                         self.path,
                         {
                             "relative_path": self.relative_path,
@@ -234,9 +352,25 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                             "name": self.blueprint_name,
                         },
                         content,
+                        local_content=local_text,
                     )
                     self._detected_risks = list(risks) if risks else []
+                    self._risk_review_token = secrets.token_urlsafe()
                     return await self.async_step_confirm_risks()
+                except FileRevisionMismatchError as err:
+                    _LOGGER.warning(
+                        "Blueprint %s changed while being reviewed for URL change: %s",
+                        self.path,
+                        err,
+                    )
+                    flow_errors["url"] = RepairError.FILE_CHANGED
+                except _ReviewSnapshotError as err:
+                    _LOGGER.warning(
+                        "Blueprint %s could not be read for URL-change review: %s",
+                        self.path,
+                        err,
+                    )
+                    flow_errors["url"] = RepairError.REVISION_CAPTURE_FAILED
                 except (
                     httpx.HTTPError,
                     httpx.InvalidURL,
@@ -274,22 +408,41 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
     ) -> RepairsFlowResult:
         """Handle compatibility risk confirmation step."""
         if user_input is not None:
+            if self._apply_in_progress or self._review_in_progress:
+                # HA does not serialize same-flow submissions; no action
+                # may dispatch while a review or first apply runs.
+                return await self.async_step_confirm_risks()
             action = user_input.get("risk_action")
-            if action == RepairRiskAction.PROCEED:
+            if self._risk_review_token is not None and action == self._risk_review_token:
+                self._risk_review_token = None
                 if (
                     self._pending_content
                     and self._pending_canonical_url
                     and self._pending_precondition is not None
                 ):
-                    return await self._async_apply_new_url(
-                        self._pending_content, self._pending_canonical_url
-                    )
+                    # Capture the reviewed candidate synchronously and
+                    # clear the pending slot before awaiting, so the
+                    # install is bound to this submission's snapshot.
+                    pending_content = self._pending_content
+                    pending_url = self._pending_canonical_url
+                    pending_precondition = self._pending_precondition
+                    self._pending_precondition = None
+                    self._apply_in_progress = True
+                    try:
+                        return await self._async_apply_new_url(
+                            pending_content, pending_url, precondition=pending_precondition
+                        )
+                    finally:
+                        self._apply_in_progress = False
                 return await self.async_step_change_url(errors={"url": RepairError.INVALID_URL})
             if action == RepairRiskAction.DIFFERENT_URL:
                 return await self.async_step_change_url()
             if action == RepairRiskAction.STOP_TRACKING:
                 return await self._async_execute_stop_tracking()
 
+        if self._risk_review_token is None:
+            self._risk_review_token = secrets.token_urlsafe()
+        review_token = self._risk_review_token
         preview_report = await self.coordinator.async_format_blueprint_notes(
             path=self.path,
             domain=self.domain,
@@ -301,6 +454,20 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
             include_header=False,
             include_safety_message=False,
         )
+        options = []
+        for action, label in (
+            (RepairRiskAction.PROCEED, "Proceed with update (create backup)"),
+            (RepairRiskAction.DIFFERENT_URL, "Enter a different URL"),
+            (RepairRiskAction.STOP_TRACKING, "Cancel and stop tracking"),
+        ):
+            key = f"repair_risk_action.options.{action.value}"
+            translated = await self.coordinator.async_translate(key, category="selector")
+            options.append(
+                SelectOptionDict(
+                    value=review_token if action == RepairRiskAction.PROCEED else action.value,
+                    label=label if translated == key else translated,
+                )
+            )
 
         return self.async_show_form(
             step_id="confirm_risks",
@@ -308,24 +475,10 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                 {
                     vol.Required(
                         "risk_action", default=RepairRiskAction.DIFFERENT_URL
-                    ): SelectSelector(
+                    ): _ReviewSelectSelector(
                         SelectSelectorConfig(
-                            options=[
-                                SelectOptionDict(
-                                    value=RepairRiskAction.PROCEED.value,
-                                    label="proceed",
-                                ),
-                                SelectOptionDict(
-                                    value=RepairRiskAction.DIFFERENT_URL.value,
-                                    label="different_url",
-                                ),
-                                SelectOptionDict(
-                                    value=RepairRiskAction.STOP_TRACKING.value,
-                                    label="stop_tracking",
-                                ),
-                            ],
+                            options=options,
                             mode=SelectSelectorMode.DROPDOWN,
-                            translation_key="repair_risk_action",
                         )
                     )
                 }
@@ -336,35 +489,189 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
             },
         )
 
-    async def _async_apply_new_url(self, content: str, canonical_url: str) -> RepairsFlowResult:
-        """Atomically install updated blueprint content with new URL."""
-        if self._pending_precondition is None:
-            return await self.async_step_change_url(errors={"url": RepairError.INVALID_URL})
-        await self.coordinator.async_install_blueprint(
-            self.path,
-            content,
-            reload_services=False,
-            backup=True,
-            source_url=canonical_url,
-            file_precondition=self._pending_precondition,
+    async def _async_apply_new_url(
+        self,
+        content: str,
+        canonical_url: str,
+        precondition: FileRevisionPrecondition | None = None,
+    ) -> RepairsFlowResult:
+        """Install, verify, and publish the new source as one owned operation."""
+        captured_precondition = (
+            precondition if precondition is not None else self._pending_precondition
         )
-        if self.path in self.coordinator.data:
-            self.coordinator.data[self.path]["source_url"] = canonical_url
-        await self.coordinator.async_reconcile_reload_services({self.domain})
-        await self.coordinator.async_request_refresh()
-        ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+        if captured_precondition is None:
+            return await self.async_step_change_url(errors={"url": RepairError.INVALID_URL})
+        progress = BlueprintInstallProgress()
+
+        async def _install_and_publish() -> str:
+            """Install deferred, then verify and publish under one window."""
+            async with (
+                self.coordinator.async_repair_reload_window(self.domain),
+                self.coordinator.defer_blueprint_scan_publication(self.path),
+            ):
+                await self.coordinator.async_install_blueprint(
+                    self.path,
+                    content,
+                    reload_services=False,
+                    backup=True,
+                    source_url=canonical_url,
+                    file_precondition=captured_precondition,
+                    defer_finalization=True,
+                    prefer_source_url=True,
+                    install_progress=progress,
+                )
+                if progress.prepared is None:
+                    raise HomeAssistantError("Install did not prepare blueprint content")
+                expected_hash = hashlib.sha256(
+                    progress.prepared.content.encode("utf-8")
+                ).hexdigest()
+                try:
+                    return await self.coordinator.async_publish_verified_blueprint_install(
+                        self.path,
+                        self.relative_path,
+                        canonical_url,
+                        expected_hash,
+                        prepared=progress.prepared,
+                    )
+                except FileRevisionMismatchError:
+                    await self.coordinator.async_discard_rejected_staged_source(
+                        self.path,
+                        self.relative_path,
+                        canonical_url,
+                        progress.revision,
+                    )
+                    raise
+
+        async def _install_publish_and_finalize() -> str:
+            """Publish, then finish repair bookkeeping in the owned operation.
+
+            Cancellation of the submitter settles this whole operation
+            first: when publication succeeded, reload reconciliation,
+            refresh, and issue removal still run before cancellation
+            propagates. When publication fails, the exception skips the
+            bookkeeping and the issue is kept.
+            """
+            published_domain = await _install_and_publish()
+            try:
+                await self.coordinator.async_reconcile_reload_services({published_domain})
+            except Exception:
+                # The file and source are already durably published; a
+                # reconciliation failure must not strand the flow without
+                # a result (pending reload recovery retries on the next
+                # scan).
+                _LOGGER.exception("URL change committed, but reload reconciliation failed")
+            try:
+                await self.coordinator.async_request_refresh()
+            except Exception:
+                _LOGGER.exception("URL change committed, but the immediate refresh failed")
+            ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            return published_domain
+
+        task = asyncio.ensure_future(_install_publish_and_finalize())
+        try:
+            await _await_owned_task(task)
+        except FileRevisionMismatchError as err:
+            return self.async_abort(
+                reason="file_changed",
+                description_placeholders={"error": str(err) or self.path},
+            )
+        except HomeAssistantError as err:
+            if isinstance(err.__cause__, FileRevisionMismatchError):
+                return self.async_abort(
+                    reason="file_changed",
+                    description_placeholders={"error": str(err) or self.path},
+                )
+            if progress.committed:
+                return self.async_abort(
+                    reason="finalize_failed",
+                    description_placeholders={"error": str(err) or self.path},
+                )
+            _LOGGER.warning("Failed to apply new URL for %s: %s", self.path, err)
+            return self.async_abort(
+                reason="patch_failed",
+                description_placeholders={"error": str(err) or self.path},
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            # Generic failures after the file commit must abort as
+            # finalize_failed (never crash the flow): the durable staged
+            # intent and pending reload saved before commit remain the
+            # restart recovery record, re-asserted here best-effort.
+            if progress.committed:
+                _LOGGER.exception("URL change committed but publication failed for %s", self.path)
+                with contextlib.suppress(Exception):
+                    await self.coordinator.async_record_pending_reload(
+                        str(self.domain), self.relative_path, raise_errors=True
+                    )
+                return self.async_abort(
+                    reason="finalize_failed",
+                    description_placeholders={"error": str(err) or self.path},
+                )
+            _LOGGER.exception("Failed to apply new URL for %s", self.path)
+            return self.async_abort(
+                reason="patch_failed",
+                description_placeholders={"error": str(err) or self.path},
+            )
+
         return self.async_create_entry(title="", data={})
+
+    def _delete_blueprint_id(self) -> str:
+        """Return the blueprint ID segment used for usage lookups."""
+        return (
+            self.relative_path.split("/", 1)[-1]
+            if "/" in self.relative_path
+            else self.relative_path
+        )
+
+    async def _async_capture_delete_precondition(self) -> None:
+        """Capture the reviewed revision for deletion, recording failure."""
+        try:
+            content, precondition = await self.hass.async_add_executor_job(
+                BlueprintFileStore.read_revision_bytes,
+                self.path,
+                True,
+            )
+        except OSError as err:
+            _LOGGER.warning("Failed to capture deletion precondition for %s: %s", self.path, err)
+            self._delete_precondition = None
+            self._delete_reviewed_bytes = None
+            self._delete_precondition_failed = True
+        else:
+            # A concurrent capture may have published a choice while this read ran.
+            self._delete_review_token = None
+            self._delete_precondition = precondition
+            self._delete_reviewed_bytes = content if precondition.must_exist else None
+            self._delete_precondition_failed = False
 
     async def async_step_delete_blueprint(
         self, user_input: dict[str, object] | None = None
     ) -> RepairsFlowResult:
         """Handle blueprint deletion step."""
-        bp_id = (
-            self.relative_path.split("/", 1)[-1]
-            if "/" in self.relative_path
-            else self.relative_path
+        recapture = False
+        recaptured = False
+        if user_input is None:
+            recapture = (
+                self._delete_review_token is None
+                or self._delete_recapture_pending
+                or self._file_changed_pending
+            )
+            self._delete_recapture_pending = False
+            if recapture:
+                self._delete_review_token = None
+                await self._async_capture_delete_precondition()
+            if not self._delete_in_progress and self.path:
+                try:
+                    self._delete_backup_recovery = bool(
+                        await self.hass.async_add_executor_job(
+                            BlueprintFileStore.find_backup_claims, self.path
+                        )
+                    )
+                except OSError:
+                    self._delete_backup_recovery = True
+        usage_entities = get_blueprint_usage_entities(
+            self.hass, self.domain, self._delete_blueprint_id()
         )
-        usage_entities = get_blueprint_usage_entities(self.hass, self.domain, bp_id)
         if usage_entities is None:
             return self.async_show_form(
                 step_id="delete_blueprint",
@@ -382,23 +689,77 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
 
         errors: dict[str, str] = {}
         if user_input is not None:
-            if usage_count > 0 and not user_input.get("confirm_delete_in_use"):
+            capture_missing = self._delete_precondition_failed or self._delete_precondition is None
+            if capture_missing:
+                # Retry capture on resubmission so a transient read failure
+                # does not dead-end the flow; a first healthy capture only
+                # redisplays the form below, and deletion proceeds solely
+                # on a later confirmed submission.
+                await self._async_capture_delete_precondition()
+                recaptured = (
+                    not self._delete_precondition_failed and self._delete_precondition is not None
+                )
+            if self._delete_precondition_failed or self._delete_precondition is None:
+                errors["base"] = RepairError.REVISION_CAPTURE_FAILED
+            elif recaptured:
+                errors["base"] = RepairError.FILE_CHANGED
+            elif (
+                self._delete_review_token is None
+                or user_input.get("confirm_delete_in_use") != self._delete_review_token
+                or self._delete_reviewed_consumers is None
+                or set(usage_entities) - self._delete_reviewed_consumers
+            ):
                 errors["confirm_delete_in_use"] = RepairError.CONFIRMATION_REQUIRED
             else:
-                return await self._async_execute_delete()
+                # Consent covers the consumers displayed on the form. Usage
+                # appearing only at the locked recheck (after the user
+                # confirmed) returns the form naming the new consumer
+                # instead of deleting under stale consent.
+                return await self._async_execute_delete(
+                    confirmed_in_use=bool(usage_entities),
+                    reviewed_consumers=(
+                        self._delete_reviewed_consumers
+                        if self._delete_reviewed_consumers is not None
+                        else frozenset()
+                    ),
+                )
 
-        schema_dict: dict[vol.Required, object] = {}
-        if usage_count > 0:
-            schema_dict[vol.Required("confirm_delete_in_use", default=False)] = cv.boolean
+        if self._delete_precondition_failed:
+            errors["base"] = RepairError.REVISION_CAPTURE_FAILED
+        elif self._delete_backup_recovery:
+            errors["base"] = "backup_recovery_failed"
+        elif self._file_changed_pending:
+            errors["base"] = RepairError.FILE_CHANGED
+            self._file_changed_pending = False
+
+        if self._delete_precondition_failed or self._delete_precondition is None:
+            self._delete_review_token = None
+        elif (
+            self._delete_review_token is None
+            or recapture
+            or self._delete_reviewed_consumers != frozenset(usage_entities)
+            or recaptured
+        ):
+            self._delete_reviewed_consumers = frozenset(usage_entities)
+            self._delete_review_token = secrets.token_urlsafe()
+        review_token = self._delete_review_token
 
         take_control_tip = ""
         if usage_count > 0:
             tip_msg = await self.coordinator.async_translate("take_control_tip")
             take_control_tip = f"\n\n{tip_msg}"
 
+        confirmation_fields = {}
+        if review_token is not None:
+            confirmation_fields[vol.Required("confirm_delete_in_use")] = _ReviewSelectSelector(
+                SelectSelectorConfig(
+                    options=[SelectOptionDict(value=review_token, label="✓")],
+                    mode=SelectSelectorMode.LIST,
+                )
+            )
         return self.async_show_form(
             step_id="delete_blueprint",
-            data_schema=vol.Schema(schema_dict),
+            data_schema=vol.Schema(confirmation_fields),
             errors=errors,
             description_placeholders={
                 "name": self.blueprint_name,
@@ -409,15 +770,498 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
             },
         )
 
-    async def _async_execute_delete(self) -> RepairsFlowResult:
-        """Atomically delete blueprint file and backups, reload domains and purge entity."""
-        await self.hass.async_add_executor_job(
-            BlueprintFileStore.remove_blueprint_and_backups, self.path
-        )
-        await self.coordinator.async_reconcile_reload_services({self.domain})
-        await self.coordinator.async_request_refresh()
-        ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
-        return self.async_create_entry(title="", data={})
+    async def _async_execute_delete(
+        self,
+        confirmed_in_use: bool = False,
+        reviewed_consumers: frozenset[str] | None = None,
+    ) -> RepairsFlowResult:
+        """Delete under lock with a final usage recheck, as one owned operation."""
+        if self._delete_in_progress:
+            return await self.async_step_delete_blueprint()
+        precondition = self._delete_precondition
+        reviewed_bytes = self._delete_reviewed_bytes
+        retained_active_claim: dict[str, str] = {}
+        retained_backup_claims: dict[str, str] = {}
+        backup_hashes: dict[str, str] = {}
+
+        def _usage_status(usage: list[str] | None) -> str | None:
+            """Reject unknown usage or consumers not covered by the confirmation."""
+            if usage is None:
+                return "usage_unknown"
+            if usage and (
+                (reviewed_consumers is not None and set(usage) - reviewed_consumers)
+                or (reviewed_consumers is None and not confirmed_in_use)
+            ):
+                return "usage_changed"
+            return None
+
+        async def _record_recovery(
+            *, before_removal: bool = False, rolled_back: bool = False
+        ) -> Literal["recovery_failed", "recovery_unknown", "recovery_failed_preserved"] | None:
+            """Record reload intent, distinguishing unknown presence from preservation."""
+            try:
+                await self.coordinator.async_record_pending_reload(
+                    str(self.domain),
+                    self.relative_path,
+                    raise_errors=True,
+                    deleting=False if rolled_back else None,
+                )
+            except Exception:
+                _LOGGER.exception("Could not save reload recovery for %s", self.path)
+                if before_removal and not (precondition and precondition.must_exist):
+                    return "recovery_failed_preserved"
+                presence = await self.hass.async_add_executor_job(
+                    BlueprintFileStore._path_presence, self.path
+                )
+                if presence == "unknown":
+                    return "recovery_unknown"
+                if presence == "absent":
+                    return "recovery_failed"
+                return "recovery_failed_preserved"
+            return None
+
+        async def _record_revision_mismatch() -> str:
+            """Distinguish external deletion from a failed claim rollback."""
+            if failure := await _record_recovery():
+                return failure
+            presence = await self.hass.async_add_executor_job(
+                BlueprintFileStore._path_presence, self.path
+            )
+            if presence == "present":
+                return "file_changed"
+            if presence == "unknown":
+                return "recovery_unknown"
+            try:
+                claims = await self.hass.async_add_executor_job(
+                    BlueprintFileStore._find_orphaned_claims, self.path
+                )
+            except OSError:
+                return "recovery_unknown"
+            return "recovery_failed" if claims else "file_changed"
+
+        async def _restore_reviewed_bytes() -> str | None:
+            """Restore reviewed bytes; return a terminal status or None to redisplay."""
+            if reviewed_bytes is None:
+                return None
+            try:
+                await self.hass.async_add_executor_job(
+                    BlueprintFileStore.install,
+                    self.path,
+                    reviewed_bytes,
+                    0,
+                    False,
+                    FileRevisionPrecondition.missing(),
+                )
+            except FileRevisionMismatchError:
+                presence = await self.hass.async_add_executor_job(
+                    BlueprintFileStore._path_presence, self.path
+                )
+                if presence == "present":
+                    return None
+                return "recovery_failed" if presence == "absent" else "recovery_unknown"
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                _LOGGER.exception(
+                    "Failed to restore blueprint %s after late consumer appeared", self.path
+                )
+                if failure := await _record_recovery():
+                    return failure
+                absent_now = await self.hass.async_add_executor_job(
+                    BlueprintFileStore.path_is_absent, self.path
+                )
+                return "recovery_failed" if absent_now else "recovery_unknown"
+            return None
+
+        async def _restore_backups() -> bool:
+            """Restore durable backup claims, leaving failed claims retryable."""
+            self._delete_backup_recovery = True
+            try:
+                self._delete_backup_recovery = not await self.hass.async_add_executor_job(
+                    BlueprintFileStore.recover_backup_claims, self.path
+                )
+            except OSError:
+                _LOGGER.warning("Failed to recover backups for %s", self.path, exc_info=True)
+            return not self._delete_backup_recovery
+
+        async def _delete_locked() -> str:
+            """Run the deletion state machine inside both repair windows."""
+            async with (
+                self.coordinator.async_repair_reload_window(self.domain),
+                self.coordinator.defer_blueprint_scan_publication(self.path),
+                BlueprintFileStore.transaction(self.path),
+            ):
+                try:
+                    claims_pending = await self.hass.async_add_executor_job(
+                        BlueprintFileStore.find_backup_claims, self.path
+                    )
+                except OSError:
+                    self._delete_backup_recovery = True
+                    return "backup_recovery_failed"
+                if self._delete_backup_recovery or claims_pending:
+                    return (
+                        "backups_recovered"
+                        if await _restore_backups()
+                        else "backup_recovery_failed"
+                    )
+                usage = get_blueprint_usage_entities(
+                    self.hass, self.domain, self._delete_blueprint_id()
+                )
+                if status := _usage_status(usage):
+                    return status
+                # Durable intent precedes mutation, but another writer may
+                # remove the reviewed file while the save is pending.
+                if failure := await _record_recovery(before_removal=True):
+                    return failure
+                if status := _usage_status(
+                    get_blueprint_usage_entities(
+                        self.hass, self.domain, self._delete_blueprint_id()
+                    )
+                ):
+                    return status
+                try:
+                    removed = await self.hass.async_add_executor_job(
+                        partial(
+                            BlueprintFileStore.remove_blueprint_and_backups,
+                            self.path,
+                            precondition,
+                            False,
+                            retained_active_claim=retained_active_claim,
+                        )
+                    )
+                except FileRevisionMismatchError:
+                    # The helper may have moved the live path before
+                    # rejecting (claim taken, restore failed): record
+                    # reload recovery before reporting the change, since
+                    # services may still hold the stale blueprint.
+                    return await _record_revision_mismatch()
+                except OSError:
+                    # Partial failure (e.g. claim verification I/O): the
+                    # helper reports False for its known vectors, so treat
+                    # an escaping OSError the same and let the absent-path
+                    # handling below record recovery.
+                    _LOGGER.warning(
+                        "Partial blueprint deletion failure for %s", self.path, exc_info=True
+                    )
+                    removed = False
+                path_absent = await self.hass.async_add_executor_job(
+                    BlueprintFileStore.path_is_absent, self.path
+                )
+                if not removed and path_absent:
+                    try:
+                        removed = await self.hass.async_add_executor_job(
+                            partial(
+                                BlueprintFileStore.remove_blueprint_and_backups,
+                                self.path,
+                                FileRevisionPrecondition.missing(),
+                                False,
+                                retained_active_claim=retained_active_claim,
+                            )
+                        )
+                    except FileRevisionMismatchError:
+                        # The blueprint was recreated after the absence
+                        # check: the missing() safeguard preserved it.
+                        # Record reload recovery, then redisplay as changed.
+                        return await _record_revision_mismatch()
+                    except OSError:
+                        _LOGGER.warning(
+                            "Partial blueprint cleanup failure for %s",
+                            self.path,
+                            exc_info=True,
+                        )
+                        removed = False
+                if (
+                    (removed or path_absent)
+                    and precondition is not None
+                    and precondition.must_exist
+                    and self.path not in retained_active_claim
+                ):
+                    # An absence retry cannot prove ownership of the deletion.
+                    return await _record_revision_mismatch()
+                if not removed:
+                    # A failed attempt may still have changed the live
+                    # path (partial delete, then a replacement lands).
+                    # Recording pending reload is harmless when a
+                    # replacement is present (the reload picks it up),
+                    # so never gate recovery on the absence snapshot.
+                    # But an absent path after failure means the reviewed
+                    # bytes were lost: restore them before any reload so
+                    # a consumer attaching now still finds the blueprint.
+                    if retained_active_claim and await self.hass.async_add_executor_job(
+                        BlueprintFileStore.path_is_absent, self.path
+                    ):
+                        restore_status = await _restore_reviewed_bytes()
+                        if restore_status is not None:
+                            return restore_status
+                    return await _record_recovery() or "delete_failed"
+                usage_after = get_blueprint_usage_entities(
+                    self.hass, self.domain, self._delete_blueprint_id()
+                )
+                if status := _usage_status(usage_after):
+                    # Unknown or late usage: restore reviewed bytes, redisplay.
+                    restore_status = await _restore_reviewed_bytes()
+                    if restore_status is not None:
+                        return restore_status
+                    return await _record_recovery() or status
+
+                def _snapshot_backups() -> dict[str, str]:
+                    """Hash readable backups; only those revisions can be claimed."""
+                    snapshot: dict[str, str] = {}
+                    for _ in range(2):
+                        try:
+                            found = BlueprintFileStore._find_backup_files(
+                                self.path, min_version=0, strict=True
+                            )
+                        except OSError:
+                            _LOGGER.warning(
+                                "Failed to scan backups of %s before cleanup",
+                                self.path,
+                                exc_info=True,
+                            )
+                        else:
+                            break
+                    else:
+                        return snapshot
+                    for _version, backup_path in found:
+                        try:
+                            if digest := BlueprintFileStore.backup_revision(backup_path):
+                                snapshot[backup_path] = digest
+                        except OSError:
+                            _LOGGER.warning(
+                                "Failed to snapshot backup %s before cleanup",
+                                backup_path,
+                                exc_info=True,
+                            )
+                    return snapshot
+
+                backup_hashes.update(await self.hass.async_add_executor_job(_snapshot_backups))
+
+                def _confirm_delete_ready() -> bool:
+                    """Verify the retained backups and the active path before acceptance."""
+                    for claim in retained_active_claim.values():
+                        if precondition is None or (
+                            BlueprintFileStore.hash_file_if_regular(claim)
+                            != precondition.content_hash
+                        ):
+                            raise FileRevisionMismatchError(
+                                f"Blueprint changed before deletion: {self.path}"
+                            )
+                    for backup, claim in retained_backup_claims.items():
+                        if BlueprintFileStore.backup_revision(claim) != backup_hashes[backup]:
+                            raise OSError(f"Backup changed before deletion: {backup}")
+                    owned_claims = set(retained_backup_claims.values())
+                    if any(
+                        claim not in owned_claims
+                        for claims in BlueprintFileStore.find_backup_claims(self.path).values()
+                        for claim in claims
+                    ) or BlueprintFileStore._backup_namespace_remaining(self.path):
+                        return False
+                    return BlueprintFileStore.path_is_absent(self.path)
+
+                async def _restore_deletion(status: str) -> str:
+                    """Reject deletion and restore its retained recovery files."""
+                    restore_status = await _restore_reviewed_bytes()
+                    backups_restored = await _restore_backups()
+                    if restore_status is not None:
+                        return restore_status
+                    if failure := await _record_recovery(rolled_back=bool(retained_active_claim)):
+                        return failure
+                    return status if backups_restored else "backup_recovery_failed"
+
+                backups_removed = False
+                for _attempt in range(2):
+                    try:
+                        backups_removed = await self.hass.async_add_executor_job(
+                            partial(
+                                BlueprintFileStore.remove_blueprint_and_backups,
+                                self.path,
+                                FileRevisionPrecondition.missing(),
+                                True,
+                                backup_hashes=backup_hashes,
+                                retained_active_claim=retained_active_claim,
+                                retained_backup_claims=retained_backup_claims,
+                            )
+                        )
+                    except FileRevisionMismatchError:
+                        return await _restore_deletion("file_changed")
+                    except OSError:
+                        _LOGGER.warning(
+                            "Partial blueprint backup cleanup failure for %s",
+                            self.path,
+                            exc_info=True,
+                        )
+                        backups_removed = False
+                    if backups_removed or not await self.hass.async_add_executor_job(
+                        BlueprintFileStore.path_is_absent, self.path
+                    ):
+                        break
+                # A consumer may attach during backup cleanup; recheck
+                # before recording reload/clearing the issue.
+                usage_late = get_blueprint_usage_entities(
+                    self.hass, self.domain, self._delete_blueprint_id()
+                )
+                if status := _usage_status(usage_late):
+                    return await _restore_deletion(status)
+                save_failed = False
+                try:
+                    await self.coordinator.async_record_pending_reload(
+                        str(self.domain), self.relative_path, raise_errors=True, deleting=True
+                    )
+                except Exception:
+                    save_failed = True
+                # The save can yield to a new consumer even if it fails.
+                usage_final = get_blueprint_usage_entities(
+                    self.hass, self.domain, self._delete_blueprint_id()
+                )
+                if status := _usage_status(usage_final):
+                    return await _restore_deletion(status)
+                if save_failed:
+                    return await _restore_deletion("delete_failed")
+                if not backups_removed:
+                    return await _restore_deletion("delete_failed")
+                try:
+                    absent_now = await self.hass.async_add_executor_job(_confirm_delete_ready)
+                except FileRevisionMismatchError:
+                    return await _restore_deletion("file_changed")
+                except OSError:
+                    _LOGGER.warning(
+                        "Could not verify backup claims for %s", self.path, exc_info=True
+                    )
+                    return await _restore_deletion("backup_verification_failed")
+                if not absent_now:
+                    return await _restore_deletion("file_changed")
+                if status := _usage_status(
+                    get_blueprint_usage_entities(
+                        self.hass, self.domain, self._delete_blueprint_id()
+                    )
+                ):
+                    return await _restore_deletion(status)
+
+                # Keep the reviewed bytes and backup claims available until
+                # usage is checked after the active unlink's executor handoff.
+                if retained_active_claim:
+                    deletion_confirmed = True
+                    try:
+                        await self.hass.async_add_executor_job(
+                            BlueprintFileStore.retire_deletion_claims,
+                            self.path,
+                            retained_active_claim,
+                            precondition,
+                        )
+                    except FileDeletionSyncError:
+                        _LOGGER.warning(
+                            "Could not confirm deletion of %s", self.path, exc_info=True
+                        )
+                        deletion_confirmed = False
+                    except FileRevisionMismatchError:
+                        return await _restore_deletion("file_changed")
+                    except OSError:
+                        _LOGGER.warning(
+                            "Could not retire active claim for %s", self.path, exc_info=True
+                        )
+                        return await _restore_deletion("delete_failed")
+                    if status := _usage_status(
+                        get_blueprint_usage_entities(
+                            self.hass, self.domain, self._delete_blueprint_id()
+                        )
+                    ):
+                        return await _restore_deletion(status)
+                    if not deletion_confirmed:
+                        if (
+                            await self.hass.async_add_executor_job(
+                                BlueprintFileStore._path_presence, self.path
+                            )
+                            == "present"
+                        ):
+                            return await _restore_deletion("file_changed")
+                        return "deletion_unconfirmed"
+                if retained_backup_claims:
+                    try:
+                        await self.hass.async_add_executor_job(
+                            partial(
+                                BlueprintFileStore.retire_deletion_claims,
+                                self.path,
+                                retained_backup_claims,
+                                backup_hashes=backup_hashes,
+                            )
+                        )
+                    except FileRevisionMismatchError:
+                        if not retained_active_claim or not await self.hass.async_add_executor_job(
+                            BlueprintFileStore.path_is_absent, self.path
+                        ):
+                            return await _restore_deletion("file_changed")
+                        return "removed_cleanup_failed"
+                    except OSError:
+                        _LOGGER.warning(
+                            "Could not retire backup claims for %s", self.path, exc_info=True
+                        )
+                        if not retained_active_claim or not await self.hass.async_add_executor_job(
+                            BlueprintFileStore.path_is_absent, self.path
+                        ):
+                            return "backup_cleanup_failed"
+                        return "removed_cleanup_failed"
+                return "removed"
+
+        async def _delete_and_finalize() -> str:
+            """Finish reload and issue handling even if the submitter cancels."""
+            status = await _delete_locked()
+            if status in ("removed", "removed_cleanup_failed"):
+                try:
+                    await self.coordinator.async_reconcile_reload_services({self.domain})
+                except Exception:
+                    _LOGGER.exception("Blueprint deleted, but reload reconciliation failed")
+                try:
+                    await self.coordinator.async_request_refresh()
+                except Exception:
+                    _LOGGER.exception("Blueprint deleted, but the immediate refresh failed")
+                if status == "removed":
+                    ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
+            return status
+
+        self._delete_in_progress = True
+        try:
+            task = asyncio.ensure_future(_delete_and_finalize())
+            status = await _await_owned_task(task)
+            # Hold the guard until the replacement form is ready.
+            if status in (
+                "usage_unknown",
+                "usage_changed",
+                "backup_recovery_failed",
+                "backups_recovered",
+            ):
+                self._delete_recapture_pending = True
+                return await self.async_step_delete_blueprint()
+            if status == "file_changed":
+                self._file_changed_pending = True
+                return await self.async_step_delete_blueprint()
+            if status == "recovery_unknown":
+                return self.async_abort(
+                    reason="delete_recovery_unknown",
+                    description_placeholders={"path": self.path},
+                )
+            if status == "recovery_failed":
+                return self.async_abort(
+                    reason="delete_recovery_failed",
+                    description_placeholders={"path": self.path},
+                )
+            if status == "recovery_failed_preserved":
+                return self.async_abort(
+                    reason="delete_recovery_failed_preserved",
+                    description_placeholders={"path": self.path},
+                )
+            if status in ("backup_cleanup_failed", "backup_verification_failed"):
+                return self.async_abort(reason=status, description_placeholders={"path": self.path})
+            if status == "removed_cleanup_failed":
+                return self.async_abort(
+                    reason="delete_cleanup_failed", description_placeholders={"path": self.path}
+                )
+            if status != "removed":
+                return self.async_abort(
+                    reason="delete_failed", description_placeholders={"path": self.path}
+                )
+            return self.async_create_entry(title="", data={})
+        finally:
+            self._delete_in_progress = False
 
 
 class IncompatibleBlueprintRepairFlow(RepairsFlow):
@@ -470,30 +1314,39 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
         self._pending_content: str | None = None
         self._pending_diff: str | None = None
         self._pending_precondition: FileRevisionPrecondition | None = None
+        self._pending_reviewed_text: str | None = None
+        self._review_in_progress = False
+        self._apply_in_progress = False
         self._parity_deprecation_summary: str | None = None
         self._fork_breaking_error: str | None = None
         self._fork_candidate: tuple[str, str] | None = None
+        self._fork_review_token: str | None = None
+        self._fork_action_labels: dict[RepairForkAction, str] = {}
+        self._auto_fix_fork_url: str | None = None
+        self._auto_fix_fork_hash: str | None = None
+        self._auto_fix_precondition: FileRevisionPrecondition | None = None
+        self._auto_fix_review_token: str | None = None
 
     async def _async_capture_precondition(self) -> None:
-        """Capture precondition snapshot for the current blueprint path safely."""
+        """Capture the fallback for the local auto-fix without touching fork review."""
         if not self.path:
-            self._pending_precondition = None
             return
         try:
             precondition = await self.hass.async_add_executor_job(
                 BlueprintFileStore.capture_precondition,
                 self.path,
             )
-            if precondition is not None and precondition.must_exist and precondition.content_hash:
-                self._pending_precondition = precondition
-            else:
-                self._pending_precondition = None
+            if (
+                self._auto_fix_precondition is None
+                and precondition is not None
+                and precondition.must_exist
+                and precondition.content_hash
+            ):
+                self._auto_fix_precondition = precondition
+        except asyncio.CancelledError:
+            raise
         except Exception:
-            self._pending_precondition = None
-
-    def _delete_current_issue(self) -> None:
-        """Remove the active repair issue from the Home Assistant issue registry."""
-        ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
+            _LOGGER.debug("Could not capture local auto-fix revision", exc_info=True)
 
     async def async_step_init(
         self, user_input: dict[str, object] | None = None
@@ -508,7 +1361,7 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
 
         """
         if not self.relative_path or not self.path:
-            self._delete_current_issue()
+            ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
             return self.async_abort(reason="missing_issue_data")
 
         menu_options: list[str] = []
@@ -562,27 +1415,49 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
             FlowResult displaying diff form or applying changes.
 
         """
-        if self._pending_precondition is None:
+        if (
+            not self._apply_in_progress
+            and not self._review_in_progress
+            and self.candidate_source_file_hash is None
+            and self._auto_fix_precondition is None
+        ):
             await self._async_capture_precondition()
 
         if user_input is not None:
-            if not user_input.get("confirm_apply"):
-                return self.async_show_form(
-                    step_id="auto_fix",
-                    data_schema=vol.Schema({vol.Required("confirm_apply", default=False): bool}),
-                    errors={"base": "confirmation_required"},
-                    description_placeholders={
-                        "name": self.blueprint_name,
-                        "path": self.relative_path,
-                        "patch_notice": "Proposed modernization patch:",
-                        "diff_text": self.diff_text or "No diff available",
-                    },
-                )
-            return await self._async_execute_auto_fix()
+            if self._apply_in_progress or self._review_in_progress:
+                return self._show_auto_fix()
+            if (
+                self._auto_fix_review_token is None
+                or user_input.get("confirm_apply") != self._auto_fix_review_token
+            ):
+                return self._show_auto_fix(errors={"base": "confirmation_required"})
+            self._apply_in_progress = True
+            try:
+                return await self._async_execute_auto_fix()
+            finally:
+                self._apply_in_progress = False
 
+        return self._show_auto_fix()
+
+    def _show_auto_fix(self, errors: dict[str, str] | None = None) -> RepairsFlowResult:
+        """Render a confirmation bound to the current modernization candidate."""
+        if self._auto_fix_review_token is None:
+            self._auto_fix_review_token = secrets.token_urlsafe()
         return self.async_show_form(
             step_id="auto_fix",
-            data_schema=vol.Schema({vol.Required("confirm_apply", default=False): bool}),
+            data_schema=vol.Schema(
+                {
+                    vol.Required("confirm_apply"): _ReviewSelectSelector(
+                        SelectSelectorConfig(
+                            options=[
+                                SelectOptionDict(value=self._auto_fix_review_token, label="✓")
+                            ],
+                            mode=SelectSelectorMode.LIST,
+                        )
+                    )
+                }
+            ),
+            errors=errors,
             description_placeholders={
                 "name": self.blueprint_name,
                 "path": self.relative_path,
@@ -599,53 +1474,32 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
 
         """
         info = self.coordinator.data.get(self.path, {})
-        remote_h = info.get("remote_hash") or self.coordinator._persisted_metadata.get(
-            self.relative_path, {}
-        ).get("remote_hash")
+        remote_h = (
+            self._auto_fix_fork_hash
+            if self._auto_fix_fork_url is not None
+            else info.get("remote_hash")
+            or self.coordinator._persisted_metadata.get(self.relative_path, {}).get("remote_hash")
+        )
         if self.candidate_source_file_hash:
             precondition = FileRevisionPrecondition.existing(self.candidate_source_file_hash)
         else:
-            precondition = self._pending_precondition
+            precondition = self._auto_fix_precondition
 
-        old_runtime_url = self.coordinator.data.get(self.path, {}).get("source_url")
-        has_persisted = self.relative_path in self.coordinator._persisted_metadata
-        old_persisted_url = self.coordinator._persisted_metadata.get(self.relative_path, {}).get(
-            "source_url"
-        )
-
-        if self._pending_url:
-            if self.path in self.coordinator.data:
-                self.coordinator.data[self.path]["source_url"] = self._pending_url
-            persisted = self.coordinator._persisted_metadata.setdefault(self.relative_path, {})
-            persisted["source_url"] = self._pending_url
-
+        progress = BlueprintInstallProgress()
         try:
             await self.coordinator.async_install_blueprint(
                 self.path,
                 self.candidate_content,
                 reload_services=True,
                 backup=True,
-                source_url=self._pending_url,
+                source_url=self._auto_fix_fork_url,
+                prefer_source_url=self._auto_fix_fork_url is not None,
                 file_precondition=precondition,
+                install_progress=progress,
             )
-        except (FileRevisionMismatchError, HomeAssistantError) as err:
-            if self._pending_url:
-                if old_runtime_url is not None:
-                    self.coordinator.data.setdefault(self.path, {})["source_url"] = old_runtime_url
-                elif self.path in self.coordinator.data:
-                    self.coordinator.data[self.path].pop("source_url", None)
-                if has_persisted:
-                    if old_persisted_url is not None:
-                        self.coordinator._persisted_metadata[self.relative_path]["source_url"] = (
-                            old_persisted_url
-                        )
-                    else:
-                        self.coordinator._persisted_metadata[self.relative_path].pop(
-                            "source_url", None
-                        )
-                else:
-                    self.coordinator._persisted_metadata.pop(self.relative_path, None)
-
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
             if isinstance(err, FileRevisionMismatchError) or isinstance(
                 getattr(err, "__cause__", None), FileRevisionMismatchError
             ):
@@ -653,40 +1507,46 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                     reason="file_changed",
                     description_placeholders={"error": str(err)},
                 )
+            if progress.committed or isinstance(
+                getattr(err, "__cause__", None), FileReplacementVerificationError
+            ):
+                # The candidate bytes landed but could not be verified or
+                # finalized; report the installed-but-incomplete outcome
+                # instead of claiming the patch failed to apply.
+                return self.async_abort(
+                    reason="finalize_failed",
+                    description_placeholders={"error": str(err)},
+                )
             return self.async_abort(
                 reason="patch_failed",
                 description_placeholders={"error": str(err)},
             )
-        except Exception as err:
-            if self._pending_url:
-                if old_runtime_url is not None:
-                    self.coordinator.data.setdefault(self.path, {})["source_url"] = old_runtime_url
-                elif self.path in self.coordinator.data:
-                    self.coordinator.data[self.path].pop("source_url", None)
-                if has_persisted:
-                    if old_persisted_url is not None:
-                        self.coordinator._persisted_metadata[self.relative_path]["source_url"] = (
-                            old_persisted_url
-                        )
-                    else:
-                        self.coordinator._persisted_metadata[self.relative_path].pop(
-                            "source_url", None
-                        )
-                else:
-                    self.coordinator._persisted_metadata.pop(self.relative_path, None)
-
-            return self.async_abort(
-                reason="patch_failed",
-                description_placeholders={"error": str(err)},
+        # The install committed; the pin must settle even if this flow task
+        # is cancelled (shutdown/unload), or the issue can never be retried
+        # against the stale pre-install hash.
+        pin_task = asyncio.ensure_future(
+            self.coordinator.async_pin_blueprint(
+                self.relative_path,
+                self.path,
+                PinReason.USER_APPLIED_AUTO_FIX.value,
+                str(remote_h) if remote_h is not None else None,
+                raise_errors=True,
             )
-
-        await self.coordinator.async_pin_blueprint(
-            self.relative_path,
-            self.path,
-            PinReason.USER_APPLIED_AUTO_FIX.value,
-            str(remote_h) if remote_h is not None else None,
         )
-        self._delete_current_issue()
+        pin_error: Exception | None = None
+        try:
+            await _await_owned_task(pin_task)
+        except Exception as err:
+            pin_error = err
+        pinned = self.coordinator._current_pin_snapshot(self.relative_path).get("pinned")
+        if pin_error is not None or not pinned:
+            return self.async_abort(
+                reason="finalize_failed",
+                description_placeholders={
+                    "error": str(pin_error) if pin_error is not None else "pin was not applied"
+                },
+            )
+        ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
         return self.async_create_entry(title="", data={})
 
     async def async_step_acknowledge(
@@ -722,6 +1582,10 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                     "breaks_in_ha_version": self.breaks_in_ha_version or "a future release",
                 },
             )
+        if self._review_in_progress or self._apply_in_progress:
+            # HA does not serialize same-flow submissions; never dismiss
+            # from the stale issue-time hash while another step owns the flow.
+            return await self.async_step_acknowledge()
         local_h = (
             self.issue_data.get("local_hash")
             or self.coordinator.data.get(self.path, {}).get("local_hash")
@@ -735,7 +1599,7 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
         await self.coordinator.async_set_dismissed_warning(
             self.relative_path, self.path, dismissed_data
         )
-        self._delete_current_issue()
+        ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
         return self.async_create_entry(title="", data={})
 
     async def async_step_change_url(
@@ -743,7 +1607,45 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
         user_input: dict[str, object] | None = None,
         errors: dict[str, str] | None = None,
     ) -> RepairsFlowResult:
-        """Handle switching tracking to a community fork.
+        """Handle switching tracking to a community fork, serialized per flow.
+
+        HA does not serialize concurrent same-flow submissions; a
+        second submission while a fork review is running redisplays
+        the form instead of rewriting the shared pending slots.
+        """
+        if user_input is not None:
+            if self._review_in_progress or self._apply_in_progress:
+                return self.async_show_form(
+                    step_id="change_url",
+                    data_schema=vol.Schema(
+                        {
+                            vol.Required("url"): TextSelector(
+                                TextSelectorConfig(type=TextSelectorType.URL)
+                            )
+                        }
+                    ),
+                    errors=dict(errors) if errors else {},
+                    description_placeholders={
+                        "name": self.blueprint_name,
+                        "path": self.relative_path,
+                        "relative_path": self.relative_path,
+                        "ha_version": get_ha_version(self.coordinator.hass),
+                        "error": self._fork_breaking_error or "",
+                    },
+                )
+            self._review_in_progress = True
+            try:
+                return await self._async_fork_review(user_input, errors)
+            finally:
+                self._review_in_progress = False
+        return await self._async_fork_review(user_input, errors)
+
+    async def _async_fork_review(
+        self,
+        user_input: dict[str, object] | None = None,
+        errors: dict[str, str] | None = None,
+    ) -> RepairsFlowResult:
+        """Run one fork review against snapshot-bound pending state.
 
         Args:
             user_input: Optional user input dictionary.
@@ -755,6 +1657,9 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
         """
         errors = dict(errors) if errors else {}
         if user_input is not None:
+            self._fork_review_token = None
+            self._fork_candidate = None
+            self._pending_precondition = None
             if url := str(user_input.get("url") or "").strip():
                 fork_content = ""
                 try:
@@ -764,7 +1669,7 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                         _author,
                         _name,
                         _resp,
-                    ) = await self.coordinator.async_fetch_import_data(url)
+                    ) = await self.coordinator._async_fetch_import_data(url)
                 except (
                     httpx.HTTPError,
                     httpx.InvalidURL,
@@ -785,6 +1690,7 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                     else:
                         self._pending_url = url
                         self._pending_content = fork_content
+                        self._pending_reviewed_text = None
                         local_warnings = set(str(self.issue_data.get("warnings") or "").split("\n"))
                         fork_warnings = set(report.warnings)
                         same_deprecations = {
@@ -794,12 +1700,22 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                             "; ".join(same_deprecations) if same_deprecations else None
                         )
 
+                        # Single snapshot binds diff + precondition.
+                        snapshot_failed = False
                         try:
-                            current_content, _ = await self.coordinator.hass.async_add_executor_job(
-                                BlueprintUpdateCoordinator._read_blueprint_file, self.path
+                            (
+                                current_content,
+                                snapshot_precondition,
+                            ) = await self.coordinator.hass.async_add_executor_job(
+                                BlueprintFileStore.read_revision_snapshot,
+                                self.path,
                             )
+                        except asyncio.CancelledError:
+                            raise
                         except Exception:
+                            snapshot_failed = True
                             current_content = ""
+                            snapshot_precondition = None
 
                         diff_lines = list(
                             unified_diff(
@@ -810,8 +1726,20 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                             )
                         )
                         self._pending_diff = "".join(diff_lines)
-                        await self._async_capture_precondition()
+                        # Retain the exact reviewed bytes with the
+                        # precondition for the auto-fix transition.
+                        self._pending_reviewed_text = None if snapshot_failed else current_content
                         if (
+                            snapshot_precondition is not None
+                            and snapshot_precondition.must_exist
+                            and snapshot_precondition.content_hash
+                        ):
+                            self._pending_precondition = snapshot_precondition
+                        else:
+                            self._pending_precondition = None
+                        if snapshot_failed:
+                            errors["url"] = RepairError.REVISION_CAPTURE_FAILED.value
+                        elif (
                             self._pending_precondition is None
                             or not self._pending_precondition.must_exist
                             or not self._pending_precondition.content_hash
@@ -831,7 +1759,20 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                                     dynamic_replacements=report.renamed_keys,
                                 )
                             )
-                            return await self.async_step_confirm_fork()
+                            for action, fallback in (
+                                (RepairForkAction.PROCEED, "Proceed with update from fork"),
+                                (RepairForkAction.AUTO_FIX, "Apply local Auto Fix instead"),
+                                (RepairForkAction.DIFFERENT_URL, "Enter a different URL"),
+                            ):
+                                key = f"repair_fork_action.options.{action.value}"
+                                label = await self.coordinator.async_translate(
+                                    key, category="selector"
+                                )
+                                self._fork_action_labels[action] = (
+                                    fallback if label == key else label
+                                )
+                            self._fork_review_token = secrets.token_urlsafe()
+                            return self._show_fork_confirmation()
 
             else:
                 errors["url"] = "missing_url"
@@ -853,60 +1794,76 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
     async def async_step_confirm_fork(
         self, user_input: dict[str, object] | None = None
     ) -> RepairsFlowResult:
-        """Handle confirmation of switching tracking to a community fork.
-
-        Args:
-            user_input: Optional user input dictionary.
-
-        Returns:
-            FlowResult executing fork switch or redirecting.
-
-        """
-        if self._fork_candidate is None and self._pending_content:
-            domain = normalize_domain(self.issue_data.get("domain")) or FunctionalDomain.AUTOMATION
-            self._fork_candidate = await self.coordinator.async_generate_modernized_candidate(
-                self.relative_path,
-                self.path,
-                self._pending_content,
-                domain,
-            )
-
-        if user_input is not None:
-            action = user_input.get("fork_action")
-            if action == RepairForkAction.AUTO_FIX.value:
-                if self._fork_candidate:
-                    candidate_content, fork_diff = self._fork_candidate
-                    self.candidate_content = candidate_content
-                    try:
-                        current_content, _ = await self.coordinator.hass.async_add_executor_job(
-                            BlueprintUpdateCoordinator._read_blueprint_file, self.path
-                        )
-                        diff_lines = list(
-                            unified_diff(
-                                current_content.splitlines(keepends=True),
-                                candidate_content.splitlines(keepends=True),
-                                fromfile=f"a/{self.relative_path}",
-                                tofile=f"b/{self.relative_path}",
-                            )
-                        )
-                        self.diff_text = "".join(diff_lines)
-                    except Exception:
-                        self.diff_text = fork_diff
-                    if (
-                        self._pending_precondition
-                        and self._pending_precondition.must_exist
-                        and self._pending_precondition.content_hash
-                    ):
-                        self.candidate_source_file_hash = self._pending_precondition.content_hash
-                        return await self.async_step_auto_fix()
-                    return await self.async_step_change_url(
-                        errors={"url": RepairError.INVALID_URL.value}
-                    )
+        """Apply only the completed review, holding ownership across awaits."""
+        if user_input is None or self._apply_in_progress or self._review_in_progress:
+            return self._show_fork_confirmation()
+        action = user_input.get("fork_action")
+        if action == RepairForkAction.DIFFERENT_URL.value:
+            self._fork_review_token = None
+            return await self.async_step_change_url()
+        token = self._fork_review_token
+        if token is None:
+            return await self.async_step_change_url()
+        proceed = action == f"{token}:{RepairForkAction.PROCEED.value}"
+        candidate = self._fork_candidate
+        if not proceed and (
+            action != f"{token}:{RepairForkAction.AUTO_FIX.value}" or candidate is None
+        ):
+            return self._show_fork_confirmation()
+        self._apply_in_progress = True
+        try:
+            if proceed:
                 return await self._async_execute_fork_switch()
-            if action == RepairForkAction.DIFFERENT_URL.value:
-                return await self.async_step_change_url()
-            return await self._async_execute_fork_switch()
+            if candidate is None:
+                return self._show_fork_confirmation()
+            self._fork_review_token = None
+            reviewed_text = self._pending_reviewed_text
+            reviewed_revision = self._pending_precondition
+            if (
+                reviewed_text is None
+                or reviewed_revision is None
+                or not reviewed_revision.must_exist
+            ):
+                return await self.async_step_change_url(
+                    errors={"url": RepairError.REVISION_CAPTURE_FAILED.value}
+                )
+            try:
+                _, current_revision = await self.coordinator.hass.async_add_executor_job(
+                    BlueprintFileStore.read_revision_snapshot, self.path
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return await self.async_step_change_url(
+                    errors={"url": RepairError.REVISION_CAPTURE_FAILED.value}
+                )
+            if current_revision != reviewed_revision:
+                return await self.async_step_change_url(
+                    errors={"url": RepairError.FILE_CHANGED.value}
+                )
+            self.candidate_content = candidate[0]
+            self._auto_fix_review_token = None
+            self.diff_text = "".join(
+                unified_diff(
+                    reviewed_text.splitlines(keepends=True),
+                    self.candidate_content.splitlines(keepends=True),
+                    fromfile=f"a/{self.relative_path}",
+                    tofile=f"b/{self.relative_path}",
+                )
+            )
+            self.candidate_source_file_hash = reviewed_revision.content_hash
+            self._auto_fix_fork_url = self._pending_url
+            self._auto_fix_fork_hash = hash_content(
+                self._pending_content or "",
+                self._pending_url,
+                expected_domain=normalize_domain(self.issue_data.get("domain")),
+            )
+            return await self.async_step_auto_fix()
+        finally:
+            self._apply_in_progress = False
 
+    def _show_fork_confirmation(self, errors: dict[str, str] | None = None) -> RepairsFlowResult:
+        """Render the current fork review without changing its state."""
         if self._parity_deprecation_summary:
             rem_ver = self.breaks_in_ha_version or "a future release"
             fork_notice = (
@@ -918,36 +1875,35 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
         else:
             fork_notice = "This fork passes Home Assistant validation with zero breaking errors."
 
-        options = [
-            SelectOptionDict(
-                value=RepairForkAction.PROCEED.value,
-                label=RepairForkAction.PROCEED.value,
-            ),
-        ]
-        if self._fork_candidate is not None:
-            options.append(
+        options: list[SelectOptionDict] = []
+        if self._fork_review_token is not None:
+            actions = [RepairForkAction.PROCEED]
+            if self._fork_candidate is not None:
+                actions.append(RepairForkAction.AUTO_FIX)
+            options.extend(
                 SelectOptionDict(
-                    value=RepairForkAction.AUTO_FIX.value,
-                    label=RepairForkAction.AUTO_FIX.value,
+                    value=f"{self._fork_review_token}:{action.value}",
+                    label=self._fork_action_labels.get(action, action.value),
                 )
+                for action in actions
             )
         options.append(
             SelectOptionDict(
                 value=RepairForkAction.DIFFERENT_URL.value,
-                label=RepairForkAction.DIFFERENT_URL.value,
+                label=self._fork_action_labels.get(
+                    RepairForkAction.DIFFERENT_URL, "Enter a different URL"
+                ),
             )
         )
         return self.async_show_form(
             step_id="confirm_fork",
+            errors=errors,
             data_schema=vol.Schema(
                 {
-                    vol.Required(
-                        "fork_action", default=RepairForkAction.PROCEED.value
-                    ): SelectSelector(
+                    vol.Required("fork_action", default=options[0]["value"]): _ReviewSelectSelector(
                         SelectSelectorConfig(
                             options=options,
                             mode=SelectSelectorMode.LIST,
-                            translation_key="repair_fork_action",
                         )
                     )
                 }
@@ -975,62 +1931,69 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
 
         url = self._pending_url or ""
         raw_content = self._pending_content or ""
-        old_runtime_url = self.coordinator.data.get(self.path, {}).get("source_url")
-        has_persisted = self.relative_path in self.coordinator._persisted_metadata
-        old_persisted_url = self.coordinator._persisted_metadata.get(self.relative_path, {}).get(
-            "source_url"
-        )
-
-        if url:
-            if self.path not in self.coordinator.data:
-                self.coordinator.data[self.path] = {}
-            self.coordinator.data[self.path]["source_url"] = url
-            persisted = self.coordinator._persisted_metadata.setdefault(self.relative_path, {})
-            persisted["source_url"] = url
-
+        progress = BlueprintInstallProgress()
         try:
-            fork_content_with_url = ensure_source_url(raw_content, url, expected_domain=self.domain)
             await self.coordinator.async_install_blueprint(
                 self.path,
-                fork_content_with_url,
+                raw_content,
                 reload_services=True,
                 backup=True,
                 source_url=url,
+                prefer_source_url=True,
                 file_precondition=self._pending_precondition,
+                install_progress=progress,
             )
+        except asyncio.CancelledError:
+            raise
         except Exception as err:
-            if url:
-                if old_runtime_url is not None:
-                    self.coordinator.data.setdefault(self.path, {})["source_url"] = old_runtime_url
-                elif self.path in self.coordinator.data:
-                    self.coordinator.data[self.path].pop("source_url", None)
-
-                if has_persisted:
-                    if old_persisted_url is not None:
-                        self.coordinator._persisted_metadata[self.relative_path]["source_url"] = (
-                            old_persisted_url
-                        )
-                    else:
-                        self.coordinator._persisted_metadata[self.relative_path].pop(
-                            "source_url", None
-                        )
-                else:
-                    self.coordinator._persisted_metadata.pop(self.relative_path, None)
-
-            return self.async_show_form(
-                step_id="confirm_fork",
-                data_schema=vol.Schema({}),
-                errors={"base": str(err)},
-            )
+            if isinstance(err, FileRevisionMismatchError) or isinstance(
+                err.__cause__, FileRevisionMismatchError
+            ):
+                self._fork_review_token = None
+                return await self.async_step_change_url(errors={"url": RepairError.FILE_CHANGED})
+            if progress.committed or isinstance(err.__cause__, FileReplacementVerificationError):
+                # Fork content landed but is unverified: never offer a
+                # same-token retry against the stale precondition.
+                self._fork_review_token = None
+                return self.async_abort(
+                    reason="finalize_failed",
+                    description_placeholders={"error": str(err)},
+                )
+            return self._show_fork_confirmation(errors={"base": str(err)})
 
         persisted = self.coordinator._persisted_metadata.setdefault(self.relative_path, {})
         persisted["source_url"] = url
-        await self.coordinator.async_unpin_blueprint(self.relative_path, self.path)
+        # Settle the unpin under shield like the auto-fix pin: cancellation
+        # must not strand installed fork content with unresolved pin state.
+        unpin_task = asyncio.ensure_future(
+            self.coordinator.async_unpin_blueprint(self.relative_path, self.path, raise_errors=True)
+        )
+        unpin_error: Exception | None = None
+        try:
+            await _await_owned_task(unpin_task)
+        except Exception as err:
+            unpin_error = err
+        unpinned = not self.coordinator._current_pin_snapshot(self.relative_path).get("pinned")
+        if unpin_error is not None or not unpinned:
+            self._fork_review_token = None
+            return self.async_abort(
+                reason="finalize_failed",
+                description_placeholders={
+                    "error": (
+                        str(unpin_error) if unpin_error is not None else "unpin was not applied"
+                    )
+                },
+            )
         if self.path in self.coordinator.data:
             self.coordinator.data[self.path]["source_url"] = url
 
-        self._delete_current_issue()
-        await self.coordinator.async_request_refresh()
+        ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
+        try:
+            await self.coordinator.async_request_refresh()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            _LOGGER.exception("Fork switch committed, but the immediate refresh failed")
         return self.async_create_entry(title="", data={})
 
     async def async_step_unpin(
@@ -1066,8 +2029,17 @@ class IncompatibleBlueprintRepairFlow(RepairsFlow):
                     "source_url": self.source_url or "upstream author",
                 },
             )
-        await self.coordinator.async_unpin_blueprint(self.relative_path, self.path)
-        self._delete_current_issue()
+        if self._review_in_progress or self._apply_in_progress:
+            return await self.async_step_unpin()
+        try:
+            await self.coordinator.async_unpin_blueprint(
+                self.relative_path, self.path, raise_errors=True
+            )
+        except HomeAssistantError as err:
+            return self.async_abort(
+                reason="unpin_failed", description_placeholders={"error": str(err)}
+            )
+        ir.async_delete_issue(self.coordinator.hass, DOMAIN, self.issue_id)
         await self.coordinator.async_request_refresh()
         return self.async_create_entry(title="", data={})
 

@@ -2,31 +2,45 @@
 
 import asyncio
 import contextlib
+import contextvars
 import copy
 import hashlib
 import logging
 import os
 import random
+import re
 import socket
+import stat
 import time
 import warnings
-from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from collections.abc import (
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Generator,
+    Iterable,
+    Mapping,
+    Sequence,
+)
+from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from difflib import unified_diff
 from http import HTTPStatus
-from typing import Any, Final, Self, TypedDict, TypeGuard, TypeVar
+from types import EllipsisType
+from typing import Any, Final, Self, TypedDict, TypeGuard, TypeVar, cast
 from urllib.parse import unquote, urlparse
 from warnings import WarningMessage
 
 import orjson
 from awesomeversion import AwesomeVersion, AwesomeVersionException
+from homeassistant.components.automation import blueprint_in_automation
 from homeassistant.components.automation.config import (
     ValidationStatus as AutomationValidationStatus,
 )
 from homeassistant.components.automation.config import (
     async_validate_config_item as async_validate_automation_config,
 )
+from homeassistant.components.automation.const import CONF_TRIGGER_VARIABLES
 from homeassistant.components.blueprint.const import (
     CONF_BLUEPRINT,
     CONF_HOMEASSISTANT,
@@ -35,6 +49,7 @@ from homeassistant.components.blueprint.const import (
 )
 from homeassistant.components.blueprint.errors import InvalidBlueprint
 from homeassistant.components.blueprint.models import Blueprint, BlueprintInputs
+from homeassistant.components.script import blueprint_in_script
 from homeassistant.components.script.config import (
     ValidationStatus as ScriptValidationStatus,
 )
@@ -44,6 +59,7 @@ from homeassistant.components.script.config import (
 from homeassistant.components.template.config import (
     async_validate_config_section as async_validate_template_config,
 )
+from homeassistant.components.template.helpers import blueprint_in_template
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     ATTR_DOMAIN,
@@ -53,6 +69,7 @@ from homeassistant.const import (
     CONF_CONDITION,
     CONF_DEFAULT,
     CONF_DESCRIPTION,
+    CONF_ID,
     CONF_NAME,
     CONF_PLATFORM,
     CONF_REPEAT,
@@ -62,11 +79,14 @@ from homeassistant.const import (
     CONF_TRIGGER,
     CONF_VARIABLES,
     EVENT_CALL_SERVICE,
+    STATE_UNAVAILABLE,
 )
-from homeassistant.core import Event, HomeAssistant, callback
+from homeassistant.core import Context, CoreState, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError, TemplateError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import frame
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.entity_component import EntityComponent
 from homeassistant.helpers.entity_platform import async_get_platforms
 from homeassistant.helpers.selector import validate_selector
 from homeassistant.helpers.storage import Store as HAStore
@@ -92,7 +112,9 @@ except ImportError:
 from .blueprint_validation import (
     ACTION_PATH_SEGMENTS,
     CONDITION_PATH_SEGMENTS,
+    LITERAL_ACTION_FIELDS,
     PAYLOAD_ANCESTOR_KEYS,
+    TEMPLATE_MATH_NAMES,
     TRIGGER_PATH_SEGMENTS,
     StructuredRisk,
     async_extract_custom_template_paths,
@@ -157,6 +179,8 @@ from .const import (
     STORAGE_KEY_HASH_ALGORITHM_VERSION,
     STORAGE_KEY_LAST_HA_VERSION,
     STORAGE_KEY_LAST_INTEGRATION_VERSION,
+    STORAGE_KEY_PENDING_RELOAD_DETAILS,
+    STORAGE_KEY_STAGED_METADATA,
     STORAGE_VERSION,
     UNKNOWN_VERSION,
     URL_HA_DOCS_ACTIONS,
@@ -179,6 +203,8 @@ from .exceptions import (
     BlueprintFetchPolicyError,
     BlueprintRefreshObsoleteError,
     BlueprintRestoreValidationError,
+    FileClaimRollbackIncompleteError,
+    FileReplacementVerificationError,
     FileRevisionMismatchError,
 )
 from .file_store import (
@@ -219,6 +245,11 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_ACTION_SEQUENCE_PATH: Final = re.compile(
+    r"(?:action|actions|sequence)"
+    r"(?:(?:\[\d+\])?\.(?:then|else|default|repeat\.sequence|"
+    r"choose\[\d+\]\.sequence|parallel\[\d+\](?:\.sequence)?|sequence))*"
+)
 
 JSONDict = Mapping[str, "JSONValue"]
 JSONList = Sequence["JSONValue"]
@@ -256,38 +287,21 @@ class BlueprintMetadata(ParsedBlueprintData):
     backups_count: int
 
 
-class BlueprintInfo(TypedDict, total=False):
-    """Coordinator state entry for a blueprint."""
-
-    name: str
-    relative_path: str
-    domain: str
-    source_url: str | None
-    local_hash: str
-    local_file_hash: str
-    updatable: bool
-    remote_hash: str | None
-    invalid_remote_hash: str | None
-    remote_content: str | None
-    last_error: str | None
-    etag: str | None
-    last_modified: str | None
-    persisted_source_url: str | None
-    backups_count: int
-    update_blocking_reason: str | None
-    breaking_risks: list[StructuredRisk]
-    reload_pending: bool
-    auto_update_last_error: str | None
-    _cached_git_diff: dict[str, object]
-    provider_type: str | None
-
-
 @dataclass(frozen=True)
 class GitDiffResult:
     """Structure for git diff generation results."""
 
     diff_text: str
     is_semantic_sync: bool
+
+
+class _ScannedBlueprints(dict[str, BlueprintMetadata]):
+    """Scan rows plus paths whose revisions could not be read consistently."""
+
+    def __init__(self) -> None:
+        """Start an empty scan."""
+        super().__init__()
+        self.conflicts: set[str] = set()
 
 
 @dataclass(frozen=True)
@@ -299,6 +313,45 @@ class BlueprintScanContext:
     filter_mode: FilterMode
     selected_set: set[str]
     max_backups: int
+    conflicts: set[str] = field(default_factory=set)
+
+
+@dataclass(frozen=True)
+class _ReloadAttempt:
+    """Ownership of one provisional path, independent of other workers' paths."""
+
+    generation: int
+    previous_generation: int | None
+    added_path: bool
+
+
+@dataclass(frozen=True)
+class _PendingReload:
+    """One domain's durable reload recovery state.
+
+    ``paths=None`` means domain-wide recovery (explicit, never inferred
+    from a missing entry); otherwise only the listed relative paths are
+    checked for unavailable consumers. ``generation`` increments on every
+    new commit so a reload cannot clear recovery recorded during it.
+    ``explicit_paths`` keeps paths recorded by path-specific requests
+    even after a domain-wide request widens ``paths`` to ``None``.
+    ``consumer_ids`` remembers consumer ids known before a reload
+    dispatch per relative path, so a consumer that vanishes from the
+    post-reload lookup keeps recovery pending across attempts (and
+    restarts) instead of being forgotten by a fresh empty snapshot.
+    ``registered_consumer_ids`` subset-marks ids that had an entity
+    registry entry when baselined; only those can later be confirmed
+    removed by registry absence (unregistered YAML consumers never
+    have entries, so absence proves nothing for them).
+    """
+
+    paths: frozenset[str] | None
+    generation: int
+    explicit_paths: frozenset[str] = frozenset()
+    consumer_ids: dict[str, frozenset[str]] = field(default_factory=dict)
+    registered_consumer_ids: dict[str, frozenset[str]] = field(default_factory=dict)
+    # Only live workers can roll back. After restart all intents need recovery.
+    provisional_paths: dict[str, _ReloadAttempt] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -311,6 +364,8 @@ class RefreshWorkItem:
     local_hash: object
     local_file_hash: object
     relative_path: object
+    real_path: str | None = None
+    file_revision: int | None = None
 
     @classmethod
     def capture(
@@ -318,6 +373,8 @@ class RefreshWorkItem:
         generation: int,
         path: str,
         info: Mapping[str, object],
+        real_path: str | None = None,
+        file_revision: int | None = None,
     ) -> Self:
         """Capture the fields that make queued refresh work authoritative."""
         return cls(
@@ -327,6 +384,8 @@ class RefreshWorkItem:
             local_hash=info.get("local_hash"),
             local_file_hash=info.get("local_file_hash"),
             relative_path=info.get("relative_path"),
+            real_path=real_path,
+            file_revision=file_revision,
         )
 
     def matches(
@@ -361,6 +420,16 @@ class PreparedBlueprintInstall:
     content: str
 
 
+@dataclass
+class BlueprintInstallProgress:
+    """Mutable progress record for one deferred install transaction."""
+
+    committed: bool = False
+    file_result: FileTransactionResult | None = None
+    prepared: PreparedBlueprintInstall | None = None
+    revision: int | None = None
+
+
 @dataclass(frozen=True)
 class PreparedBlueprintRestore:
     """Validated backup content and identity for one restoration."""
@@ -380,6 +449,8 @@ TOP_LEVEL_SELECTOR_PRESENTATION_KEYS = frozenset({CONF_NAME, CONF_DESCRIPTION, "
 
 _LOCAL_REVISION_MISMATCH_ERROR = "Local blueprint changed; refresh and retry the update"
 _RESTORE_REVISION_MISMATCH = "revision_mismatch"
+_RESTORE_COMMITTED_UNVERIFIED = "committed_unverified"
+_RESTORE_ROLLBACK_INCOMPLETE = "rollback_incomplete"
 _POST_UPDATE_GUARD_TIMEOUT: Final[float] = 30.0
 """Maximum timeout in seconds for per-blueprint compatibility validation."""
 
@@ -1237,8 +1308,51 @@ class _TemplatePathTracker(set[str]):
         return res
 
 
+# Per-task write confirmation for Store saves. A plain instance flag is
+# shared by every concurrent save, so one save finishing could make a
+# sibling save that never reached the backend look confirmed (or vice
+# versa). A ContextVar is copied per task, keeping each caller's outcome
+# attributable to its own ``async_save``.
+_STORE_WRITE_SUCCEEDED: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "blueprints_updater_store_write_succeeded", default=None
+)
+
+
 class Store(HAStore[dict[str, object]]):
-    """Store with migration support for blueprint updater data."""
+    """Store with migration support and confirmed-write tracking."""
+
+    @property
+    def last_write_succeeded(self) -> bool | None:
+        """Return whether this task's most recent save reached the backend."""
+        return _STORE_WRITE_SUCCEEDED.get()
+
+    @last_write_succeeded.setter
+    def last_write_succeeded(self, value: bool | None) -> None:
+        """Record the current task's write outcome."""
+        _STORE_WRITE_SUCCEEDED.set(value)
+
+    async def _async_write_data(
+        self, data: dict[str, object] | str, legacy_data: dict[str, object] | None = None
+    ) -> None:
+        """Record whether the storage backend actually completed a write."""
+        self.last_write_succeeded = False
+        if isinstance(data, str):
+            if legacy_data is None:
+                raise TypeError("Missing legacy Home Assistant storage payload")
+            # Older Core versions pass the path before the payload.
+            legacy_write = cast(
+                "Callable[[str, dict[str, object]], Awaitable[None]]",
+                super()._async_write_data,
+            )
+            await legacy_write(data, legacy_data)
+        else:
+            await super()._async_write_data(data)
+        self.last_write_succeeded = True
+
+    async def async_save(self, data: dict[str, object]) -> None:
+        """Save data and expose whether the write completed."""
+        self.last_write_succeeded = None
+        await super().async_save(data)
 
     async def _async_migrate_func(
         self,
@@ -1269,7 +1383,32 @@ class Store(HAStore[dict[str, object]]):
         return old_data
 
 
-BlueprintDataStore = Store
+async def _await_owned_shielded[T](task: asyncio.Future[T]) -> T:
+    """Await an owned future/task to completion despite caller cancellation.
+
+    Use this while handling an already-delivered cancellation. Further
+    cancellation requests must not interrupt settlement; the calling handler
+    propagates the original cancellation after its transaction cleanup.
+    """
+    while not task.done():
+        with contextlib.suppress(asyncio.CancelledError):
+            await asyncio.wait({task})
+    return task.result()
+
+
+async def _await_owned_task[T](task: asyncio.Future[T]) -> T:
+    """Shield an owned operation and settle it before propagating cancellation."""
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception, asyncio.CancelledError):
+            await _await_owned_shielded(task)
+        raise
+
+
+async def _await_owned_save(task: asyncio.Future[None]) -> None:
+    """Await a metadata write and its commit work before unwinding."""
+    await _await_owned_task(task)
 
 
 class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, object]]]):
@@ -1322,6 +1461,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             update_interval=update_interval,
         )
         self.data: dict[str, dict[str, object]] = {}
+        # HA mutates entry.options on the shared ConfigEntry before firing
+        # update listeners, so the pre-transition value must be cached
+        # here (and refreshed by the options listener) rather than read
+        # back from the entry during the listener call.
+        self._check_compatibility_cached: bool = self.check_compatibility
+        self._compat_transition_token: int = 0
         self._translations: dict[tuple[str, str], dict[str, str]] = {}
         self._translation_index: dict[str, dict[str, str]] = {}
         self._indexed_translation_keys: set[tuple[str, str]] = set()
@@ -1332,12 +1477,23 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._refresh_lock = asyncio.Lock()
         self._last_request_times: dict[str, float] = {}
         self._pacing_lock = asyncio.Lock()
-        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DATA)
+        self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DATA, atomic_writes=True)
         self._persisted_metadata: dict[str, dict[str, object]] = {}
+        # Detached load copy; never compare against the live mutated dict.
+        self._load_baseline_metadata: dict[str, dict[str, object]] | None = None
         self._persisted_hash_algorithm_version: int | None = CURRENT_HASH_ALGORITHM_VERSION
-        self._pending_reload_domains: set[str] = set()
-        self._persisted_pending_reload_domains: set[str] = set()
+        self._pending_reloads: dict[str, _PendingReload] = {}
+        self._pending_deletions: set[str] = set()
+        # Monotonic generations; survive rollback pop/restore.
+        self._pending_reload_generations: dict[str, int] = {}
+        self._staged_sources: dict[str, dict[str, object]] = {}
+        self._durable_payload: dict[str, object] | None = None
+        self._save_lock = asyncio.Lock()
+        self._file_revisions: dict[str, int] = {}
+        self._scan_mutation_epochs: dict[str, int] = {}
+        self._inflight_counts: dict[str, int] = {}
         self._reload_lock = asyncio.Lock()
+        self._reload_dispatch_lock = asyncio.Lock()
         self._safe_hostname_cache: dict[str, bool] = {}
         self._max_hostname_cache_size = MAX_HOSTNAME_CACHE_SIZE
         self._safe_hostname_lock = asyncio.Lock()
@@ -1346,10 +1502,13 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._first_update_done = False
         self._last_ha_version: str | None = None
         self._persisted_last_ha_version: str | None = None
+        self._version_evidence: dict[str, str] | bool | None = None
         self._last_integration_version: str | None = None
         self._persisted_last_integration_version: str | None = None
         self._post_ha_update_task: asyncio.Task | None = None
+        self._guard_cancel_generation = 0
         self._post_ha_update_lock = asyncio.Lock()
+        self._guard_pass_incomplete = False
         self._custom_template_paths_cache: set[str] | None = None
         self._custom_template_paths_lock = asyncio.Lock()
         self._custom_template_paths_generation: int = 0
@@ -1376,15 +1535,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         ):
             _LOGGER.debug("Custom templates reload detected; invalidating template paths cache")
             self.invalidate_custom_template_paths_cache()
-
-    async def async_wait_until_done(self) -> None:
-        """Wait for any pending background refresh tasks to complete."""
-        if self._background_task and not self._background_task.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._background_task
-        if self._post_ha_update_task and not self._post_ha_update_task.done():
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._post_ha_update_task
 
     def clear_translations(self) -> None:
         """Clear the internal translation cache.
@@ -1581,6 +1731,33 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         )
         return index
 
+    @staticmethod
+    def _recover_startup_claims(file_paths: list[str], blueprints_root: str) -> None:
+        """Recover orphaned claims for persisted paths, then discovered ones.
+
+        Persisted keys are storage data: resolve each candidate's
+        canonical path (parent symlinks included; the file itself need
+        not exist) and recover only inside the blueprint root, so a
+        crafted key or symlinked parent cannot redirect recovery —
+        which links claim bytes into place — outside it.
+        """
+        root_real = os.path.realpath(blueprints_root)
+        contained: list[str] = []
+        for file_path in file_paths:
+            real_path = os.path.realpath(file_path)
+            try:
+                inside = os.path.commonpath([root_real, real_path]) == root_real
+            except ValueError:
+                inside = False
+            if inside and real_path != root_real:
+                contained.append(real_path)
+            else:
+                _LOGGER.warning(
+                    "Skipping startup claim recovery outside the blueprint root: %s", file_path
+                )
+        BlueprintFileStore.recover_orphaned_claims(contained)
+        BlueprintFileStore.recover_discovered_orphaned_claims(blueprints_root)
+
     async def async_setup(self) -> None:
         """Load persisted data from storage.
 
@@ -1599,6 +1776,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
             )
 
+            deletions = storage_data.get("pending_deletions")
+            if isinstance(deletions, list):
+                self._pending_deletions = {rel for rel in deletions if isinstance(rel, str)}
             metadata = storage_data.get("metadata") or {}
             if not isinstance(metadata, dict):
                 _LOGGER.warning("Malformed metadata storage found, starting fresh")
@@ -1626,14 +1806,84 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 self._persisted_hash_algorithm_version = CURRENT_HASH_ALGORITHM_VERSION
 
             self._persisted_metadata = validated_metadata
-            pending_reload_domains = storage_data.get("pending_reload_domains") or []
-            if isinstance(pending_reload_domains, list):
-                self._pending_reload_domains = {
-                    domain
-                    for domain in pending_reload_domains
-                    if isinstance(domain, str) and domain in ALLOWED_RELOAD_DOMAINS
-                }
-                self._persisted_pending_reload_domains = set(self._pending_reload_domains)
+            self._load_baseline_metadata = copy.deepcopy(validated_metadata)
+            staged_raw = storage_data.get(STORAGE_KEY_STAGED_METADATA) or {}
+            if isinstance(staged_raw, dict):
+                for staged_rel, staged_entry in staged_raw.items():
+                    if isinstance(staged_rel, str) and isinstance(staged_entry, dict):
+                        marker = {str(key): value for key, value in staged_entry.items()}
+                        # A freshly loaded marker has no live repair owner. Recover
+                        # legacy deferred installs using the same proof as new ones.
+                        if isinstance(marker.get("local_file_hash"), str):
+                            marker["finalize_on_match"] = True
+                        self._staged_sources[staged_rel] = marker
+            pending_details = storage_data.get(STORAGE_KEY_PENDING_RELOAD_DETAILS) or {}
+            legacy_paths = storage_data.get("pending_reload_paths") or {}
+            if isinstance(pending_details, dict) and pending_details:
+                for domain, detail in pending_details.items():
+                    if not isinstance(domain, str) or domain not in ALLOWED_RELOAD_DOMAINS:
+                        continue
+                    if not isinstance(detail, dict):
+                        continue
+                    raw_paths = detail.get("paths")
+                    paths = (
+                        frozenset(p for p in raw_paths if isinstance(p, str))
+                        if isinstance(raw_paths, list)
+                        else None
+                    )
+                    generation = detail.get("generation")
+                    raw_explicit = detail.get("explicit_paths")
+                    explicit_paths = (
+                        frozenset(p for p in raw_explicit if isinstance(p, str))
+                        if isinstance(raw_explicit, list)
+                        else frozenset(paths or ())
+                    )
+                    raw_consumers = detail.get("consumers")
+                    consumer_ids: dict[str, frozenset[str]] = {}
+                    if isinstance(raw_consumers, dict):
+                        for rel, ids in raw_consumers.items():
+                            if isinstance(rel, str) and isinstance(ids, list):
+                                consumer_ids[rel] = frozenset(
+                                    item for item in ids if isinstance(item, str)
+                                )
+                    raw_registered = detail.get("registered_consumers")
+                    registered_consumer_ids: dict[str, frozenset[str]] = {}
+                    if isinstance(raw_registered, dict):
+                        for rel, ids in raw_registered.items():
+                            if isinstance(rel, str) and isinstance(ids, list):
+                                known = consumer_ids.get(rel, frozenset())
+                                registered_consumer_ids[rel] = (
+                                    frozenset(item for item in ids if isinstance(item, str)) & known
+                                )
+                    loaded_generation = (
+                        generation if isinstance(generation, int) and generation >= 1 else 1
+                    )
+                    self._pending_reloads[domain] = _PendingReload(
+                        paths,
+                        loaded_generation,
+                        explicit_paths,
+                        consumer_ids,
+                        registered_consumer_ids,
+                    )
+                    # Seed allocator from loaded generation.
+                    self._pending_reload_generations[domain] = max(
+                        self._pending_reload_generations.get(domain, 0), loaded_generation
+                    )
+            else:
+                pending_reload_domains = storage_data.get("pending_reload_domains") or []
+                if isinstance(pending_reload_domains, list):
+                    for domain in pending_reload_domains:
+                        if not isinstance(domain, str) or domain not in ALLOWED_RELOAD_DOMAINS:
+                            continue
+                        legacy_domain_paths = (
+                            legacy_paths.get(domain) if isinstance(legacy_paths, dict) else None
+                        )
+                        paths = (
+                            frozenset(p for p in legacy_domain_paths if isinstance(p, str))
+                            if isinstance(legacy_domain_paths, list) and legacy_domain_paths
+                            else None
+                        )
+                        self._pending_reloads[domain] = _PendingReload(paths, 1)
 
             if STORAGE_KEY_LAST_HA_VERSION in storage_data:
                 version_data = storage_data[STORAGE_KEY_LAST_HA_VERSION]
@@ -1652,6 +1902,15 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 elif integ_version_data is not None and str(integ_version_data) != UNKNOWN_VERSION:
                     self._last_integration_version = str(integ_version_data)
                     self._persisted_last_integration_version = self._last_integration_version
+            evidence = storage_data.get("compatibility_stamp_evidence")
+            if evidence is True:
+                self._version_evidence = True
+            elif isinstance(evidence, dict):
+                self._version_evidence = {
+                    path: digest
+                    for path, digest in evidence.items()
+                    if isinstance(path, str) and isinstance(digest, str)
+                }
 
         # Remove any previously persisted incompatibility issues once when updating from <= 2.16
         if self._persisted_last_integration_version is None:
@@ -1659,6 +1918,69 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         if not self.check_compatibility:
             self.async_clear_incompatibility_issues()
+
+        # Recover blueprints left only in a .delete claim by an interrupted
+        # claim-based mutation before the first scan looks at the paths:
+        # persisted paths first, then claims discovered by scanning the
+        # tree (a blueprint claimed before its path was ever persisted has
+        # no metadata entry to iterate).
+        await self.hass.async_add_executor_job(
+            BlueprintUpdateCoordinator._recover_startup_claims,
+            [
+                self.hass.config.path(BLUEPRINTS_DATA_DIR, rel_path)
+                for rel_path in self._persisted_metadata
+            ],
+            self.hass.config.path(BLUEPRINTS_DATA_DIR),
+        )
+        if isinstance(storage_data, dict):
+            retirement = storage_data.get("source_retirement_evidence")
+            if isinstance(retirement, dict):
+                relative_path = retirement.get("relative_path")
+                digest = retirement.get("local_file_hash")
+                if isinstance(relative_path, str) and isinstance(digest, str):
+                    path = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative_path)
+                    if get_blueprint_relative_path(self.hass, path) == relative_path and not (
+                        await self.hass.async_add_executor_job(
+                            self._file_store.confirm_file_commit, path, digest
+                        )
+                    ):
+                        previous = self._persisted_metadata.setdefault(relative_path, {})
+                        rejected_source = retirement.get("source_url", previous.get("source_url"))
+                        try:
+                            observed = await self.hass.async_add_executor_job(
+                                self._file_store.hash_file_if_regular, path
+                            )
+                        except OSError:
+                            observed = None
+                        if isinstance(rejected_source, str) and observed and observed != digest:
+                            self._staged_sources[relative_path] = {
+                                "rejected_source_url": rejected_source,
+                                "rejected_local_file_hash": observed,
+                                "previous_source_url": retirement.get("previous_source_url"),
+                                "previous_local_file_hash": retirement.get(
+                                    "previous_local_file_hash"
+                                ),
+                            }
+                        else:
+                            # Missing proof is retryable, not evidence of an edit.
+                            self._staged_sources[relative_path] = {
+                                **retirement,
+                                "publishing": True,
+                                "finalize_on_match": True,
+                            }
+                        for name in ("source_url", "local_file_hash"):
+                            value = retirement.get(f"previous_{name}")
+                            if isinstance(value, str):
+                                previous[name] = value
+                            else:
+                                previous.pop(name, None)
+                        for name in ("remote_hash", "etag", "last_modified"):
+                            previous.pop(name, None)
+        if self._version_evidence is True or (
+            isinstance(self._version_evidence, dict)
+            and not await self._async_matches_compatibility_evidence(self._version_evidence)
+        ):
+            self._guard_pass_incomplete = True
 
         _LOGGER.debug(
             "Loaded metadata for %d blueprints from storage",
@@ -1778,13 +2100,33 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         filtered: dict[str, dict[str, object]] = {}
         for relative_path, data in metadata.items():
             abs_path = os.path.join(root, relative_path)
-            if os.path.isfile(abs_path) and (
-                get_blueprint_relative_path(self.hass, abs_path) == relative_path
-            ):
-                filtered[relative_path] = data
-            else:
-                _LOGGER.warning("Invalid or unsafe blueprint path filtered: %s", relative_path)
+            if get_blueprint_relative_path(self.hass, abs_path) == relative_path:
+                # Reload may already have succeeded after deleting the active
+                # file. Keep the repair retryable until backup claims settle.
+                try:
+                    if os.path.isfile(abs_path) or self._file_store.find_backup_claims(abs_path):
+                        filtered[relative_path] = data
+                        continue
+                except OSError:
+                    _LOGGER.warning("Could not verify backup cleanup for %s", relative_path)
+                    filtered[relative_path] = data
+                    continue
+            _LOGGER.warning("Invalid or unsafe blueprint path filtered: %s", relative_path)
         return filtered
+
+    @staticmethod
+    def _is_staged_source_rejection(marker: dict[str, object]) -> bool:
+        """Recognize a source verdict persisted alongside staged installs."""
+        return isinstance(marker.get("rejected_source_url"), str) and isinstance(
+            marker.get("rejected_local_file_hash"), str
+        )
+
+    def _has_pending_staged_source(self, relative_path: object) -> bool:
+        """Return whether a path still has an install to publish or recover."""
+        if not isinstance(relative_path, str):
+            return False
+        marker = self._staged_sources.get(relative_path)
+        return marker is not None and not self._is_staged_source_rejection(marker)
 
     @staticmethod
     def _validate_metadata_entry(entry: object) -> dict[str, object] | None:
@@ -1835,6 +2177,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         """
         old_count = len(self._persisted_metadata)
+        pruned_recovery = False
         blueprints_root = self.hass.config.path(BLUEPRINTS_DATA_DIR)
 
         scanned_relative_paths: set[str] = set()
@@ -1846,32 +2189,102 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 continue
 
         if (
-            candidate_relative_paths := set(self._persisted_metadata.keys())
+            candidate_relative_paths := (
+                set(self._persisted_metadata)
+                | self._pending_deletions
+                | {
+                    rel
+                    for rel, marker in self._staged_sources.items()
+                    if self._is_staged_source_rejection(marker)
+                }
+            )
             - scanned_relative_paths
         ):
             metadata_to_check = {
-                k: v for k, v in self._persisted_metadata.items() if k in candidate_relative_paths
+                rel: self._persisted_metadata.get(rel, {}) for rel in candidate_relative_paths
             }
             valid_metadata = await self.hass.async_add_executor_job(
                 self._filter_existing_metadata, blueprints_root, metadata_to_check
             )
+            if getattr(self, "_shutdown_requested", False):
+                return
 
             removed_relative_paths = candidate_relative_paths - set(valid_metadata.keys())
-
-            if removed_relative_paths:
-                for rel in removed_relative_paths:
-                    abs_path = os.path.join(blueprints_root, rel)
-                    self.data.pop(abs_path, None)
-                    meta = metadata_to_check.get(rel) or {}
-                    domain_obj = meta.get("domain")
-                    domain = normalize_domain(domain_obj) if domain_obj else None
-                    self._async_delete_withdrawn_issue_by_relative_path(rel, domain)
-
-            self._persisted_metadata = {
-                k: v for k, v in self._persisted_metadata.items() if k not in removed_relative_paths
+            # Never prune recovery state: staged intents and pending-reload
+            # paths must survive until their reload is durable.
+            pending_paths: set[str] = set()
+            for pending in self._pending_reloads.values():
+                pending_paths.update(pending.paths or ())
+                pending_paths.update(pending.explicit_paths)
+            removed_relative_paths -= pending_paths
+            removed_relative_paths = {
+                rel for rel in removed_relative_paths if not self._has_pending_staged_source(rel)
             }
 
-        if len(self._persisted_metadata) < old_count:
+            if removed_relative_paths:
+                async with self._save_lock:
+                    # Recheck ownership under the lock: staged or pending
+                    # recovery recorded while the executor checks ran must
+                    # survive pruning. The second filesystem check runs in
+                    # the executor, never blocking the event loop here.
+                    live_pending_paths: set[str] = set()
+                    for pending in self._pending_reloads.values():
+                        live_pending_paths.update(pending.paths or ())
+                        live_pending_paths.update(pending.explicit_paths)
+                    live_candidates = {
+                        rel: metadata_to_check[rel]
+                        for rel in removed_relative_paths - live_pending_paths
+                        if not self._has_pending_staged_source(rel)
+                    }
+                    rejected_paths = live_candidates.keys() & self._staged_sources.keys()
+
+                    def _recheck_retained_paths() -> set[str]:
+                        """Keep present files and rejection markers with unresolved claims."""
+                        retained = set(
+                            self._filter_existing_metadata(blueprints_root, live_candidates)
+                        )
+                        for rel in self._pending_deletions.intersection(live_candidates) - retained:
+                            path = os.path.join(blueprints_root, rel)
+                            if get_blueprint_relative_path(
+                                self.hass, path
+                            ) != rel or not self._file_store.confirm_deletion(path):
+                                retained.add(rel)
+                        for rel in rejected_paths - retained:
+                            path = os.path.join(blueprints_root, rel)
+                            if get_blueprint_relative_path(
+                                self.hass, path
+                            ) == rel and not self._path_absent_without_unresolved_claim(path):
+                                retained.add(rel)
+                        return retained
+
+                    existing_now = await self.hass.async_add_executor_job(_recheck_retained_paths)
+                    if getattr(self, "_shutdown_requested", False):
+                        return
+                    for rel in list(removed_relative_paths):
+                        abs_path = os.path.join(blueprints_root, rel)
+                        if (
+                            rel not in live_candidates
+                            or self._has_pending_staged_source(rel)
+                            or rel in existing_now
+                            or os.path.realpath(abs_path) in self._inflight_counts
+                        ):
+                            removed_relative_paths.discard(rel)
+                            continue
+                        self.data.pop(abs_path, None)
+                        self._persisted_metadata.pop(rel, None)
+                        if rel in self._pending_deletions:
+                            self._pending_deletions.remove(rel)
+                            pruned_recovery = True
+                        if rel in rejected_paths and self._staged_sources.pop(rel, None):
+                            pruned_recovery = True
+                        meta = metadata_to_check.get(rel) or {}
+                        domain_obj = meta.get("domain")
+                        domain = normalize_domain(domain_obj) if domain_obj else None
+                        self._async_delete_withdrawn_issue_by_relative_path(rel, domain)
+
+        if (len(self._persisted_metadata) < old_count or pruned_recovery) and not getattr(
+            self, "_shutdown_requested", False
+        ):
             _LOGGER.debug("Pruned stale blueprint metadata from memory, triggering save")
             self.hass.async_create_background_task(
                 self._async_save_metadata(force=True), name=f"{DOMAIN}_prune_save"
@@ -1893,7 +2306,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             A results dictionary indexed by path.
 
         """
-        await self._async_prune_stale_metadata(set(blueprints.keys()))
+        scanned_paths = set(blueprints)
+        if isinstance(blueprints, _ScannedBlueprints):
+            scanned_paths.update(blueprints.conflicts)
+        await self._async_prune_stale_metadata(scanned_paths)
+        if getattr(self, "_shutdown_requested", False):
+            return {}
         hash_version_matches = (
             self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
         )
@@ -1938,77 +2356,88 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             }
         return results
 
-    def _merge_previous_data(self, results: dict[str, dict[str, object]]) -> None:
-        """Merge previous scan metadata and detect synchronization issues.
+    def _reconcile_new_path(
+        self, path: str, info: dict[str, object], *, staged_verified: bool = False
+    ) -> None:
+        """Reconcile a newly seen path against persisted and staged state."""
+        prev = self._handle_source_url_change(
+            path,
+            info,
+            info,
+            prev_url=info.get("persisted_source_url"),
+            staged_verified=staged_verified,
+        )
+        if prev is not info:
+            info.update(prev)
+        elif remote_hash := info.get("remote_hash"):
+            relative_path = str(info.get("relative_path") or "")
+            persisted = self._persisted_metadata.get(relative_path, {})
+            is_pinned = bool(info.get("pinned") or persisted.get("pinned"))
+            pinned_reason = info.get("pinned_reason") or persisted.get("pinned_reason")
+            upstream_bad_hash = info.get("upstream_incompatible_hash") or persisted.get(
+                "upstream_incompatible_hash"
+            )
+            if is_pinned and (
+                pinned_reason == PinReason.MANUAL.value or remote_hash == upstream_bad_hash
+            ):
+                info["updatable"] = False
+            else:
+                is_mismatch = info["local_hash"] != remote_hash
+                info["updatable"] = is_mismatch
+            if info["updatable"]:
+                info["etag"] = None
+                info["last_modified"] = None
 
-        This method synchronizes current scan results with the existing
-        coordinator data to maintain continuity for ETags and remote content.
-        It also implements "ghost update" detection which suppresses update
-        notifications when contents are effectively identical after
-        canonical normalization.
-
-        Args:
-            results: The newly initialized results dictionary to update.
-
-        """
-        if not self.data:
-            for path, info in results.items():
-                prev = self._handle_source_url_change(
-                    path, info, info, prev_url=info.get("persisted_source_url")
-                )
-                if prev is not info:
-                    info.update(prev)
-                elif remote_hash := info.get("remote_hash"):
-                    relative_path = str(info.get("relative_path") or "")
-                    persisted = self._persisted_metadata.get(relative_path, {})
-                    is_pinned = bool(info.get("pinned") or persisted.get("pinned"))
-                    pinned_reason = info.get("pinned_reason") or persisted.get("pinned_reason")
-                    upstream_bad_hash = info.get("upstream_incompatible_hash") or persisted.get(
-                        "upstream_incompatible_hash"
-                    )
-                    if is_pinned and (
-                        pinned_reason == PinReason.MANUAL.value or remote_hash == upstream_bad_hash
-                    ):
-                        info["updatable"] = False
-                    else:
-                        is_mismatch = info["local_hash"] != remote_hash
-                        info["updatable"] = is_mismatch
-                    if info["updatable"]:
-                        info["etag"] = None
-                        info["last_modified"] = None
+    def _merge_previous_row(
+        self, path: str, info: dict[str, object], *, staged_verified: bool = False
+    ) -> None:
+        """Reconcile one scan row against live metadata and any staged commit."""
+        relative_path = info.get("relative_path")
+        pins = self._current_pin_snapshot(relative_path if isinstance(relative_path, str) else "")
+        current = self.data.get(path)
+        if isinstance(current, dict):
+            pins.update({name: current[name] for name in pins if current.get(name)})
+        info.update(pins)
+        if isinstance(relative_path, str):
+            info["dismissed_warning"] = self._persisted_metadata.get(relative_path, {}).get(
+                "dismissed_warning"
+            )
+        if not isinstance(current, dict):
+            self._reconcile_new_path(path, info, staged_verified=staged_verified)
             return
 
-        for path, info in results.items():
-            if path in self.data and isinstance(self.data[path], dict):
-                prev = self._handle_source_url_change(path, info, self.data[path])
-
-                is_updatable, next_invalid, next_error, next_remote = (
-                    self._apply_ghost_update_detection(path, info, prev)
-                )
-
-                info.update(
-                    {
-                        "updatable": is_updatable,
-                        "remote_hash": next_remote,
-                        "invalid_remote_hash": next_invalid,
-                        "remote_content": prev.get("remote_content"),
-                        "last_error": next_error,
-                        "etag": prev.get("etag"),
-                        "last_modified": prev.get("last_modified"),
-                        "update_blocking_reason": prev.get("update_blocking_reason")
-                        if is_updatable
-                        else None,
-                        "backups_count": info.get("backups_count", prev.get("backups_count", 0)),
-                        "breaking_risks": prev.get("breaking_risks", []) if is_updatable else [],
-                        "pinned": True if (info.get("pinned") or prev.get("pinned")) else None,
-                        "pinned_reason": info.get("pinned_reason") or prev.get("pinned_reason"),
-                        "pinned_at": info.get("pinned_at") or prev.get("pinned_at"),
-                        "upstream_incompatible_hash": info.get("upstream_incompatible_hash")
-                        or prev.get("upstream_incompatible_hash"),
-                        "dismissed_warning": info.get("dismissed_warning")
-                        or prev.get("dismissed_warning"),
-                    }
-                )
+        prev = self._handle_source_url_change(path, info, current, staged_verified=staged_verified)
+        is_updatable, next_invalid, next_error, next_remote = self._apply_ghost_update_detection(
+            path, info, prev
+        )
+        info.update(
+            {
+                "updatable": is_updatable,
+                "remote_hash": next_remote,
+                "invalid_remote_hash": next_invalid,
+                "remote_content": prev.get("remote_content"),
+                "last_error": next_error,
+                "etag": prev.get("etag"),
+                "last_modified": prev.get("last_modified"),
+                "update_blocking_reason": prev.get("update_blocking_reason")
+                if is_updatable
+                else None,
+                "backups_count": info.get("backups_count", prev.get("backups_count", 0)),
+                "breaking_risks": prev.get("breaking_risks", []) if is_updatable else [],
+                "dismissed_warning": current.get(
+                    "dismissed_warning", info.get("dismissed_warning")
+                ),
+            }
+        )
+        if prev is not current:
+            # A decided source verdict wins over ghost detection and the declaration.
+            if "source_url" in prev:
+                info["source_url"] = prev.get("source_url")
+            if "updatable" in prev:
+                info["updatable"] = bool(prev.get("updatable"))
+                if not info["updatable"]:
+                    info["update_blocking_reason"] = None
+                    info["breaking_risks"] = []
 
     async def _async_update_data(self) -> dict[str, dict[str, object]]:
         """Fetch and synchronize blueprint update data.
@@ -2024,6 +2453,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """
         filter_mode, selected = self._get_scan_config()
         self.invalidate_custom_template_paths_cache()
+        revisions_snapshot = dict(self._file_revisions)
+        mutation_epochs_snapshot = dict(self._scan_mutation_epochs)
+        inflight_snapshot = {path for path, count in self._inflight_counts.items() if count > 0}
 
         _LOGGER.debug(
             "Starting fast local blueprint scan (filter_mode=%s)",
@@ -2043,15 +2475,232 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             _LOGGER.exception("Blueprint scan failed: %s", err)
             raise HomeAssistantError(f"Blueprint scan failed: {err}") from err
 
+        # A coordinator replaced mid-scan must not publish, prune, or save.
+        if getattr(self, "_shutdown_requested", False):
+            return self.data
+
+        conflicts = blueprints.conflicts if isinstance(blueprints, _ScannedBlueprints) else set()
+
+        # Single publish checkpoint: rows whose file revision moved or that
+        # became unverified during the scan keep their current row (or are
+        # dropped entirely) and are not handed to background refresh.
+        def _changed_since_snapshot(candidate_path: str) -> bool:
+            """Return whether one path changed or is in flight since the snapshot."""
+            real_candidate = os.path.realpath(candidate_path)
+            return (
+                candidate_path in conflicts
+                or real_candidate in inflight_snapshot
+                or real_candidate in self._inflight_counts
+                or self._scan_mutation_epochs.get(real_candidate)
+                != mutation_epochs_snapshot.get(real_candidate)
+                or self._file_revisions.get(real_candidate, 0)
+                != revisions_snapshot.get(real_candidate, 0)
+            )
+
         results = await self._async_initialize_results(blueprints)
-        self._merge_previous_data(results)
+        if getattr(self, "_shutdown_requested", False):
+            return self.data
+        # Obsolete scan rows must not drive reconciliation side effects
+        # (staged-marker pops, persisted validator clearing) that the
+        # checkpoint below would only mask by keeping the current row.
+        verified_candidates: dict[str, str] = {}
+        candidates: dict[str, dict[str, object]] = {}
+
+        def _recheck_staged_candidates() -> dict[str, str | None]:
+            """Identify recovered revisions that changed during verification."""
+            changed: dict[str, str | None] = {}
+            for path, digest in verified_candidates.items():
+                try:
+                    observed = self._file_store.hash_file_if_regular(path)
+                except OSError:
+                    observed = None
+                if observed != digest:
+                    changed[path] = observed
+            return changed
+
+        async with self._save_lock:
+            for path, info in results.items():
+                if _changed_since_snapshot(path):
+                    continue
+                relative_path = info.get("relative_path")
+                marker = (
+                    self._staged_sources.get(relative_path)
+                    if isinstance(relative_path, str)
+                    else None
+                )
+                if marker and (
+                    marker.get("unverified") is True or marker.get("finalize_on_match") is True
+                ):
+                    # Recovery can rotate the backups after this scan. Wait for
+                    # a fresh snapshot rather than sealing a partial restore.
+                    try:
+                        if await self.hass.async_add_executor_job(
+                            self._file_store._find_orphaned_claims, path
+                        ):
+                            conflicts.add(path)
+                            continue
+                    except OSError:
+                        conflicts.add(path)
+                        continue
+                    digest = marker.get("local_file_hash")
+                    if (
+                        isinstance(digest, str)
+                        and digest == info.get("local_file_hash")
+                        and await self.hass.async_add_executor_job(
+                            self._file_store.confirm_file_commit, path, digest
+                        )
+                    ):
+                        verified_candidates[path] = digest
+            if verified_candidates:
+                for path, digest in list(verified_candidates.items()):
+                    info = results[path]
+                    relative = str(info["relative_path"])
+                    marker = self._staged_sources[relative]
+                    source = marker.get("source_url")
+                    declared = info.get("source_url")
+                    if _changed_since_snapshot(path) or (
+                        isinstance(declared, str)
+                        and declared
+                        and not (
+                            isinstance(source, str) and registry.are_same_source(declared, source)
+                        )
+                    ):
+                        del verified_candidates[path]
+                        continue
+                    candidates[relative] = {
+                        "local_file_hash": digest,
+                        "etag": None,
+                        "remote_hash": None,
+                        "last_modified": None,
+                    }
+                    if isinstance(source, str):
+                        candidates[relative]["source_url"] = source
+            # Each compensating write removes at least one candidate from
+            # verification. Recheck the survivors after every awaited save.
+            while candidates:
+                try:
+                    await self._async_save_metadata_locked(
+                        force=True,
+                        skip_filter=True,
+                        raise_errors=True,
+                        candidate_overrides=candidates,
+                        recovering=True,
+                    )
+                except HomeAssistantError:
+                    _LOGGER.warning("Staged blueprint recovery save failed", exc_info=True)
+                    verified_candidates.clear()
+                    break
+                if not verified_candidates:
+                    break
+                changed = await self.hass.async_add_executor_job(_recheck_staged_candidates)
+                rejected = False
+                for path, observed in changed.items():
+                    del verified_candidates[path]
+                    if observed and not _changed_since_snapshot(path):
+                        info = results[path]
+                        relative = str(info["relative_path"])
+                        # Apply the same rejection as a restart from the
+                        # confirmed publishing record. Never publish stale bytes.
+                        self._handle_source_url_change(
+                            path, {**info, "local_file_hash": observed}, self.data.get(path)
+                        )
+                        if relative not in self._staged_sources:
+                            candidates.pop(relative, None)
+                            conflicts.add(path)
+                            continue
+                        rejected = True
+                        previous = self._persisted_metadata.get(relative, {})
+                        candidates[relative] = {
+                            "source_url": previous.get("source_url"),
+                            "local_file_hash": previous.get("local_file_hash"),
+                            "etag": None,
+                            "remote_hash": None,
+                            "last_modified": None,
+                        }
+                    conflicts.add(path)
+                if not rejected:
+                    break
+            if verified_candidates:
+                # Seal the batch together: a later restart must not roll a
+                # published source back on a subsequent, unrelated body edit.
+                sealed = frozenset(
+                    str(results[path]["relative_path"]) for path in verified_candidates
+                )
+                try:
+                    await self._async_save_metadata_locked(
+                        force=True,
+                        skip_filter=True,
+                        raise_errors=True,
+                        candidate_overrides=candidates,
+                        sealed_recoveries=sealed,
+                    )
+                except HomeAssistantError:
+                    _LOGGER.warning("Could not seal recovered blueprint sources", exc_info=True)
+                    verified_candidates.clear()
+                else:
+                    changed = await self.hass.async_add_executor_job(_recheck_staged_candidates)
+                    for path in verified_candidates:
+                        if path in changed or _changed_since_snapshot(path):
+                            relative = str(results[path]["relative_path"])
+                            self._staged_sources.pop(relative, None)
+                            if path in self.data:
+                                self._invalidate_sealed_row(
+                                    self.data[path], candidates[relative].get("source_url")
+                                )
+                            conflicts.add(path)
+            if getattr(self, "_shutdown_requested", False):
+                return self.data
+            for path, info in results.items():
+                if not _changed_since_snapshot(path):
+                    # A readable replacement supersedes any earlier deletion.
+                    self._pending_deletions.discard(str(info.get("relative_path")))
+                    self._merge_previous_row(
+                        path, info, staged_verified=path in verified_candidates
+                    )
+
+        for scanned_path in list(results):
+            if _changed_since_snapshot(scanned_path):
+                blueprints.pop(scanned_path, None)
+                if scanned_path in self.data:
+                    results[scanned_path] = self.data[scanned_path]
+                else:
+                    results.pop(scanned_path, None)
+
+        # Paths changed during the scan but missed by it are not in
+        # results at all: preserve their current row instead of dropping
+        # it in the wholesale publish. A path a newer operation deleted
+        # has no current row and is never restored.
+        for current_path in list(self.data):
+            if current_path not in results and _changed_since_snapshot(current_path):
+                results[current_path] = self.data[current_path]
+                blueprints.pop(current_path, None)
 
         self._refresh_generation += 1
         generation = self._refresh_generation
         self.data = results
         self._first_update_done = True
         self._mark_pending_reload_state()
-        self._start_background_refresh(blueprints, generation)
+        # Queue work from the reconciled rows (not the raw scan dict, whose
+        # source may have been superseded by reconciliation), and keep
+        # rows with a pending staged install out of background work until
+        # publication decides them.
+        queue_blueprints = {
+            scanned_path: row
+            for scanned_path, row in results.items()
+            if scanned_path in blueprints
+            and not self._has_pending_staged_source(row.get("relative_path"))
+        }
+        self._start_background_refresh(
+            queue_blueprints, generation, file_revisions_snapshot=revisions_snapshot
+        )
+        # An incomplete guard pass left findings unpublished; rerun forced
+        # on this successful refresh instead of waiting for a version change.
+        if (
+            self._guard_pass_incomplete
+            and self.check_compatibility
+            and (self._post_ha_update_task is None or self._post_ha_update_task.done())
+        ):
+            self.async_schedule_post_update_compatibility_guard(force=True)
 
         _LOGGER.debug("Instant setup complete with %d blueprints", len(results))
         return results
@@ -2092,11 +2741,15 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         info: dict[str, object],
         prev: dict[str, object] | None,
         prev_url: object = None,
+        *,
+        staged_verified: bool = False,
     ) -> dict[str, object]:
-        """Handle detected change in blueprint source URL.
+        """Reconcile one scanned blueprint with confirmed and staged sources.
 
-        If the URL changed, invalidate all remote-derived metadata and trigger
-        an immediate save to prevent stale state reuse after a restart.
+        Staged intent matching the file stays hidden behind the confirmed
+        source until publication; a genuine edit to a different declared
+        source retires the marker; any other hash drift invalidates saved
+        validators while keeping the confirmed source.
 
         Args:
             path: Local path of the blueprint.
@@ -2104,27 +2757,263 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             prev: Previous metadata dictionary.
             prev_url: Explicit previous source URL to compare against.
                 Defaults to prev["source_url"].
+            staged_verified: Whether file durability and digest were rechecked.
 
         Returns:
             Updated (possibly invalidated) metadata dictionary.
-
         """
-        resolved_prev_url = (
+        prev_source = prev.get("source_url") if isinstance(prev, dict) else None
+        # The scanned row itself (``prev is info``) is never a prior
+        # confirmation: its declared source is the claim being checked,
+        # not evidence for itself.
+        resolved_prev_url: str | None = (
             prev_url
             if isinstance(prev_url, str)
-            else (prev.get("source_url") if isinstance(prev, dict) else None)
+            else (prev_source if isinstance(prev_source, str) and prev is not info else None)
         )
         curr_url = info.get("source_url")
+        declared_url = curr_url if isinstance(curr_url, str) else None
+        base_row = prev if isinstance(prev, dict) else info
+
+        relative_path = info.get("relative_path") or (
+            prev.get("relative_path") if isinstance(prev, dict) else None
+        )
+        if not isinstance(relative_path, str) or not relative_path:
+            relative_path = get_blueprint_relative_path(self.hass, path) or (
+                None if os.path.isabs(path) else path
+            )
+        persisted = (
+            self._persisted_metadata.get(relative_path, {})
+            if isinstance(relative_path, str)
+            else {}
+        )
+        persisted_url = persisted.get("source_url")
+        confirmed_url: str | None = (
+            persisted_url if isinstance(persisted_url, str) else resolved_prev_url
+        )
+        scanned_hash = info.get("local_file_hash")
+        scanned_hash_str = scanned_hash if isinstance(scanned_hash, str) else None
+
+        staged = self._staged_sources.get(relative_path) if relative_path else None
+        staged_hash = staged.get("local_file_hash") if staged else None
+        if staged is not None:
+            # A retained rejection binds one observed revision to its
+            # rejected source: the unchanged declaration must not be
+            # re-accepted as a new source on the next scan. A different
+            # revision or a deliberate source change supersedes it.
+            rejected_source = staged.get("rejected_source_url")
+            rejected_hash = staged.get("rejected_local_file_hash")
+            if isinstance(rejected_source, str) and isinstance(rejected_hash, str):
+                if (
+                    scanned_hash_str == rejected_hash
+                    and declared_url is not None
+                    and registry.are_same_source(declared_url, rejected_source)
+                ):
+                    previous_rejected_source = staged.get("previous_source_url")
+                    return {
+                        **base_row,
+                        "source_url": (
+                            previous_rejected_source
+                            if isinstance(previous_rejected_source, str)
+                            else confirmed_url
+                        ),
+                        "etag": None,
+                        "remote_hash": None,
+                        "last_modified": None,
+                        "remote_content": None,
+                        "invalid_remote_hash": None,
+                        "last_error": None,
+                        "updatable": False,
+                    }
+                if relative_path:
+                    self._staged_sources.pop(relative_path, None)
+            # Retain intent only on exact staged match or unchanged awaiting op.
+            staged_source = staged.get("source_url")
+            persisted_hash = persisted.get("local_file_hash")
+            declared_is_staged = (
+                declared_url is not None
+                and isinstance(staged_source, str)
+                and registry.are_same_source(declared_url, staged_source)
+            )
+            unchanged_confirmed = (
+                isinstance(persisted_hash, str)
+                and scanned_hash_str is not None
+                and scanned_hash_str == persisted_hash
+            )
+            content_is_staged = (
+                scanned_hash_str is not None
+                and isinstance(staged_hash, str)
+                and scanned_hash_str == staged_hash
+            )
+            exact_staged = content_is_staged and (declared_is_staged or not declared_url)
+            if staged.get("publishing") is True and not exact_staged:
+                # Candidate never re-verified: restore previous association.
+                if relative_path and relative_path in self._persisted_metadata:
+                    restored_entry = self._persisted_metadata[relative_path]
+                    for marker_field, field_name in (
+                        ("previous_source_url", "source_url"),
+                        ("previous_local_file_hash", "local_file_hash"),
+                    ):
+                        previous_value = staged.get(marker_field)
+                        if isinstance(previous_value, str):
+                            restored_entry[field_name] = previous_value
+                        else:
+                            restored_entry.pop(field_name, None)
+                    for field_name in ("etag", "last_modified", "remote_hash"):
+                        restored_entry.pop(field_name, None)
+                previous_source = staged.get("previous_source_url")
+                confirmed_url = previous_source if isinstance(previous_source, str) else None
+                if relative_path:
+                    # Keep the rejection tied to the observed revision and
+                    # source so the next ordinary scan cannot re-accept the
+                    # unchanged declaration. A verified candidate or a
+                    # deliberate source change supersedes the marker.
+                    rejected_declared = (
+                        staged_source if isinstance(staged_source, str) else declared_url
+                    )
+                    if isinstance(rejected_declared, str) and scanned_hash_str is not None:
+                        rejected_marker: dict[str, object] = {
+                            "rejected_source_url": rejected_declared,
+                            "rejected_local_file_hash": scanned_hash_str,
+                        }
+                        if isinstance(previous_source, str):
+                            rejected_marker["previous_source_url"] = previous_source
+                        previous_hash = staged.get("previous_local_file_hash")
+                        if isinstance(previous_hash, str):
+                            rejected_marker["previous_local_file_hash"] = previous_hash
+                        self._staged_sources[relative_path] = rejected_marker
+                    elif scanned_hash_str is not None:
+                        self._staged_sources.pop(relative_path, None)
+                # Rejected candidate: never fall through to ordinary handling.
+                return {
+                    **base_row,
+                    "source_url": confirmed_url,
+                    "etag": None,
+                    "remote_hash": None,
+                    "last_modified": None,
+                    "remote_content": None,
+                    "invalid_remote_hash": None,
+                    "last_error": None,
+                    "updatable": False,
+                }
+            # Readable non-candidate bytes supersede the unverified
+            # candidate; unreadable files keep its marker.
+            if (
+                relative_path
+                and staged.get("unverified") is True
+                and scanned_hash_str is not None
+                and not content_is_staged
+            ):
+                self._staged_sources.pop(relative_path, None)
+            requires_commit_proof = (
+                staged.get("finalize_on_match") is True or staged.get("unverified") is True
+            )
+            if exact_staged:
+                can_promote = (
+                    staged_verified if requires_commit_proof else staged.get("publishing") is True
+                )
+                if not can_promote:
+                    if staged.get("publishing") is True:
+                        previous_source = staged.get("previous_source_url")
+                        confirmed_url = (
+                            previous_source if isinstance(previous_source, str) else None
+                        )
+                    return {
+                        **base_row,
+                        "source_url": confirmed_url,
+                        "updatable": False,
+                        "etag": None,
+                        "remote_hash": None,
+                        "last_modified": None,
+                        "remote_content": None,
+                        "invalid_remote_hash": None,
+                        "last_error": None,
+                    }
+                if relative_path:
+                    self._staged_sources.pop(relative_path, None)
+                    promoted = self._persisted_metadata.setdefault(relative_path, {})
+                    if isinstance(staged_source, str):
+                        promoted["source_url"] = staged_source
+                    promoted["local_file_hash"] = staged_hash
+                    for field_name in ("etag", "last_modified", "remote_hash"):
+                        promoted.pop(field_name, None)
+                    # Record pending reload defensively at promotion.
+                    promote_domain = base_row.get("domain")
+                    if isinstance(promote_domain, str) and promote_domain:
+                        self._record_pending_reload_locked(promote_domain, relative_path)
+                return {
+                    **base_row,
+                    "source_url": (
+                        staged_source if isinstance(staged_source, str) else confirmed_url
+                    ),
+                    "updatable": False,
+                    # New source: clear stale remote fields, keep scanned local hashes.
+                    "remote_hash": None,
+                    "etag": None,
+                    "last_modified": None,
+                    "remote_content": None,
+                    "invalid_remote_hash": None,
+                    "last_error": None,
+                    "local_hash": info.get("local_hash"),
+                    "local_file_hash": scanned_hash_str,
+                }
+            # Transient read or drift under the confirmed declaration: keep intent.
+            declared_matches_confirmed = (
+                declared_url is not None
+                and confirmed_url is not None
+                and registry.are_same_source(declared_url, confirmed_url)
+            )
+            keep_marker = scanned_hash_str is None or (
+                declared_matches_confirmed and not unchanged_confirmed
+            )
+            if relative_path and not keep_marker:
+                self._staged_sources.pop(relative_path, None)
+
+        persisted_hash = persisted.get("local_file_hash")
+        if (
+            isinstance(persisted_hash, str)
+            and scanned_hash_str
+            and scanned_hash_str != persisted_hash
+        ):
+            # Local edit: saved validators no longer describe this file,
+            # including on legacy rows without a recorded source URL.
+            _LOGGER.debug(
+                "Local blueprint edit detected for %s; clearing saved validators",
+                path,
+            )
+            if relative_path and relative_path in self._persisted_metadata:
+                entry = self._persisted_metadata[relative_path]
+                for field_name in ("etag", "last_modified", "remote_hash", "local_file_hash"):
+                    entry.pop(field_name, None)
+            if (
+                declared_url
+                and confirmed_url is not None
+                and not registry.are_same_source(declared_url, confirmed_url)
+            ):
+                return self._invalidate_blueprint_metadata(
+                    path, confirmed_url, declared_url, base_row
+                )
+            return {
+                **base_row,
+                "source_url": confirmed_url or declared_url,
+                "etag": None,
+                "remote_hash": None,
+                "last_modified": None,
+                "remote_content": None,
+                "invalid_remote_hash": None,
+                "last_error": None,
+                "updatable": False,
+            }
 
         if (
             isinstance(resolved_prev_url, str)
-            and isinstance(curr_url, str)
-            and not registry.are_same_source(resolved_prev_url, curr_url)
+            and declared_url
+            and not registry.are_same_source(resolved_prev_url, declared_url)
         ):
             return self._invalidate_blueprint_metadata(
-                path, resolved_prev_url, curr_url, prev if isinstance(prev, dict) else info
+                path, resolved_prev_url, declared_url, base_row
             )
-        return prev if isinstance(prev, dict) else info
+        return base_row
 
     def _invalidate_blueprint_metadata(
         self, path: str, prev_url: str, curr_url: str, prev: dict[str, object]
@@ -2132,7 +3021,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """Invalidate all remote-derived metadata for a blueprint.
 
         This is called when the source URL changes, ensuring that old ETags,
-        hashes, and content are cleared from both memory and disk.
+        hashes, and content are cleared from memory. Persistence happens on
+        the next save (scan-end or publish).
 
         Args:
             path: Local path of the blueprint.
@@ -2142,7 +3032,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         Returns:
             The invalidated metadata dictionary.
-
         """
         _LOGGER.info(
             "Source URL changed for %s (%s -> %s); clearing remote cache",
@@ -2164,8 +3053,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             else:
                 self._persisted_metadata.pop(relative_path, None)
 
-        invalidated = {
+        return {
             **prev,
+            "source_url": curr_url,
             "remote_hash": None,
             "invalid_remote_hash": None,
             "remote_content": None,
@@ -2174,14 +3064,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             "last_modified": None,
             "updatable": False,
         }
-        if self.data is not None:
-            self.data[path] = invalidated
-
-        self.hass.async_create_background_task(
-            self._async_save_metadata(force=True), name=f"{DOMAIN}_url_change_save"
-        )
-
-        return invalidated
 
     def _apply_ghost_update_detection(
         self, path: str, info: dict[str, object], prev_data: dict[str, object]
@@ -2282,14 +3164,20 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self,
         blueprints: Mapping[str, Mapping[str, object]],
         generation: int | None = None,
+        file_revisions_snapshot: Mapping[str, int] | None = None,
     ) -> None:
         """Start background work for the newest local scan generation.
 
         Args:
             blueprints: Dictionary of blueprints to scan remotely.
             generation: Identity of the local scan that produced the snapshot.
+            file_revisions_snapshot: File revisions captured at scan start;
+                queued work is validated against these, not live revisions
+                read after awaits in the worker.
 
         """
+        if getattr(self, "_shutdown_requested", False):
+            return
         if generation is None:
             generation = self._refresh_generation
         if self._background_task and not self._background_task.done():
@@ -2297,13 +3185,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             self._background_task.cancel()
 
         self._background_task = self.hass.async_create_background_task(
-            self._async_background_refresh(blueprints, generation),
+            self._async_background_refresh(
+                blueprints, generation, file_revisions_snapshot=file_revisions_snapshot
+            ),
             name=f"{DOMAIN}_background_refresh",
         )
 
     @callback
     def _async_cancel_background_task(self) -> None:
         """Cancel the background task on unload."""
+        self._guard_cancel_generation = getattr(self, "_guard_cancel_generation", 0) + 1
         self._refresh_generation += 1
         if self._background_task and not self._background_task.done():
             _LOGGER.debug("Cancelling background refresh task on unload")
@@ -2317,12 +3208,22 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         work_item: RefreshWorkItem | None,
     ) -> bool:
         """Return whether work is direct or still owned by the authoritative scan."""
-        return work_item is None or work_item.matches(self._refresh_generation, self.data)
+        if work_item is None:
+            return True
+        if work_item.file_revision is not None:
+            real_path = work_item.real_path or os.path.realpath(work_item.path)
+            if (
+                real_path in self._inflight_counts
+                or self._file_revisions.get(real_path, 0) != work_item.file_revision
+            ):
+                return False
+        return work_item.matches(self._refresh_generation, self.data)
 
     async def _async_background_refresh(
         self,
         blueprints: Mapping[str, Mapping[str, object]],
         generation: int | None = None,
+        file_revisions_snapshot: Mapping[str, int] | None = None,
     ) -> None:
         """Fetch remote updates in the background using a task queue.
 
@@ -2335,10 +3236,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         Args:
             blueprints: Dictionary of blueprints to check for updates.
             generation: Identity of the authoritative local scan, when owned.
+            file_revisions_snapshot: Revisions captured at scan checkpoint
+                time; queued work validates against these captured values.
 
         """
         session = None
         try:
+            if getattr(self, "_shutdown_requested", False):
+                return
             if generation is not None and generation != self._refresh_generation:
                 return
 
@@ -2359,8 +3264,23 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
                 for path, info in blueprints.items():
                     info_dict = dict(info)
+                    captured_real_path = os.path.realpath(path)
+                    # Ownership is validated against the revision captured
+                    # at scan checkpoint time, never a live read taken
+                    # after awaiting reload recovery above.
+                    captured_revision = (
+                        file_revisions_snapshot.get(captured_real_path, 0)
+                        if file_revisions_snapshot is not None
+                        else self._file_revisions.get(captured_real_path, 0)
+                    )
                     work_item = (
-                        RefreshWorkItem.capture(generation, path, info_dict)
+                        RefreshWorkItem.capture(
+                            generation,
+                            path,
+                            info_dict,
+                            real_path=captured_real_path,
+                            file_revision=captured_revision,
+                        )
                         if generation is not None
                         else None
                     )
@@ -2437,30 +3357,66 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if asyncio.current_task() is self._background_task:
                 self._background_task = None
 
-    async def _async_save_persisted_metadata(
-        self, force: bool = False, skip_filter: bool = False
+    async def _async_save_metadata(
+        self,
+        force: bool = False,
+        skip_filter: bool = False,
+        raise_errors: bool = False,
+        version_overrides: tuple[str | None, str | None] | None = None,
     ) -> None:
-        """Save persisted metadata to persistent storage."""
-        await self._async_save_metadata(force=force, skip_filter=skip_filter)
-
-    async def _async_save_metadata(self, force: bool = False, skip_filter: bool = False) -> None:
-        """Save current ETags and remote hashes to persistent storage.
-
-        We merge the newly detected ETags and hashes from self.data with
-        our existing persisted maps. This ensures that metadata for
-        blueprints that are currently filtered out but still exist on
-        disk is not lost during the save operation.
+        """Save current metadata under the save lock.
 
         Args:
             force: If True, bypass equality checks and write to disk.
             skip_filter: If True, bypass os.path.isfile checks on candidate paths.
-
+            raise_errors: If True, raise HomeAssistantError unless the write
+                is confirmed complete.
+            version_overrides: Staged (HA, integration) stamps for this save.
         """
         if not self.setup_complete:
+            if raise_errors:
+                raise HomeAssistantError("Blueprint metadata storage is not ready")
             return
+        async with self._save_lock:
+            await self._async_save_metadata_locked(
+                force=force,
+                skip_filter=skip_filter,
+                raise_errors=raise_errors,
+                version_overrides=version_overrides,
+            )
 
-        final_metadata: dict[str, dict[str, object]] = {}
+    async def _async_save_metadata_locked(
+        self,
+        force: bool = False,
+        skip_filter: bool = False,
+        raise_errors: bool = False,
+        candidate_overrides: Mapping[str, Mapping[str, object]] | None = None,
+        version_overrides: tuple[str | None, str | None] | None = None,
+        excluded_pending_domains: frozenset[str] = frozenset(),
+        excluded_staged_path: str | None = None,
+        retirement_complete: bool = False,
+        version_evidence: dict[str, str] | bool | EllipsisType | None = ...,
+        adopt_version: bool = True,
+        pending_reload_overrides: Mapping[str, _PendingReload] | None = None,
+        recovering: bool = False,
+        sealed_recoveries: frozenset[str] = frozenset(),
+    ) -> None:
+        """Build one payload and adopt it as durable only on a confirmed write."""
+        if raise_errors and self.hass.state is CoreState.stopping:
+            raise HomeAssistantError("Home Assistant is stopping; metadata write refused")
+        effective_ha_version = (
+            version_overrides[0] if version_overrides is not None else self._last_ha_version
+        )
+        effective_integration_version = (
+            version_overrides[1]
+            if version_overrides is not None
+            else self._last_integration_version
+        )
+
+        persisted_snapshot = copy.deepcopy(self._persisted_metadata)
         all_relative_paths = set(self._persisted_metadata.keys())
+        if candidate_overrides is not None:
+            all_relative_paths.update(candidate_overrides)
         for _, info in self.data.items():
             if (relative_path := info.get("relative_path")) and isinstance(relative_path, str):
                 all_relative_paths.add(relative_path)
@@ -2469,46 +3425,178 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         current_data_map = {
             i["relative_path"]: i for i in self.data.values() if i.get("relative_path")
         }
-        candidate_metadata = {}
+        candidate_metadata: dict[str, dict[str, object]] = {}
         for relative_path in all_relative_paths:
             existing = dict(self._persisted_metadata.get(relative_path, {}))
             if info := current_data_map.get(relative_path):
-                for field in ("remote_hash", "etag", "last_modified", "source_url"):
-                    existing[field] = info.get(field)
-                for field in (
+                for field_name in (
+                    "remote_hash",
+                    "etag",
+                    "last_modified",
+                    "source_url",
+                    "local_file_hash",
+                ):
+                    existing[field_name] = info.get(field_name)
+                for field_name in (
                     "pinned",
                     "pinned_reason",
                     "pinned_at",
                     "upstream_incompatible_hash",
                     "dismissed_warning",
                 ):
-                    if field in info:
-                        val = info.get(field)
-                        if val is not None and val is not False:
-                            existing[field] = val
+                    if field_name in info:
+                        value = info.get(field_name)
+                        if value is not None and value is not False:
+                            existing[field_name] = value
                         else:
-                            existing.pop(field, None)
+                            existing.pop(field_name, None)
+            if candidate_overrides is not None and (
+                override := candidate_overrides.get(relative_path)
+            ):
+                # Candidate overrides win over the live-row merge.
+                for field_name, value in override.items():
+                    existing[field_name] = value
             candidate_metadata[relative_path] = existing
 
         if not skip_filter:
             valid_metadata = await self.hass.async_add_executor_job(
                 self._filter_existing_metadata, blueprints_root, candidate_metadata
             )
+            # Paths under staged/pending recovery may be transiently absent
+            # during a claim commit; keep their confirmed metadata.
+            protected_paths = {
+                rel for rel in self._staged_sources if self._has_pending_staged_source(rel)
+            }
+            protected_paths.update(self._pending_deletions)
+            for pending in self._pending_reloads.values():
+                protected_paths.update(pending.paths or ())
+                protected_paths.update(pending.explicit_paths)
+            for inflight_path in self._inflight_counts:
+                if inflight_rel := get_blueprint_relative_path(self.hass, inflight_path):
+                    protected_paths.add(inflight_rel)
             final_metadata = {
-                k: v for k, v in valid_metadata.items() if self._has_meaningful_metadata(v)
+                k: v
+                for k, v in candidate_metadata.items()
+                if (k in valid_metadata or k in protected_paths)
+                and self._has_meaningful_metadata(v)
             }
         else:
             final_metadata = {
                 k: v for k, v in candidate_metadata.items() if self._has_meaningful_metadata(v)
             }
 
+        visible_pending = {
+            domain: pending
+            for domain, pending in self._pending_reloads.items()
+            if domain not in excluded_pending_domains
+        }
+        if pending_reload_overrides is not None:
+            visible_pending.update(pending_reload_overrides)
+        save_payload: dict[str, object] = {
+            "metadata": final_metadata,
+            "pending_reload_domains": sorted(visible_pending),
+            STORAGE_KEY_PENDING_RELOAD_DETAILS: {
+                domain: {
+                    "paths": sorted(pending.paths) if pending.paths is not None else None,
+                    "generation": pending.generation,
+                    **(
+                        {"explicit_paths": sorted(pending.explicit_paths)}
+                        if pending.paths is None and pending.explicit_paths
+                        else {}
+                    ),
+                    **(
+                        {
+                            "consumers": {
+                                rel: sorted(ids)
+                                for rel, ids in sorted(pending.consumer_ids.items())
+                                if ids
+                            }
+                        }
+                        if pending.consumer_ids
+                        else {}
+                    ),
+                    **(
+                        {
+                            "registered_consumers": {
+                                rel: sorted(ids)
+                                for rel, ids in sorted(pending.registered_consumer_ids.items())
+                                if ids
+                            }
+                        }
+                        if pending.registered_consumer_ids
+                        else {}
+                    ),
+                }
+                for domain, pending in sorted(visible_pending.items())
+            },
+            STORAGE_KEY_HASH_ALGORITHM_VERSION: CURRENT_HASH_ALGORITHM_VERSION,
+        }
+        if self._pending_deletions:
+            save_payload["pending_deletions"] = sorted(self._pending_deletions)
+        staged_sources = {
+            rel: marker
+            for rel, marker in self._staged_sources.items()
+            if rel != excluded_staged_path and rel not in sealed_recoveries
+        }
+        if recovering and candidate_overrides:
+            # Keep restart evidence in the detached write until the scan's
+            # final file recheck. Only the publish checkpoint adopts these rows.
+            for rel in candidate_overrides:
+                marker = staged_sources[rel]
+                if (
+                    not self._is_staged_source_rejection(marker)
+                    and marker.get("publishing") is not True
+                ):
+                    previous = self._persisted_metadata.get(rel, {})
+                    staged_sources[rel] = {
+                        **marker,
+                        "publishing": True,
+                        "previous_source_url": previous.get("source_url"),
+                        "previous_local_file_hash": previous.get("local_file_hash"),
+                    }
+        if staged_sources:
+            save_payload[STORAGE_KEY_STAGED_METADATA] = copy.deepcopy(staged_sources)
         if (
-            not force
-            and final_metadata == self._persisted_metadata
-            and self._pending_reload_domains == self._persisted_pending_reload_domains
-            and self._last_ha_version == self._persisted_last_ha_version
-            and self._last_integration_version == self._persisted_last_integration_version
-            and self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
+            excluded_staged_path
+            and not retirement_complete
+            and (retiring := self._staged_sources.get(excluded_staged_path))
+        ):
+            # The write can land before the last file check. Keep enough
+            # evidence for startup to reject it even if compensation fails.
+            save_payload["source_retirement_evidence"] = {
+                **retiring,
+                "relative_path": excluded_staged_path,
+            }
+        if effective_ha_version is not None:
+            save_payload[STORAGE_KEY_LAST_HA_VERSION] = effective_ha_version
+        if (
+            effective_integration_version is not None
+            and effective_integration_version != UNKNOWN_VERSION
+        ):
+            save_payload[STORAGE_KEY_LAST_INTEGRATION_VERSION] = effective_integration_version
+        # Ordinary metadata writes inherit evidence; a version-only stamp clears it.
+        evidence = (
+            self._version_evidence
+            if isinstance(version_evidence, EllipsisType)
+            else version_evidence
+        )
+        if evidence is not None:
+            save_payload["compatibility_stamp_evidence"] = evidence
+
+        if not force and (
+            save_payload == self._durable_payload
+            or (
+                self._durable_payload is None
+                and self._load_baseline_metadata is not None
+                and final_metadata == self._load_baseline_metadata
+                and not self._pending_reloads
+                and not self._pending_deletions
+                and not self._staged_sources
+                and effective_ha_version == self._persisted_last_ha_version
+                and effective_integration_version == self._persisted_last_integration_version
+                and self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
+                and evidence == self._version_evidence
+            )
         ):
             return
 
@@ -2516,28 +3604,67 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             "Saving metadata for %d blueprints to storage",
             len(final_metadata),
         )
-        save_payload: dict[str, object] = {
-            "metadata": final_metadata,
-            "pending_reload_domains": sorted(self._pending_reload_domains),
-            STORAGE_KEY_HASH_ALGORITHM_VERSION: CURRENT_HASH_ALGORITHM_VERSION,
-        }
-        if self._last_ha_version is not None:
-            save_payload[STORAGE_KEY_LAST_HA_VERSION] = self._last_ha_version
-        if (
-            self._last_integration_version is not None
-            and self._last_integration_version != UNKNOWN_VERSION
-        ):
-            save_payload[STORAGE_KEY_LAST_INTEGRATION_VERSION] = self._last_integration_version
-
         try:
             await self._store.async_save(save_payload)
-            self._persisted_metadata = final_metadata
-            self._persisted_pending_reload_domains = set(self._pending_reload_domains)
-            self._persisted_last_ha_version = self._last_ha_version
-            self._persisted_last_integration_version = self._last_integration_version
-            self._persisted_hash_algorithm_version = CURRENT_HASH_ALGORITHM_VERSION
-        except Exception:
+        except Exception as err:
             _LOGGER.exception("Failed to save metadata to storage")
+            if raise_errors:
+                raise HomeAssistantError(f"Failed to save blueprint metadata: {err}") from err
+            return
+        # async_save awaits the backend write unless HA is stopping (then
+        # it queues a final write) or the store is read-only (then it
+        # returns without invoking the backend at all: see HA's
+        # ``_async_handle_write_data``). In both cases the Store shim
+        # never confirms, so only an explicitly confirmed write may be
+        # adopted as durable.
+        last_write_succeeded = getattr(self._store, "last_write_succeeded", None)
+        write_unconfirmed = last_write_succeeded is not True
+        if write_unconfirmed:
+            _LOGGER.warning("Blueprint metadata write was not confirmed; keeping it retryable")
+            if raise_errors:
+                raise HomeAssistantError("Blueprint metadata write was not confirmed")
+            return
+
+        if not recovering and self._persisted_metadata == persisted_snapshot:
+            self._persisted_metadata = final_metadata
+        if recovering and candidate_overrides:
+            for rel in candidate_overrides:
+                self._staged_sources[rel] = staged_sources[rel]
+        self._durable_payload = copy.deepcopy(save_payload)
+        self._load_baseline_metadata = copy.deepcopy(final_metadata)
+        # Adopt staged version stamps only when the caller allows adoption;
+        # stamp saves pass adopt_version=False and set the stamps themselves
+        # after their ownership rechecks.
+        if adopt_version and version_overrides is not None:
+            self._last_ha_version, self._last_integration_version = version_overrides
+        self._persisted_last_ha_version = effective_ha_version
+        self._persisted_last_integration_version = effective_integration_version
+        self._version_evidence = evidence
+        self._persisted_hash_algorithm_version = CURRENT_HASH_ALGORITHM_VERSION
+
+    async def _async_save_pin_locked(self, rel_path: str, fields: Mapping[str, object]) -> None:
+        """Compensate an uncertain pin write while the original rows are still live."""
+        try:
+            await self._async_save_metadata_locked(
+                force=True,
+                skip_filter=True,
+                raise_errors=True,
+                candidate_overrides={rel_path: fields},
+            )
+        except HomeAssistantError as err:
+            if self.hass.state is CoreState.stopping:
+                raise
+            try:
+                await self._async_save_metadata_locked(
+                    force=True, skip_filter=True, raise_errors=True
+                )
+            except HomeAssistantError as rollback_error:
+                self._durable_payload = None
+                self._load_baseline_metadata = None
+                raise HomeAssistantError(
+                    f"{err}; rollback of pin state was not confirmed"
+                ) from rollback_error
+            raise
 
     async def async_pin_blueprint(
         self,
@@ -2545,6 +3672,28 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         full_path: str,
         reason: str,
         upstream_incompatible_hash: str | None = None,
+        *,
+        raise_errors: bool = False,
+    ) -> None:
+        """Pin a blueprint under its per-path transaction.
+
+        Manual pin changes serialize with installs on the same path
+        transaction, so an auto-update cannot commit over a pin that
+        lands while it is in flight.
+        """
+        async with self._file_store.transaction(os.path.realpath(full_path)):
+            await self._async_pin_blueprint_locked(
+                rel_path, full_path, reason, upstream_incompatible_hash, raise_errors=raise_errors
+            )
+
+    async def _async_pin_blueprint_locked(
+        self,
+        rel_path: str,
+        full_path: str,
+        reason: str,
+        upstream_incompatible_hash: str | None = None,
+        *,
+        raise_errors: bool = False,
     ) -> None:
         """Pin a blueprint locally, persisting reason and incompatible upstream hash.
 
@@ -2554,96 +3703,237 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             reason: Reason identifier for pinning.
             upstream_incompatible_hash: Optional upstream remote hash
                 that triggered incompatibility.
-
+            raise_errors: Require a confirmed metadata write.
         """
-        now = time.time()
-        persisted = self._persisted_metadata.setdefault(rel_path, {})
-        persisted["pinned"] = True
-        persisted["pinned_reason"] = reason
-        persisted["pinned_at"] = now
-        if upstream_incompatible_hash:
-            persisted["upstream_incompatible_hash"] = upstream_incompatible_hash
+        async with self._save_lock:
+            pin: dict[str, object] = {
+                "pinned": True,
+                "pinned_reason": reason,
+                "pinned_at": time.time(),
+            }
+            upstream_hash = upstream_incompatible_hash or self._persisted_metadata.get(
+                rel_path, {}
+            ).get("upstream_incompatible_hash")
+            if upstream_hash is not None:
+                pin["upstream_incompatible_hash"] = upstream_hash
 
-        if self.data and full_path in self.data:
-            self.data[full_path]["updatable"] = False
-            self.data[full_path]["pinned"] = True
-            self.data[full_path]["pinned_reason"] = reason
-            self.data[full_path]["pinned_at"] = now
-            if upstream_incompatible_hash:
-                self.data[full_path]["upstream_incompatible_hash"] = upstream_incompatible_hash
-            elif "upstream_incompatible_hash" in persisted:
-                self.data[full_path]["upstream_incompatible_hash"] = persisted[
-                    "upstream_incompatible_hash"
-                ]
+            def _publish_pin() -> None:
+                """Publish the pin to both metadata views."""
+                self._persisted_metadata.setdefault(rel_path, {}).update(pin)
+                if (live := self.data.get(full_path)) is not None:
+                    live.update(pin)
+                    live["updatable"] = False
 
-        await self._async_save_persisted_metadata(force=True)
+            if raise_errors:
 
-    async def async_unpin_blueprint(self, rel_path: str, full_path: str | None = None) -> None:
-        """Unpin a blueprint and clear incompatible state across metadata and runtime data.
+                async def _save_and_pin() -> None:
+                    """Complete the strict pin even if the caller cancels."""
+                    await self._async_save_pin_locked(rel_path, pin)
+                    _publish_pin()
+
+                await _await_owned_save(asyncio.ensure_future(_save_and_pin()))
+            else:
+                _publish_pin()
+                await self._async_save_metadata_locked(force=True, skip_filter=True)
+
+    def _current_pin_snapshot(self, rel_path: str) -> dict[str, object]:
+        """Return the pin fields currently recorded for one blueprint."""
+        persisted = self._persisted_metadata.get(rel_path, {})
+        return {
+            "pinned": persisted.get("pinned"),
+            "pinned_reason": persisted.get("pinned_reason"),
+            "pinned_at": persisted.get("pinned_at"),
+            "upstream_incompatible_hash": persisted.get("upstream_incompatible_hash"),
+        }
+
+    async def async_unpin_blueprint(
+        self,
+        rel_path: str,
+        full_path: str | None = None,
+        expected_pin: Mapping[str, object] | None = None,
+        refresh_work: RefreshWorkItem | None = None,
+        *,
+        raise_errors: bool = False,
+    ) -> bool:
+        """Unpin a blueprint under its per-path transaction.
 
         Args:
             rel_path: Relative path of the blueprint.
-            full_path: Optional full filesystem path. If omitted, resolved from runtime data.
+            full_path: Optional full filesystem path. If omitted, resolved
+                from runtime data.
+            expected_pin: Pin snapshot that must still match, or None to
+                unpin unconditionally.
+            refresh_work: Refresh work item that must still own the
+                refresh, or None for unconditional ownership.
+            raise_errors: Require a confirmed metadata write.
 
+        Returns:
+            True when the unpin was applied, False when a newer pin or a
+            superseded refresh won.
         """
-        persisted = self._persisted_metadata.get(rel_path)
-        if persisted is not None:
-            persisted.pop("pinned", None)
-            persisted.pop("pinned_reason", None)
-            persisted.pop("pinned_at", None)
-            persisted.pop("upstream_incompatible_hash", None)
-
         target_path = full_path
         if not target_path and self.data:
-            for p, entry in self.data.items():
+            for candidate_path, entry in self.data.items():
                 if entry.get("relative_path") == rel_path:
-                    target_path = p
+                    target_path = candidate_path
                     break
+        if target_path:
+            async with self._file_store.transaction(os.path.realpath(target_path)):
+                return await self._async_unpin_blueprint_locked(
+                    rel_path, target_path, expected_pin, refresh_work, raise_errors=raise_errors
+                )
+        return await self._async_unpin_blueprint_locked(
+            rel_path, None, expected_pin, refresh_work, raise_errors=raise_errors
+        )
 
-        if target_path and self.data and target_path in self.data:
-            self.data[target_path].pop("pinned", None)
-            self.data[target_path].pop("pinned_reason", None)
-            self.data[target_path].pop("pinned_at", None)
-            self.data[target_path].pop("upstream_incompatible_hash", None)
+    async def _async_unpin_blueprint_locked(
+        self,
+        rel_path: str,
+        full_path: str | None,
+        expected_pin: Mapping[str, object] | None,
+        refresh_work: RefreshWorkItem | None,
+        *,
+        raise_errors: bool = False,
+    ) -> bool:
+        """Unpin a blueprint unless its pin changed since ``expected_pin``."""
+        async with self._save_lock:
+            if not self._is_current_refresh_item(refresh_work):
+                return False
+            if expected_pin is not None and any(
+                value is not None and value != expected_pin.get(field_name)
+                for field_name, value in self._current_pin_snapshot(rel_path).items()
+            ):
+                return False
+            target_path = full_path
+            if not target_path and self.data:
+                for p, entry in self.data.items():
+                    if entry.get("relative_path") == rel_path:
+                        target_path = p
+                        break
 
-        await self._async_save_persisted_metadata(force=True)
+            pin_fields = self._current_pin_snapshot(rel_path)
+
+            def _clear_pin() -> None:
+                """Publish the unpin to both metadata views."""
+                persisted = self._persisted_metadata.get(rel_path)
+                live = self.data.get(target_path) if target_path else None
+                for field_name in pin_fields:
+                    if persisted is not None:
+                        persisted.pop(field_name, None)
+                    if live is not None:
+                        live.pop(field_name, None)
+
+            async def _save_and_clear() -> None:
+                """Complete the unpin even if the caller cancels."""
+                await self._async_save_pin_locked(rel_path, dict.fromkeys(pin_fields, None))
+                _clear_pin()
+
+            try:
+                await _await_owned_save(asyncio.ensure_future(_save_and_clear()))
+            except HomeAssistantError:
+                if raise_errors:
+                    raise
+                return False
+            return True
 
     async def async_set_dismissed_warning(
         self,
         rel_path: str,
         full_path: str | None = None,
         dismissed_data: dict[str, object] | None = None,
-    ) -> None:
-        """Update or clear dismissed warning across metadata and runtime data.
+        *,
+        expected_dismissal: Mapping[str, object] | None = None,
+        expected_file_hash: str | None = None,
+        expected_cancel_generation: int | None = None,
+    ) -> object:
+        """Update or clear a dismissal, guarded by snapshot and file hash.
+
+        On the clear path, when ``expected_dismissal`` is given the stored
+        dismissal must still match it, and when ``expected_file_hash`` is
+        given the file on disk must still hash to it; otherwise the current
+        dismissal is kept and returned.
 
         Args:
             rel_path: Relative path of the blueprint.
-            full_path: Optional full filesystem path. If omitted, resolved from runtime data.
+            full_path: Optional full filesystem path. If omitted, resolved
+                from runtime data.
             dismissed_data: Dismissal data dict, or None to clear dismissal.
+            expected_dismissal: Snapshot the stored dismissal must match.
+            expected_file_hash: Raw file hash that must still match on clear.
+            expected_cancel_generation: Compatibility guard that owns this clear.
 
+        Returns:
+            The dismissal remaining in persistence, if any.
         """
-        target_path = full_path
-        if not target_path and self.data:
-            for p, entry in self.data.items():
-                if entry.get("relative_path") == rel_path:
-                    target_path = p
-                    break
+        async with self._save_lock:
+            target_path = full_path
+            if not target_path and self.data:
+                for p, entry in self.data.items():
+                    if entry.get("relative_path") == rel_path:
+                        target_path = p
+                        break
 
-        if dismissed_data is not None:
-            persisted = self._persisted_metadata.setdefault(rel_path, {})
-            persisted["dismissed_warning"] = dismissed_data
-            if target_path and self.data and target_path in self.data:
-                self.data[target_path]["dismissed_warning"] = dismissed_data
-        else:
-            if rel_path in self._persisted_metadata:
-                self._persisted_metadata[rel_path].pop("dismissed_warning", None)
-            if target_path and self.data and target_path in self.data:
-                self.data[target_path].pop("dismissed_warning", None)
+            if dismissed_data is not None:
+                persisted = self._persisted_metadata.setdefault(rel_path, {})
+                persisted["dismissed_warning"] = dismissed_data
+                if target_path and self.data and target_path in self.data:
+                    self.data[target_path]["dismissed_warning"] = dismissed_data
+            else:
+                persisted = self._persisted_metadata.get(rel_path, {})
+                runtime = self.data.get(target_path, {}) if target_path and self.data else {}
+                current = persisted.get("dismissed_warning")
+                if expected_dismissal is not None and any(
+                    value is not None and value != expected_dismissal
+                    for value in (current, runtime.get("dismissed_warning"))
+                ):
+                    return runtime.get("dismissed_warning") or current
+                if expected_file_hash is not None:
+                    revision_path = full_path or target_path
+                    if not revision_path:
+                        return runtime.get("dismissed_warning") or current
+                    try:
+                        current_hash = await self.hass.async_add_executor_job(
+                            self._file_store.hash_file_if_regular,
+                            revision_path,
+                        )
+                    except FileRevisionMismatchError:
+                        current_hash = None
+                    if current_hash != expected_file_hash:
+                        return runtime.get("dismissed_warning") or current
+                if (
+                    expected_cancel_generation is not None
+                    and expected_cancel_generation != self._guard_cancel_generation
+                ):
+                    return runtime.get("dismissed_warning") or current
+                if expected_file_hash is not None:
+                    # A scan may have replaced the runtime row during the
+                    # hash read: re-read the current row and compare its
+                    # dismissal against the expected snapshot before
+                    # clearing, so a replaced row cannot resurrect it.
+                    current_runtime = (
+                        self.data.get(target_path, {}) if target_path and self.data else {}
+                    )
+                    if expected_dismissal is not None and any(
+                        value is not None and value != expected_dismissal
+                        for value in (
+                            persisted.get("dismissed_warning"),
+                            current_runtime.get("dismissed_warning"),
+                        )
+                    ):
+                        return current_runtime.get("dismissed_warning") or current
+                    persisted.pop("dismissed_warning", None)
+                    current_runtime.pop("dismissed_warning", None)
+                    runtime.pop("dismissed_warning", None)
+                persisted.pop("dismissed_warning", None)
+                runtime.pop("dismissed_warning", None)
 
-        await self._async_save_persisted_metadata(force=True)
+            await self._async_save_metadata_locked(force=True, skip_filter=True)
+            return dismissed_data
 
     async def async_shutdown(self) -> None:
         """Shutdown the coordinator and cancel tasks."""
+        await super().async_shutdown()
+        self._guard_cancel_generation = getattr(self, "_guard_cancel_generation", 0) + 1
         self._refresh_generation += 1
         if self._background_task and not self._background_task.done():
             _LOGGER.debug("Cancelling background refresh task due to shutdown")
@@ -2661,7 +3951,228 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
     def _mark_pending_reload_state(self) -> None:
         """Expose pending reload state on affected coordinator entries."""
         for info in self.data.values():
-            info["reload_pending"] = info.get("domain") in self._pending_reload_domains
+            pending = self._pending_reloads.get(str(info.get("domain")))
+            if pending is None:
+                info["reload_pending"] = False
+            elif pending.paths is None:
+                info["reload_pending"] = True
+            else:
+                info["reload_pending"] = info.get("relative_path") in pending.paths
+
+    def _record_pending_reload_locked(
+        self, domain: str, relative_path: str | None = None, *, provisional: bool = False
+    ) -> None:
+        """Record pending reload recovery; caller must hold ``_save_lock``.
+
+        A domain-wide (``paths=None``) entry stays domain-wide when a
+        specific path is added later; the path is still remembered.
+        """
+        existing = self._pending_reloads.get(domain)
+        # Allocate from counter, not current entry (rollback-safe).
+        generation = (
+            max(
+                self._pending_reload_generations.get(domain, 0),
+                existing.generation if existing is not None else 0,
+            )
+            + 1
+        )
+        self._pending_reload_generations[domain] = generation
+        consumer_ids = dict(existing.consumer_ids) if existing is not None else {}
+        registered_ids = dict(existing.registered_consumer_ids) if existing is not None else {}
+        # Template usage comes from live entities. After a restart a broken
+        # consumer may never instantiate, so capture it before mutation.
+        if (
+            relative_path
+            and domain == FunctionalDomain.TEMPLATE
+            and (consumers := self._get_blueprint_consumers(relative_path))
+        ):
+            consumer_ids[relative_path] = consumer_ids.get(relative_path, frozenset()) | frozenset(
+                consumers
+            )
+            registered_ids[relative_path] = registered_ids.get(
+                relative_path, frozenset()
+            ) | self._registered_consumer_snapshot(consumers)
+        # Explicitly recorded paths survive widening to domain-wide scope.
+        explicit_paths = (
+            set(existing.explicit_paths | (existing.paths or frozenset())) if existing else set()
+        )
+        owners = dict(existing.provisional_paths) if existing else {}
+        if relative_path:
+            if provisional:
+                owners[relative_path] = _ReloadAttempt(
+                    generation,
+                    existing.generation if existing else None,
+                    relative_path not in explicit_paths,
+                )
+            else:
+                owners.pop(relative_path, None)
+            explicit_paths.add(relative_path)
+        paths = (
+            None
+            if not relative_path or (existing and existing.paths is None)
+            else frozenset(explicit_paths)
+        )
+        self._pending_reloads[domain] = _PendingReload(
+            paths,
+            generation,
+            frozenset(explicit_paths),
+            consumer_ids,
+            registered_ids,
+            owners,
+        )
+
+    def _discard_reload_attempt_locked(self, domain: str, relative: str, generation: int) -> bool:
+        """Roll back only the path still owned by this failed worker."""
+        pending = self._pending_reloads.get(domain)
+        if pending is None or not (owner := pending.provisional_paths.get(relative)):
+            return False
+        if owner.generation != generation:
+            return False
+        restored_generation = (
+            owner.previous_generation
+            if pending.generation == generation and owner.previous_generation is not None
+            else pending.generation
+        )
+        owners = dict(pending.provisional_paths)
+        del owners[relative]
+        paths = None if pending.paths is None else pending.paths - {relative}
+        if not owner.added_path:
+            self._pending_reloads[domain] = replace(
+                pending,
+                generation=restored_generation,
+                provisional_paths=owners,
+            )
+        elif paths == frozenset():
+            del self._pending_reloads[domain]
+        else:
+            self._pending_reloads[domain] = _PendingReload(
+                paths,
+                restored_generation,
+                pending.explicit_paths - {relative},
+                {k: v for k, v in pending.consumer_ids.items() if k != relative},
+                {k: v for k, v in pending.registered_consumer_ids.items() if k != relative},
+                owners,
+            )
+        self._mark_pending_reload_state()
+        return True
+
+    async def async_record_pending_reload(
+        self,
+        domain: str,
+        relative_path: str | None = None,
+        *,
+        raise_errors: bool = False,
+        deleting: bool | None = None,
+    ) -> None:
+        """Durably record pending reload recovery for one commit."""
+        async with self._save_lock:
+            if relative_path and deleting is not None:
+                if deleting:
+                    self._pending_deletions.add(relative_path)
+                else:
+                    self._pending_deletions.discard(relative_path)
+            self._record_pending_reload_locked(domain, relative_path)
+            self._mark_pending_reload_state()
+            await self._async_save_metadata_locked(
+                force=True, skip_filter=True, raise_errors=raise_errors
+            )
+
+    def _bump_file_revision(self, real_path: str) -> int:
+        """Advance and return the in-memory revision counter for one path."""
+        revision = self._file_revisions.get(real_path, 0) + 1
+        self._file_revisions[real_path] = revision
+        return revision
+
+    def _begin_scan_mutation(self, real_path: str) -> None:
+        """Invalidate overlapping scans even if the filesystem worker rolls back."""
+        self._scan_mutation_epochs[real_path] = self._scan_mutation_epochs.get(real_path, 0) + 1
+
+    @contextlib.asynccontextmanager
+    async def _async_inflight_registration(self, real_path: str) -> AsyncGenerator[None]:
+        """Register one in-flight path against scan publication and reload checks.
+
+        Registration is atomic under the reload dispatch lock, mirroring
+        install. Unlike ``defer_blueprint_scan_publication`` this does not
+        bump the file revision, preserving the install revision identity
+        that staged-source discard compares against.
+        """
+        async with self._reload_dispatch_lock:
+            self._inflight_counts[real_path] = self._inflight_counts.get(real_path, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._inflight_counts.get(real_path, 0) - 1
+            if remaining > 0:
+                self._inflight_counts[real_path] = remaining
+            else:
+                self._inflight_counts.pop(real_path, None)
+
+    @contextlib.asynccontextmanager
+    async def defer_blueprint_scan_publication(self, real_path: str) -> AsyncGenerator[None]:
+        """Block scan publication for one path while a repair verifies it."""
+        canonical = os.path.realpath(real_path)
+        self._bump_file_revision(canonical)
+        self._begin_scan_mutation(canonical)
+        async with self._hold_scan_publication(canonical):
+            yield
+
+    @contextlib.asynccontextmanager
+    async def _hold_scan_publication(self, canonical: str) -> AsyncGenerator[None]:
+        """Extend ownership without yielding to a scan or changing the revision."""
+        self._inflight_counts[canonical] = self._inflight_counts.get(canonical, 0) + 1
+        try:
+            yield
+        finally:
+            remaining = self._inflight_counts.get(canonical, 0) - 1
+            if remaining > 0:
+                self._inflight_counts[canonical] = remaining
+            else:
+                self._inflight_counts.pop(canonical, None)
+
+    @contextlib.asynccontextmanager
+    async def async_repair_reload_window(self, domain: str) -> AsyncGenerator[None]:
+        """Serialize repair install+publish against reload dispatch."""
+        del domain
+        async with self._reload_lock:
+            yield
+
+    async def _async_is_blueprint_pinned(self, relative_path: str) -> bool:
+        """Return whether persisted or runtime state pins one blueprint."""
+        async with self._save_lock:
+            if self._persisted_metadata.get(relative_path, {}).get("pinned"):
+                return True
+            return any(
+                entry.get("relative_path") == relative_path and entry.get("pinned")
+                for entry in self.data.values()
+            )
+
+    def _pending_reload_mutation_inflight(self, domain: str) -> bool:
+        """Return whether a full domain reload could intersect a file mutation."""
+        if not self._inflight_counts:
+            return False
+        if any(
+            (relative := get_blueprint_relative_path(self.hass, path)) is not None
+            and relative.startswith(f"{domain}/")
+            for path in self._inflight_counts
+        ):
+            return True
+        # Keep coverage for known rows whose canonical paths resolve elsewhere.
+        covered = self._pending_reload_relative_paths(domain)
+        for full_path, info in (self.data or {}).items():
+            if not isinstance(info, dict) or info.get("relative_path") not in covered:
+                continue
+            if os.path.realpath(str(full_path)) in self._inflight_counts:
+                return True
+        # Covered paths without a data row resolve directly by path.
+        try:
+            blueprints_root = self.hass.config.path(BLUEPRINTS_DATA_DIR)
+        except Exception:
+            return False
+        return any(
+            os.path.realpath(os.path.join(blueprints_root, rel_path)) in self._inflight_counts
+            for rel_path in covered
+            if isinstance(rel_path, str) and rel_path
+        )
 
     async def async_reconcile_reload_services(
         self,
@@ -2669,21 +4180,53 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
     ) -> set[str]:
         """Reload domains while durably retaining failures for later retry."""
         async with self._reload_lock:
-            targets = (
+            requested = (
                 set(ALLOWED_RELOAD_DOMAINS)
                 if domains is None
                 else {domain for domain in domains if domain in ALLOWED_RELOAD_DOMAINS}
             )
+            targets = requested | {
+                domain for domain in self._pending_reloads if domain in requested
+            }
             if not targets:
                 return set()
 
-            self._pending_reload_domains.update(targets)
-            self._mark_pending_reload_state()
-            await self._async_save_metadata(force=True)
+            try:
+                async with self._save_lock:
+                    for domain in targets:
+                        if domain not in self._pending_reloads:
+                            self._record_pending_reload_locked(domain)
+                    self._mark_pending_reload_state()
+                    await self._async_save_metadata_locked(
+                        force=True, skip_filter=True, raise_errors=True
+                    )
+            except Exception:
+                _LOGGER.exception(
+                    "Pending reload record could not be saved; skipping reload dispatch"
+                )
+                return set(targets)
+            generations = {
+                domain: self._pending_reloads[domain].generation
+                for domain in targets
+                if domain in self._pending_reloads
+            }
 
             unreloaded: set[str] = set()
+            retired: dict[str, _PendingReload] = {}
             for domain in sorted(targets):
+                if self._pending_reload_mutation_inflight(domain):
+                    # Pre-worker intent: reloading now would retire the
+                    # request before the committed file is final; retain.
+                    unreloaded.add(domain)
+                    _LOGGER.debug(
+                        "%s reload retained while a blueprint mutation is in flight",
+                        domain,
+                    )
+                    continue
                 try:
+                    if await self._async_pending_reload_has_claims(domain):
+                        unreloaded.add(domain)
+                        continue
                     reloaded = await self.async_reload_services([domain])
                 except Exception:
                     unreloaded.add(domain)
@@ -2693,23 +4236,559 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         domain,
                     )
                 else:
-                    if domain in reloaded:
-                        self._pending_reload_domains.discard(domain)
+                    current = self._pending_reloads.get(domain)
+                    if (
+                        domain in reloaded
+                        and current is not None
+                        and current.generation == generations.get(domain)
+                        and not self._pending_reload_mutation_inflight(domain)
+                    ):
+                        # Retirement becomes visible only after the confirming
+                        # save below; newer requests keep their own entry.
+                        retired[domain] = current
                     else:
                         unreloaded.add(domain)
                         _LOGGER.debug(
-                            "%s.reload is unavailable; the reload remains pending",
+                            "%s.reload is unavailable or superseded; the reload remains pending",
                             domain,
                         )
 
-            self._mark_pending_reload_state()
-            await self._async_save_metadata(force=True)
+            async with self._save_lock:
+                # Keep live records during the confirming save; the payload
+                # excludes them instead, so lock-free readers never observe
+                # an unconfirmed retirement.
+                candidates: dict[str, _PendingReload] = {}
+                for domain, pending in retired.items():
+                    if self._pending_reloads.get(domain) is pending:
+                        candidates[domain] = pending
+                    elif domain in self._pending_reloads:
+                        # Replacement landed after capture: still unreloaded.
+                        unreloaded.add(domain)
+                save_task: asyncio.Future[None] = asyncio.ensure_future(
+                    self._async_save_metadata_locked(
+                        force=True,
+                        skip_filter=True,
+                        raise_errors=bool(candidates),
+                        excluded_pending_domains=frozenset(candidates),
+                    )
+                )
+                try:
+                    await _await_owned_save(save_task)
+                except BaseException as err:
+                    # Settle first: confirmed retires, otherwise the live
+                    # records stay untouched and retryable.
+                    confirmed = (
+                        save_task.done()
+                        and not save_task.cancelled()
+                        and save_task.exception() is None
+                    )
+                    if confirmed:
+                        for domain, pending in candidates.items():
+                            if self._pending_reloads.get(domain) is pending:
+                                self._pending_reloads.pop(domain, None)
+                            else:
+                                unreloaded.add(domain)
+                        self._mark_pending_reload_state()
+                    else:
+                        unreloaded.update(candidates)
+                    if isinstance(err, asyncio.CancelledError):
+                        raise
+                    _LOGGER.exception(
+                        "Pending reload retirement could not be saved; retaining domains"
+                    )
+                else:
+                    for domain, pending in candidates.items():
+                        if self._pending_reloads.get(domain) is pending:
+                            self._pending_reloads.pop(domain, None)
+                        else:
+                            unreloaded.add(domain)
+                    self._mark_pending_reload_state()
             return unreloaded
 
     async def _async_retry_pending_reloads(self) -> None:
         """Retry reloads left pending by an earlier committed operation."""
-        if self._pending_reload_domains:
-            await self.async_reconcile_reload_services(set(self._pending_reload_domains))
+        domains = set(self._pending_reloads)
+        for domain in tuple(domains):
+            if self._pending_reload_mutation_inflight(domain):
+                domains.discard(domain)
+                continue
+            try:
+                claimed = await self._async_pending_reload_claims(domain)
+            except OSError:
+                domains.discard(domain)
+                continue
+            for path in claimed:
+                canonical = os.path.realpath(path)
+                async with (
+                    self._file_store.transaction(canonical),
+                    self._reload_dispatch_lock,
+                    self._hold_scan_publication(canonical),
+                ):
+                    self._begin_scan_mutation(canonical)
+                    recovery = asyncio.ensure_future(
+                        self.hass.async_add_executor_job(
+                            BlueprintFileStore.recover_orphaned_claims, [path]
+                        )
+                    )
+                    await _await_owned_save(recovery)
+        if domains:
+            await self.async_reconcile_reload_services(domains)
+
+    async def _async_pending_reload_claims(self, domain: str) -> set[str]:
+        """Locate covered paths with recovery work before taking path locks."""
+        paths: list[str] = []
+        for relative_path in self._pending_reload_relative_paths(domain):
+            path = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative_path)
+            if isinstance(path, str) and self._is_safe_path(path):
+                paths.append(path)
+        if not paths:
+            return set()
+        claims = await self.hass.async_add_executor_job(
+            self._file_store.find_orphaned_claims, paths
+        )
+        return set(claims)
+
+    async def _async_pending_reload_has_claims(self, domain: str) -> bool:
+        """Keep reload recovery pending until retained file claims are settled."""
+        if any(
+            self._staged_sources.get(relative, {}).get("restore_pending") is True
+            for relative in self._pending_reload_relative_paths(domain)
+        ):
+            return True
+        try:
+            return bool(await self._async_pending_reload_claims(domain))
+        except OSError:
+            return True
+
+    async def _async_reload_dispatch_ready(
+        self, domain: str, expected_generation: int | None
+    ) -> bool:
+        """Check claim and reload ownership while holding the dispatch lock."""
+        if self._pending_reload_mutation_inflight(
+            domain
+        ) or await self._async_pending_reload_has_claims(domain):
+            return False
+        pending = self._pending_reloads.get(domain)
+        return (
+            pending.generation if pending is not None else None
+        ) == expected_generation and not self._pending_reload_mutation_inflight(domain)
+
+    def _pending_reload_relative_paths(self, domain: str) -> set[str]:
+        """Return blueprint paths covered by the pending reload for a domain."""
+        pending = self._pending_reloads.get(domain)
+        if pending is None:
+            return set()
+        # Wide requests still check explicitly recorded paths in addition
+        # to whatever current domain rows exist.
+        relative_paths: set[str] = set(pending.paths or ()) | set(pending.explicit_paths)
+        if pending.paths is None:
+            for info in (self.data or {}).values():
+                if info.get("domain") != domain:
+                    continue
+                relative_path = info.get("relative_path")
+                if isinstance(relative_path, str) and relative_path:
+                    relative_paths.add(relative_path)
+            # Filter-hidden rows are absent from ``data`` but covered by
+            # a domain-wide reload: include durable baseline paths.
+            baseline = self._load_baseline_metadata or self._persisted_metadata or {}
+            for relative_path in baseline:
+                if isinstance(relative_path, str) and relative_path.startswith(f"{domain}/"):
+                    relative_paths.add(relative_path)
+        return relative_paths
+
+    def _snapshot_blueprint_consumers(
+        self, relative_paths: Iterable[str]
+    ) -> dict[str, tuple[str, ...] | None]:
+        """Snapshot known consumer ids per path before a reload dispatch."""
+        snapshot: dict[str, tuple[str, ...] | None] = {}
+        for relative_path in relative_paths:
+            consumers = self._get_blueprint_consumers(relative_path)
+            snapshot[relative_path] = tuple(consumers) if consumers is not None else None
+        return snapshot
+
+    async def _has_unavailable_reload_consumers(
+        self,
+        domain: str,
+        previously_known: Mapping[str, Iterable[str] | None] | None = None,
+    ) -> bool:
+        """Return whether a pending blueprint consumer is unavailable/unconfirmed."""
+        pending = self._pending_reloads.get(domain)
+        if pending is None:
+            return False
+        for relative_path in self._pending_reload_relative_paths(domain):
+            known_snapshot = (previously_known or {}).get(relative_path)
+            stored = pending.consumer_ids.get(relative_path)
+            if known_snapshot is None:
+                # Fall back to stored baseline on unknown snapshot.
+                known = stored
+            else:
+                # Union the stored baseline; an empty snapshot never clears it.
+                known = frozenset(known_snapshot) | frozenset(stored or ())
+            if await self._has_unavailable_consumers_for_path(
+                relative_path,
+                previously_known_consumers=known,
+            ):
+                return True
+        return False
+
+    def _path_absent_without_unresolved_claim(self, deleted_path: str) -> bool:
+        """Executor probe: absent with no orphaned claim awaiting restoration."""
+        if not self._file_store.path_is_absent(deleted_path):
+            return False
+        try:
+            return not self._file_store._find_orphaned_claims(deleted_path)
+        except OSError:
+            return False
+
+    async def _has_unavailable_consumers_for_path(
+        self,
+        relative_path: str,
+        *,
+        previously_known_consumers: Iterable[str] | None = None,
+    ) -> bool:
+        """Return whether any known consumer of one blueprint is unavailable.
+
+        An unknown consumer lookup (None) counts as unavailable so pending
+        recovery is never cleared on an unconfirmed search. A blueprint
+        whose file is gone with no unresolved claim is exempt: its
+        consumers are expected to be unavailable after the deletion reload.
+        A consumer known before
+        the reload that vanished from the lookup while the file remains
+        (for example a template consumer that failed to instantiate)
+        also counts as unavailable. Filesystem probes run in the
+        executor; consumer/state lookups stay on the event loop.
+        """
+        try:
+            deleted_path = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative_path)
+        except Exception:
+            deleted_path = None
+        normalized_relative = relative_path.replace("\\", "/").strip("/")
+        normalized_deleted = (
+            deleted_path.replace("\\", "/") if isinstance(deleted_path, str) else ""
+        )
+        if (
+            isinstance(deleted_path, str)
+            and normalized_deleted
+            and normalized_relative
+            and (
+                normalized_deleted == normalized_relative
+                or normalized_deleted.endswith(f"/{normalized_relative}")
+            )
+            and os.path.realpath(deleted_path) not in self._inflight_counts
+            and await self.hass.async_add_executor_job(
+                self._file_store.path_is_absent, deleted_path
+            )
+        ):
+            # Absent: exempt only with no unresolved claim; a claim
+            # keeps recovery pending regardless of the consumer lookup.
+            return not await self.hass.async_add_executor_job(
+                self._path_absent_without_unresolved_claim, deleted_path
+            )
+        consumers = self._get_blueprint_consumers(relative_path)
+        if consumers is None:
+            return True
+        if previously_known_consumers and (set(previously_known_consumers) - set(consumers)):
+            # Missing known consumer keeps recovery pending.
+            return True
+        for entity_id in consumers:
+            state = self.hass.states.get(entity_id)
+            # No state yet counts as unavailable.
+            if state is None or state.state == STATE_UNAVAILABLE:
+                return True
+        return False
+
+    def _registered_consumer_snapshot(self, ids: Iterable[str]) -> frozenset[str]:
+        """Return ids that have an entity registry entry right now."""
+        try:
+            registry = er.async_get(self.hass)
+        except Exception:
+            return frozenset()
+        found: set[str] = set()
+        for consumer_id in ids:
+            try:
+                if registry.async_get(consumer_id) is not None:
+                    found.add(consumer_id)
+            except Exception:
+                continue
+        return frozenset(found)
+
+    async def _async_merge_reload_consumer_baseline(
+        self,
+        domain: str,
+        previously_known: Mapping[str, Iterable[str] | None],
+    ) -> dict[str, Iterable[str] | None]:
+        """Union a consumer snapshot into the durable baseline; never shrink it.
+
+        Raises HomeAssistantError when the merged baseline cannot be
+        confirmed persisted, so callers must not dispatch the reload.
+        """
+        pending = self._pending_reloads.get(domain)
+        if pending is None:
+            return dict(previously_known)
+        merged: dict[str, frozenset[str]] = dict(pending.consumer_ids)
+        merged_registered: dict[str, frozenset[str]] = dict(pending.registered_consumer_ids)
+        effective: dict[str, Iterable[str] | None] = {}
+        changed = False
+        for rel_path, ids in previously_known.items():
+            stored = pending.consumer_ids.get(rel_path, frozenset())
+            if ids is None:
+                effective[rel_path] = stored or None
+                continue
+            union = stored | frozenset(ids)
+            effective[rel_path] = union
+            if union != stored:
+                merged[rel_path] = union
+                changed = True
+            registered_union = merged_registered.get(rel_path, frozenset()) | (
+                self._registered_consumer_snapshot(ids) & union
+            )
+            if registered_union != merged_registered.get(rel_path, frozenset()):
+                merged_registered[rel_path] = registered_union
+                changed = True
+        for rel_path, ids in pending.consumer_ids.items():
+            effective.setdefault(rel_path, ids)
+        # An earlier unconfirmed merge must be retried against the last
+        # confirmed payload, not suppressed by the in-memory baseline.
+        confirmed_consumers: dict[str, frozenset[str]] = {}
+        durable = self._durable_payload
+        details = (
+            durable.get(STORAGE_KEY_PENDING_RELOAD_DETAILS) if isinstance(durable, dict) else None
+        )
+        domain_details = details.get(domain) if isinstance(details, dict) else None
+        consumers_map = (
+            domain_details.get("consumers") if isinstance(domain_details, dict) else None
+        )
+        if isinstance(consumers_map, dict):
+            for confirmed_rel, confirmed_ids in consumers_map.items():
+                if isinstance(confirmed_ids, (list, tuple, set, frozenset)):
+                    confirmed_consumers[str(confirmed_rel)] = frozenset(
+                        str(item) for item in confirmed_ids
+                    )
+        confirmed_registered: dict[str, frozenset[str]] = {}
+        registered_map = (
+            domain_details.get("registered_consumers") if isinstance(domain_details, dict) else None
+        )
+        if isinstance(registered_map, dict):
+            for confirmed_rel, confirmed_ids in registered_map.items():
+                if isinstance(confirmed_ids, (list, tuple, set, frozenset)):
+                    confirmed_registered[str(confirmed_rel)] = frozenset(
+                        str(item) for item in confirmed_ids
+                    )
+        unconfirmed = (
+            any(
+                merged.get(rel_path, frozenset()) != ids
+                for rel_path, ids in confirmed_consumers.items()
+            )
+            or any(
+                ids != confirmed_consumers.get(rel_path, frozenset())
+                for rel_path, ids in merged.items()
+                if ids
+            )
+            or any(
+                merged_registered.get(rel_path, frozenset()) != ids
+                for rel_path, ids in confirmed_registered.items()
+            )
+            or any(
+                ids != confirmed_registered.get(rel_path, frozenset())
+                for rel_path, ids in merged_registered.items()
+                if ids
+            )
+        )
+        if changed or unconfirmed:
+            async with self._save_lock:
+                current = self._pending_reloads.get(domain)
+                if current is not None:
+                    latest: dict[str, frozenset[str]] = dict(current.consumer_ids)
+                    for rel_path, ids in merged.items():
+                        latest[rel_path] = latest.get(rel_path, frozenset()) | ids
+                    latest_registered: dict[str, frozenset[str]] = dict(
+                        current.registered_consumer_ids
+                    )
+                    for rel_path, ids in merged_registered.items():
+                        latest_registered[rel_path] = (
+                            latest_registered.get(rel_path, frozenset()) | ids
+                        ) & latest.get(rel_path, frozenset())
+                    self._pending_reloads[domain] = replace(
+                        current, consumer_ids=latest, registered_consumer_ids=latest_registered
+                    )
+                    await self._async_save_metadata_locked(
+                        force=True, skip_filter=True, raise_errors=True
+                    )
+        return effective
+
+    async def _async_prune_confirmed_removed_consumers(self, domain: str) -> bool:
+        """Retire baseline ids whose entities were confirmed removed or reassigned.
+
+        A baseline id missing from a successful lookup is pruned only when
+        it was registry-backed at baseline time and the registry now has
+        no entry for it, distinguishing intentional removal from a
+        consumer that failed to instantiate. Unregistered YAML consumers
+        never had entries, so registry absence cannot confirm their
+        removal and recovery stays pending for them.
+        A loaded automation or script that now runs inline no longer needs the blueprint.
+        Raises HomeAssistantError when the pruned baseline cannot be saved.
+        """
+        pending = self._pending_reloads.get(domain)
+        if pending is None:
+            return False
+        try:
+            registry = er.async_get(self.hass)
+        except Exception:
+            return False
+        removed_by_path: dict[str, set[str]] = {}
+        association_lookup = {
+            FunctionalDomain.AUTOMATION: blueprint_in_automation,
+            FunctionalDomain.SCRIPT: blueprint_in_script,
+            FunctionalDomain.TEMPLATE: blueprint_in_template,
+        }.get(normalize_domain(domain))
+        # Both Core components are stored under their domain (HassKey is a str).
+        component = (
+            self.hass.data.get(domain)
+            if domain in (FunctionalDomain.AUTOMATION, FunctionalDomain.SCRIPT)
+            else None
+        )
+        for rel_path in self._pending_reload_relative_paths(domain):
+            baseline = pending.consumer_ids.get(rel_path)
+            if not baseline:
+                continue
+            consumers = self._get_blueprint_consumers(rel_path)
+            if consumers is None:
+                continue
+            removed = set()
+            registered = pending.registered_consumer_ids.get(rel_path, frozenset())
+            for consumer_id in baseline - set(consumers):
+                state = self.hass.states.get(consumer_id)
+                if state is not None and association_lookup is not None:
+                    try:
+                        association = association_lookup(self.hass, consumer_id)
+                        if association and association != rel_path.removeprefix(f"{domain}/"):
+                            removed.add(consumer_id)
+                        elif (
+                            association is None
+                            and state.state != STATE_UNAVAILABLE
+                            and isinstance(component, EntityComponent)
+                            and component.get_entity(consumer_id) is not None
+                        ):
+                            # Core returns None for both inline and missing entities.
+                            removed.add(consumer_id)
+                    except Exception:
+                        continue
+                    continue
+                if consumer_id not in registered:
+                    continue
+                try:
+                    entry = registry.async_get(consumer_id)
+                except Exception:
+                    continue
+                # Disabled entities never appear in usage or states; treat
+                # them like removed (re-enabling re-snapshots them later).
+                if state is None and (entry is None or bool(getattr(entry, "disabled", False))):
+                    removed.add(consumer_id)
+            if removed:
+                removed_by_path[rel_path] = removed
+        if not removed_by_path:
+            return False
+        async with self._save_lock:
+            current = self._pending_reloads.get(domain)
+            if current is not pending:
+                return False
+            latest = dict(pending.consumer_ids)
+            latest_registered = dict(pending.registered_consumer_ids)
+            for rel_path, removed in removed_by_path.items():
+                if rel_path in latest:
+                    latest[rel_path] = latest[rel_path] - removed
+                if rel_path in latest_registered:
+                    latest_registered[rel_path] = latest_registered[rel_path] - removed
+            candidate = replace(
+                pending, consumer_ids=latest, registered_consumer_ids=latest_registered
+            )
+
+            async def _save_pruned_baseline() -> None:
+                """Publish the pruned baseline only after the write is confirmed."""
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    pending_reload_overrides={domain: candidate},
+                )
+                self._pending_reloads[domain] = candidate
+
+            await _await_owned_save(asyncio.ensure_future(_save_pruned_baseline()))
+        return True
+
+    async def _async_reload_with_confirmation(
+        self,
+        domain: str,
+        event_type: str,
+        previously_known: Mapping[str, Iterable[str] | None] | None = None,
+    ) -> bool:
+        """Return whether Core confirmed a full reload for this call."""
+        pending = self._pending_reloads.get(domain)
+        expected_generation = pending.generation if pending is not None else None
+        if previously_known is None:
+            previously_known = self._snapshot_blueprint_consumers(
+                self._pending_reload_relative_paths(domain)
+            )
+        try:
+            previously_known = await self._async_merge_reload_consumer_baseline(
+                domain, previously_known
+            )
+        except HomeAssistantError:
+            # Baseline unconfirmed: keep pending, skip dispatch this attempt.
+            _LOGGER.warning(
+                "%s reload consumer baseline could not be saved; keeping recovery pending",
+                domain,
+            )
+            return False
+        for _attempt in range(2):
+            context = Context()
+            confirmed = False
+
+            @callback
+            def _configuration_reloaded(event: Event, call_context: Context = context) -> None:
+                """Confirm completion for the dispatched full reload."""
+                nonlocal confirmed
+                targeted = isinstance(event.data, Mapping) and bool(event.data.get(CONF_ID))
+                if targeted:
+                    return
+                event_context = event.context
+                # Core emits the service call context, and automation
+                # targeted reloads emit the same event without target data.
+                if event_context.id != call_context.id:
+                    return
+                confirmed = True
+
+            unsubscribe = self.hass.bus.async_listen(event_type, _configuration_reloaded)
+            try:
+                async with self._reload_dispatch_lock:
+                    if not await self._async_reload_dispatch_ready(domain, expected_generation):
+                        return False
+                    await self.hass.services.async_call(
+                        domain, "reload", blocking=True, context=context
+                    )
+            finally:
+                unsubscribe()
+            if confirmed:
+                try:
+                    pruned = await self._async_prune_confirmed_removed_consumers(domain)
+                except HomeAssistantError:
+                    _LOGGER.warning(
+                        "%s reload consumer baseline prune could not be saved; "
+                        "keeping recovery pending",
+                        domain,
+                    )
+                    return False
+                if await self._has_unavailable_reload_consumers(
+                    domain, None if pruned else previously_known
+                ):
+                    _LOGGER.warning(
+                        "%s.reload completed but a pending blueprint consumer is "
+                        "unavailable; keeping reload recovery pending",
+                        domain,
+                    )
+                    return False
+                return True
+        return False
 
     @staticmethod
     def _has_meaningful_metadata(entry: dict[str, object]) -> bool:
@@ -2895,6 +4974,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         *,
         skip_blueprint_metadata: bool = False,
         available_template_paths: set[str] | None = None,
+        _root_variable_names: tuple[str, ...] = (),
+        _root_trigger_variable_names: tuple[str, ...] = (),
+        _action_names: frozenset[str] = frozenset(),
     ) -> tuple[str, str] | None:
         """Validate one value and recursively inspect nested YAML structures.
 
@@ -2908,6 +4990,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             A tuple of (path, error_message) if invalid, or None if valid.
 
         """
+        if not path and isinstance(value, Mapping):
+
+            def _variable_keys(block: object) -> tuple[str, ...]:
+                """Return concrete mapping keys of a top-level variables block."""
+                if not isinstance(block, Mapping):
+                    return ()
+                return tuple(key for key in block if isinstance(key, str))
+
+            _root_variable_names = _variable_keys(value.get(CONF_VARIABLES))
+            _root_trigger_variable_names = _variable_keys(value.get(CONF_TRIGGER_VARIABLES))
         if isinstance(value, str):
             if not is_template_string(value):
                 return None
@@ -2922,8 +5014,49 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 if env is None or not isinstance(env, TemplateEnvironment):
                     env = TemplateEnvironment(self.hass)
                 ast = env.parse(value)
+                # Definite blueprint bindings are field-specific: run-time
+                # top-level ``variables:`` keys are bound in action and
+                # condition fields, only ``trigger_variables:`` keys are
+                # bound at trigger attach, and each ``variables:`` entry
+                # sees preceding entries only. Merely possible bindings
+                # (for example ``!input`` mappings) never suppress a
+                # finding, because the receiver may still be unbound.
+                root_segment = path.split(".", 1)[0].split("[", 1)[0] if path else ""
+
+                def _preceding_names(order: tuple[str, ...]) -> frozenset[str]:
+                    """Return names defined before this variables entry."""
+                    rest = path[len(root_segment) :]
+                    if rest.startswith("."):
+                        segment = rest[1:].split(".", 1)[0].split("[", 1)[0]
+                    elif rest.startswith("["):
+                        segment = rest[1:].split("]", 1)[0].strip("'\"")
+                    else:
+                        return frozenset()
+                    if segment not in order:
+                        return frozenset()
+                    return frozenset(order[: order.index(segment)])
+
+                if root_segment in TRIGGER_PATH_SEGMENTS:
+                    definite_names: frozenset[str] = frozenset(_root_trigger_variable_names)
+                elif root_segment == CONF_VARIABLES:
+                    definite_names = frozenset(_root_trigger_variable_names) | _preceding_names(
+                        _root_variable_names
+                    )
+                elif root_segment == CONF_TRIGGER_VARIABLES:
+                    definite_names = _preceding_names(_root_trigger_variable_names)
+                elif (
+                    root_segment in ACTION_PATH_SEGMENTS or root_segment in CONDITION_PATH_SEGMENTS
+                ):
+                    definite_names = frozenset(_root_trigger_variable_names) | frozenset(
+                        _root_variable_names
+                    )
+                else:
+                    definite_names = frozenset()
                 if ast_errors := check_ha_template_ast_compatibility(
-                    ast, env, available_paths=available_template_paths
+                    ast,
+                    env,
+                    available_paths=available_template_paths,
+                    definite_variable_names=(definite_names | _action_names) or None,
                 ):
                     return path, "; ".join(ast_errors)
             except TemplateError as err:
@@ -2939,28 +5072,69 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             return None
 
         if isinstance(value, Mapping):
+            initializer = path.endswith(".variables") and _ACTION_SEQUENCE_PATH.fullmatch(
+                re.sub(r"\[\d+\]$", "", path.removesuffix(".variables"))
+            )
+            segments = [part.partition("[")[0] for part in path.split(".")]
+            action_context = segments[0] in (ACTION_PATH_SEGMENTS | TRIGGER_PATH_SEGMENTS) and not (
+                PAYLOAD_ANCESTOR_KEYS.intersection(segments)
+            )
             for key, child in value.items():
                 if skip_blueprint_metadata and key == "blueprint":
+                    continue
+                if action_context and key in LITERAL_ACTION_FIELDS:
                     continue
                 child_path = build_template_path(path, key)
                 if isinstance(key, str) and (
                     template_error := self._validate_template_value(
-                        key, child_path, available_template_paths=available_template_paths
+                        key,
+                        child_path,
+                        available_template_paths=available_template_paths,
+                        _root_variable_names=_root_variable_names,
+                        _root_trigger_variable_names=_root_trigger_variable_names,
+                        _action_names=_action_names,
                     )
                 ):
                     return template_error
                 if template_error := self._validate_template_value(
-                    child, child_path, available_template_paths=available_template_paths
+                    child,
+                    child_path,
+                    available_template_paths=available_template_paths,
+                    _root_variable_names=_root_variable_names,
+                    _root_trigger_variable_names=_root_trigger_variable_names,
+                    _action_names=_action_names,
                 ):
                     return template_error
+                if initializer and isinstance(key, str) and key in TEMPLATE_MATH_NAMES:
+                    _action_names = _action_names | {key}
             return None
 
         if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+            # Only executable lists run sequentially. A payload list or a
+            # conditional branch cannot grant names to later sibling actions.
+            sequential = _ACTION_SEQUENCE_PATH.fullmatch(path)
             for index, child in enumerate(value):
                 if template_error := self._validate_template_value(
-                    child, f"{path}[{index}]", available_template_paths=available_template_paths
+                    child,
+                    f"{path}[{index}]",
+                    available_template_paths=available_template_paths,
+                    _root_variable_names=_root_variable_names,
+                    _root_trigger_variable_names=_root_trigger_variable_names,
+                    _action_names=_action_names,
                 ):
                     return template_error
+                if (
+                    sequential
+                    and isinstance(child, Mapping)
+                    and child.get("enabled", True) is True
+                    and child.get("continue_on_error", False) is False
+                    and isinstance(variables := child.get(CONF_VARIABLES), Mapping)
+                ):
+                    _action_names = _action_names.union(
+                        key
+                        for key in variables
+                        if isinstance(key, str) and key in TEMPLATE_MATH_NAMES
+                    )
 
         return None
 
@@ -3028,24 +5202,57 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         reloaded: set[str] = set()
         for domain in targets:
-            if self.hass.services.has_service(domain, "reload"):
-                await self.hass.services.async_call(domain, "reload")
-                reloaded.add(domain)
+            if not self.hass.services.has_service(domain, "reload"):
+                continue
+            if domain == FunctionalDomain.TEMPLATE:
+                event_type = "event_template_reloaded"
+            elif domain == FunctionalDomain.AUTOMATION:
+                event_type = "automation_reloaded"
+            else:
+                event_type = ""
+            if event_type:
+                if await self._async_reload_with_confirmation(domain, event_type):
+                    reloaded.add(domain)
+            else:
+                pending = self._pending_reloads.get(domain)
+                expected_generation = pending.generation if pending is not None else None
+                previously_known = self._snapshot_blueprint_consumers(
+                    self._pending_reload_relative_paths(domain)
+                )
+                try:
+                    previously_known = await self._async_merge_reload_consumer_baseline(
+                        domain, previously_known
+                    )
+                except HomeAssistantError:
+                    _LOGGER.warning(
+                        "%s reload consumer baseline could not be saved; keeping recovery pending",
+                        domain,
+                    )
+                    continue
+                async with self._reload_dispatch_lock:
+                    if not await self._async_reload_dispatch_ready(domain, expected_generation):
+                        continue
+                    await self.hass.services.async_call(domain, "reload", blocking=True)
+                try:
+                    pruned = await self._async_prune_confirmed_removed_consumers(domain)
+                except HomeAssistantError:
+                    _LOGGER.warning(
+                        "%s reload consumer baseline prune could not be saved; "
+                        "keeping recovery pending",
+                        domain,
+                    )
+                    continue
+                if await self._has_unavailable_reload_consumers(
+                    domain, None if pruned else previously_known
+                ):
+                    _LOGGER.warning(
+                        "%s.reload completed but a pending blueprint consumer is "
+                        "unavailable; keeping reload recovery pending",
+                        domain,
+                    )
+                else:
+                    reloaded.add(domain)
         return reloaded
-
-    async def async_fetch_import_data(self, url: str) -> tuple[str, str, str, str, httpx.Response]:
-        """Fetch blueprint content, canonical url, and validate basic metadata."""
-        return await self._async_fetch_import_data(url)
-
-    async def async_detect_risks_for_update(
-        self,
-        path: str,
-        info: Mapping[str, object],
-        remote_content: str,
-        session: httpx.AsyncClient | None = None,
-    ) -> list[StructuredRisk]:
-        """Detect potential breaking changes for a blueprint update."""
-        return await self._detect_risks_for_update(path, info, remote_content, session=session)
 
     @staticmethod
     def _gist_filename_from_url(url: str, files: Mapping[str, object]) -> str | None:
@@ -3395,48 +5602,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         )
         self.async_set_updated_data(self.data)
 
-    @staticmethod
-    def _get_backup_path(file_path: str, version: int | str) -> str:
-        """Construct the path to a specific backup file version."""
-        return BlueprintFileStore.backup_path(file_path, version)
-
-    @staticmethod
-    def _count_backups_sync(file_path: str, max_bak: int) -> int:
-        """Count the number of existing backup files for a given blueprint path."""
-        return BlueprintFileStore.count_backups(file_path, max_bak)
-
-    @staticmethod
-    def _check_backup_exists_sync(file_path: str, version: int) -> bool:
-        """Check if a specific backup file exists."""
-        bak_path = BlueprintUpdateCoordinator._get_backup_path(file_path, version)
-        return os.path.isfile(bak_path)
-
-    async def async_check_backup_exists(self, path: str, version: int) -> bool:
-        """Check if a specific backup version exists on disk.
-
-        Runs the check in the executor to avoid blocking the event loop.
-        """
-        max_backups = get_max_backups(self.config_entry)
-        if version < 1 or version > max_backups:
-            return False
-        real_path = os.path.realpath(path)
-        if not self._is_safe_path(real_path):
-            return False
-        return await self.hass.async_add_executor_job(
-            BlueprintUpdateCoordinator._check_backup_exists_sync, real_path, version
-        )
-
-    @staticmethod
-    def _rotate_backups(file_path: str, max_bak: int) -> None:
-        """Create a verified backup and rotate numbered backup files.
-
-        Args:
-            file_path: Path to the active file to rotate.
-            max_bak: Maximum number of backups to keep.
-
-        """
-        BlueprintFileStore.rotate_backups(file_path, max_bak)
-
     async def async_install_blueprint(
         self,
         path: str,
@@ -3450,7 +5615,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         source_url: str | None = None,
         file_precondition: FileRevisionPrecondition | None = None,
         refresh_work: RefreshWorkItem | None = None,
-    ) -> None:
+        defer_finalization: bool = False,
+        prefer_source_url: bool = False,
+        install_progress: BlueprintInstallProgress | None = None,
+    ) -> str | None:
         """Serialize and install a blueprint as one per-path transaction."""
         current = self.data.get(path)
         if file_precondition is None and current:
@@ -3459,22 +5627,73 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 file_precondition = FileRevisionPrecondition.existing(current_file_hash)
         real_path = os.path.realpath(path)
         async with self._file_store.transaction(real_path):
-            if not self._is_current_refresh_item(refresh_work):
-                raise BlueprintRefreshObsoleteError(
-                    "Blueprint refresh became obsolete before installation"
+            async with self._reload_dispatch_lock:
+                if not self._is_current_refresh_item(refresh_work):
+                    raise BlueprintRefreshObsoleteError(
+                        "Blueprint refresh became obsolete before installation"
+                    )
+                # Register atomically with respect to the final reload check.
+                self._inflight_counts[real_path] = self._inflight_counts.get(real_path, 0) + 1
+            try:
+                domain = await self._async_install_blueprint_locked(
+                    path,
+                    remote_content,
+                    reload_services=reload_services,
+                    backup=backup,
+                    remote_hash=remote_hash,
+                    etag=etag,
+                    last_modified=last_modified,
+                    is_auto_update=is_auto_update,
+                    source_url=source_url,
+                    file_precondition=file_precondition,
+                    defer_finalization=defer_finalization,
+                    prefer_source_url=prefer_source_url,
+                    install_progress=install_progress,
                 )
-            await self._async_install_blueprint_locked(
-                path,
-                remote_content,
-                reload_services=reload_services,
-                backup=backup,
-                remote_hash=remote_hash,
-                etag=etag,
-                last_modified=last_modified,
-                is_auto_update=is_auto_update,
-                source_url=source_url,
-                file_precondition=file_precondition,
+            finally:
+                remaining = self._inflight_counts.get(real_path, 0) - 1
+                if remaining > 0:
+                    self._inflight_counts[real_path] = remaining
+                else:
+                    self._inflight_counts.pop(real_path, None)
+        if reload_services and not defer_finalization and domain:
+            # Reload outside transaction; shielded.
+            reload_task = self.hass.async_create_background_task(
+                self.async_reconcile_reload_services([domain]),
+                name=f"{DOMAIN}_install_reload",
             )
+            await asyncio.shield(reload_task)
+        return domain
+
+    def _build_staged_source_entry(
+        self,
+        prepared: PreparedBlueprintInstall,
+        etag: str | None,
+        last_modified: str | None,
+        *,
+        finalize_on_match: bool = False,
+        unverified: bool = False,
+    ) -> dict[str, object]:
+        """Build the persisted intent marker for an install attempt.
+
+        ``finalize_on_match`` lets recovery promote the intent if the on-disk
+        revision is confirmed after the install owner is gone. During a repair,
+        its publication window keeps the in-flight path out of reconciliation.
+        """
+        entry: dict[str, object] = {
+            "local_file_hash": hashlib.sha256(prepared.content.encode("utf-8")).hexdigest()
+        }
+        if prepared.source_url:
+            entry["source_url"] = prepared.source_url
+        if etag is not None:
+            entry["etag"] = etag
+        if last_modified is not None:
+            entry["last_modified"] = last_modified
+        if finalize_on_match:
+            entry["finalize_on_match"] = True
+        if unverified:
+            entry["unverified"] = True
+        return entry
 
     async def _async_install_blueprint_locked(
         self,
@@ -3488,43 +5707,145 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         is_auto_update: bool = False,
         source_url: str | None = None,
         file_precondition: FileRevisionPrecondition | None = None,
-    ) -> None:
+        defer_finalization: bool = False,
+        prefer_source_url: bool = False,
+        install_progress: BlueprintInstallProgress | None = None,
+    ) -> str | None:
         """Install a blueprint while its canonical path lock is held.
 
-        This method validates the blueprint path, creates a backup if requested,
-        writes the new content, and optionally reloads the associated services.
-        It also performs domain validation, logging a warning if the declared
-        domain in the YAML does not match the functional domain derived from
-        the directory structure. If YAML parsing fails during this validation,
-        a warning is logged but the installation continues using the functional
-        domain.
-
-        Fires EVENT_BLUEPRINTS_UPDATER_UPDATED upon success.
-
-        Args:
-            path: Target filesystem path for the blueprint.
-            remote_content: Raw YAML content to write.
-            reload_services: Whether to reload HA services after writing.
-            backup: Whether to create backup files of the old version.
-            remote_hash: Optional pre-computed hash of the remote content.
-            etag: Optional ETag associated with the remote content.
-            last_modified: Optional Last-Modified associated with the remote content.
-            is_auto_update: Whether this is an automatic update.
-            source_url: Optional source URL for event reporting.
-            file_precondition: Expected target revision at commit time.
-
-        Raises:
-            HomeAssistantError: If the path is unsafe or content is empty.
-
+        Fires EVENT_BLUEPRINTS_UPDATER_UPDATED only after the metadata
+        write is confirmed. Deferred installs persist staged intent and
+        pending reload before replacing the file and return without
+        finalizing.
         """
+        prepared: PreparedBlueprintInstall | None = None
+        previous_staged_entry: dict[str, object] | None = None
+        attempt_pending_generation: int | None = None
+        staged_attempt_recorded = False
+        # Track commit locally; install_progress is reporting only.
+        committed_local = False
+
+        async def _restore_staged_after_precommit_failure() -> None:
+            """Restore pre-attempt staged/pending state after a pre-commit failure."""
+            if prepared is None or not prepared.relative_path:
+                return
+            async with self._save_lock:
+                changed = False
+                current_staged = self._staged_sources.get(prepared.relative_path)
+                attempt_hash = hashlib.sha256(prepared.content.encode("utf-8")).hexdigest()
+                if (
+                    current_staged is not None
+                    and current_staged.get("source_url") == prepared.source_url
+                    and current_staged.get("local_file_hash") == attempt_hash
+                ):
+                    if previous_staged_entry is None:
+                        self._staged_sources.pop(prepared.relative_path, None)
+                    else:
+                        self._staged_sources[prepared.relative_path] = previous_staged_entry
+                    changed = True
+                if attempt_pending_generation is not None:
+                    changed |= self._discard_reload_attempt_locked(
+                        prepared.functional_domain,
+                        prepared.relative_path,
+                        attempt_pending_generation,
+                    )
+                if not changed:
+                    return
+                try:
+                    await self._async_save_metadata_locked(
+                        force=True, skip_filter=True, raise_errors=True
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to persist staged marker restoration for %s",
+                        prepared.relative_path,
+                    )
+
         try:
             prepared = self._prepare_blueprint_install(
                 path,
                 remote_content,
                 remote_hash=remote_hash,
                 source_url=source_url,
+                prefer_source_url=prefer_source_url,
             )
-            file_result = await self.hass.async_add_executor_job(
+            if install_progress is not None:
+                install_progress.prepared = prepared
+            if is_auto_update and prepared.relative_path:
+                # Final manual-pin recheck inside the per-path transaction,
+                # immediately before the install commits: a pin recorded
+                # after the caller's fast check cannot be overwritten.
+                async with self._save_lock:
+                    persisted_pin = self._persisted_metadata.get(prepared.relative_path, {})
+                    runtime_pin = self.data.get(path, {}) if self.data else {}
+                    manually_pinned = (
+                        persisted_pin.get("pinned_reason") == PinReason.MANUAL.value
+                        or runtime_pin.get("pinned_reason") == PinReason.MANUAL.value
+                    )
+                if manually_pinned:
+                    raise BlueprintRefreshObsoleteError(
+                        "Blueprint became manually pinned before auto-update"
+                    )
+            if defer_finalization:
+                staged_entry = self._build_staged_source_entry(
+                    prepared, etag, last_modified, finalize_on_match=True
+                )
+                async with self._save_lock:
+                    if prepared.relative_path:
+                        previous_staged_entry = copy.deepcopy(
+                            self._staged_sources.get(prepared.relative_path)
+                        )
+                        self._staged_sources[prepared.relative_path] = staged_entry
+                        staged_attempt_recorded = True
+                    self._record_pending_reload_locked(
+                        prepared.functional_domain, prepared.relative_path or None, provisional=True
+                    )
+                    attempt_pending_generation = self._pending_reloads[
+                        prepared.functional_domain
+                    ].generation
+                    self._mark_pending_reload_state()
+                    # Shield-from-start: cancellation during the owned
+                    # write settles it, then the outer cancel handler
+                    # restores the prior staged/pending state.
+                    await _await_owned_save(
+                        asyncio.ensure_future(
+                            self._async_save_metadata_locked(
+                                force=True, skip_filter=True, raise_errors=True
+                            )
+                        )
+                    )
+            elif prepared.relative_path:
+                # Normal install: persist a revision-bound intent before
+                # the worker starts, so a crash after commit but before
+                # finalization is distinguishable at startup from an
+                # unrelated edit.
+                staged_entry = self._build_staged_source_entry(
+                    prepared, etag, last_modified, finalize_on_match=True
+                )
+                async with self._save_lock:
+                    previous_staged_entry = copy.deepcopy(
+                        self._staged_sources.get(prepared.relative_path)
+                    )
+                    self._staged_sources[prepared.relative_path] = staged_entry
+                    staged_attempt_recorded = True
+                    # Pending reload durable with intent, pre-worker.
+                    self._record_pending_reload_locked(
+                        prepared.functional_domain, prepared.relative_path, provisional=True
+                    )
+                    attempt_pending_generation = self._pending_reloads[
+                        prepared.functional_domain
+                    ].generation
+                    self._mark_pending_reload_state()
+                    await _await_owned_save(
+                        asyncio.ensure_future(
+                            self._async_save_metadata_locked(
+                                force=True, skip_filter=True, raise_errors=True
+                            )
+                        )
+                    )
+            self._begin_scan_mutation(prepared.real_path)
+            concurrent_future = asyncio.get_running_loop().run_in_executor(
+                None,
                 self._file_store.install,
                 prepared.real_path,
                 prepared.content,
@@ -3532,21 +5853,656 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 backup,
                 file_precondition,
             )
+            wrapped_future = asyncio.wrap_future(concurrent_future)
+            try:
+                file_result = await asyncio.shield(wrapped_future)
+            except asyncio.CancelledError:
+                # Settle worker under shield; record or restore; propagate.
+                current_task = asyncio.current_task()
+                if current_task is not None:
+                    current_task.uncancel()
+                committed_result: FileTransactionResult | None = None
+                committed_unverified = False
+                rollback_incomplete = False
+                try:
+                    committed_result = await _await_owned_shielded(wrapped_future)
+                except FileReplacementVerificationError:
+                    # Record recovery under shield; propagate caller cancellation.
+                    committed_unverified = True
+                except FileClaimRollbackIncompleteError:
+                    # Nothing landed; the claim alone carries recovery.
+                    rollback_incomplete = True
+                except Exception:
+                    committed_result = None
+                if rollback_incomplete:
+                    if staged_attempt_recorded:
+                        await _await_owned_shielded(
+                            asyncio.ensure_future(_restore_staged_after_precommit_failure())
+                        )
+                    await _await_owned_shielded(
+                        asyncio.ensure_future(
+                            self._async_record_committed_pending_reload(prepared, best_effort=True)
+                        )
+                    )
+                elif committed_result is not None or committed_unverified:
+                    committed_local = True
+                    revision = self._bump_file_revision(prepared.real_path)
+                    if install_progress is not None:
+                        install_progress.committed = True
+                        install_progress.file_result = committed_result
+                        install_progress.revision = revision
+                    if committed_unverified:
+                        await _await_owned_shielded(
+                            asyncio.ensure_future(
+                                self._async_record_committed_unverified(prepared, best_effort=True)
+                            )
+                        )
+                    else:
+                        # Verified settle: keep the pre-worker staged intent.
+                        await _await_owned_shielded(
+                            asyncio.ensure_future(
+                                self._async_record_committed_pending_reload(
+                                    prepared, best_effort=True
+                                )
+                            )
+                        )
+                elif staged_attempt_recorded:
+                    await _await_owned_shielded(
+                        asyncio.ensure_future(_restore_staged_after_precommit_failure())
+                    )
+                raise
+            committed_local = True
+            revision = self._bump_file_revision(prepared.real_path)
+            if install_progress is not None:
+                install_progress.committed = True
+                install_progress.file_result = file_result
+                install_progress.revision = revision
+            if defer_finalization:
+                return prepared.functional_domain
             await self._async_finalize_blueprint_install(
                 path,
                 prepared,
                 file_result,
-                reload_services=reload_services,
                 etag=etag,
                 last_modified=last_modified,
                 is_auto_update=is_auto_update,
             )
+            return prepared.functional_domain
+        except FileReplacementVerificationError as err:
+            _LOGGER.warning("Blueprint replacement committed but unverified at %s: %s", path, err)
+            if prepared is not None:
+                committed_local = True
+                revision = self._bump_file_revision(prepared.real_path)
+                if install_progress is not None:
+                    install_progress.committed = True
+                    install_progress.revision = revision
+                await self._async_record_committed_unverified(prepared, best_effort=True)
+            raise HomeAssistantError(
+                "Blueprint replacement committed but could not be verified"
+            ) from err
+        except FileClaimRollbackIncompleteError as err:
+            # Nothing committed: restore prior intent, keep reload pending
+            # for the preserved claim's recovery; never mark committed.
+            _LOGGER.warning("Blueprint install rollback incomplete at %s: %s", path, err)
+            if staged_attempt_recorded:
+                await _restore_staged_after_precommit_failure()
+            if prepared is not None:
+                await self._async_record_committed_pending_reload(prepared, best_effort=True)
+            raise HomeAssistantError(
+                "Blueprint install rollback was incomplete; "
+                "the claimed revision is preserved for recovery"
+            ) from err
         except FileRevisionMismatchError as err:
+            if committed_local:
+                # The worker already committed: the staged intent and
+                # pending reload recorded before it are the recovery
+                # record, so pre-commit rollback must not remove them.
+                _LOGGER.warning(
+                    "Blueprint replacement committed but finalization failed at %s: %s",
+                    path,
+                    err,
+                )
+                raise HomeAssistantError(
+                    "Blueprint replacement committed but install finalization failed"
+                ) from err
             _LOGGER.warning("Rejected stale blueprint update at %s: %s", path, err)
+            if staged_attempt_recorded:
+                await _restore_staged_after_precommit_failure()
             raise HomeAssistantError(_LOCAL_REVISION_MISMATCH_ERROR) from err
+        except OSError as err:
+            # Plain OSError = pre-commit failure; restore marker.
+            if staged_attempt_recorded and not committed_local:
+                await _restore_staged_after_precommit_failure()
+            raise HomeAssistantError(str(err)) from err
+        except HomeAssistantError:
+            # Pre-commit save failure: restore prior marker.
+            if staged_attempt_recorded and not committed_local:
+                await _restore_staged_after_precommit_failure()
+            raise
+        except asyncio.CancelledError:
+            # Shielded pre-commit restore, then propagate.
+            if staged_attempt_recorded and not committed_local:
+                await _await_owned_shielded(
+                    asyncio.ensure_future(_restore_staged_after_precommit_failure())
+                )
+            raise
         except Exception:
             _LOGGER.exception("Failed to update blueprint at %s", path)
+            if staged_attempt_recorded and not committed_local:
+                await _restore_staged_after_precommit_failure()
             raise
+
+    async def _async_record_committed_unverified(
+        self, prepared: PreparedBlueprintInstall, *, best_effort: bool = False
+    ) -> None:
+        """Record staged intent and pending reload for a committed file."""
+        try:
+            async with self._save_lock:
+                if prepared.relative_path:
+                    # Overwrite any pre-worker intent: unverified commits
+                    # must never be promoted by a later scan.
+                    self._staged_sources[prepared.relative_path] = self._build_staged_source_entry(
+                        prepared, None, None, unverified=True
+                    )
+                self._record_pending_reload_locked(
+                    prepared.functional_domain, prepared.relative_path or None
+                )
+                self._mark_pending_reload_state()
+                await self._async_save_metadata_locked(
+                    force=True, skip_filter=True, raise_errors=not best_effort
+                )
+        except Exception:
+            if not best_effort:
+                raise
+            _LOGGER.exception("Failed to record committed-but-unverified install recovery")
+
+    async def _async_record_committed_pending_reload(
+        self, prepared: PreparedBlueprintInstall, *, best_effort: bool = False
+    ) -> None:
+        """Record pending reload recovery without touching staged intent."""
+        try:
+            async with self._save_lock:
+                self._record_pending_reload_locked(
+                    prepared.functional_domain, prepared.relative_path or None
+                )
+                self._mark_pending_reload_state()
+                await self._async_save_metadata_locked(
+                    force=True, skip_filter=True, raise_errors=not best_effort
+                )
+        except Exception:
+            if not best_effort:
+                raise
+            _LOGGER.exception("Failed to record committed install reload recovery")
+
+    async def _async_record_restore_unverified(
+        self, prepared: PreparedBlueprintRestore, relative_path: str | None, domain: str
+    ) -> None:
+        """Overwrite the restore intent as unverified and record reload recovery."""
+        async with self._save_lock:
+            if relative_path:
+                entry: dict[str, object] = {
+                    "local_file_hash": hashlib.sha256(prepared.content.encode("utf-8")).hexdigest(),
+                    "unverified": True,
+                    "restore_pending": True,
+                }
+                if isinstance(prepared.tracked_source_url, str):
+                    entry["source_url"] = prepared.tracked_source_url
+                self._staged_sources[relative_path] = entry
+            self._record_pending_reload_locked(domain, relative_path)
+            self._mark_pending_reload_state()
+            await self._async_save_metadata_locked(force=True, skip_filter=True)
+
+    async def _async_publish_source_locked(
+        self,
+        path: str,
+        relative_path: str,
+        source_url: str,
+        expected_file_hash: str,
+        remote_hash: str | None = None,
+        *,
+        semantic_hash: str | None = None,
+    ) -> str:
+        """Verify, durably publish a source association, and re-verify.
+
+        Caller must hold the per-path file transaction. On a readable
+        mismatch after the durable publish, the previous confirmed entry
+        and staged marker are restored before raising.
+        """
+        real_path = os.path.realpath(path)
+        current_hash = await self.hass.async_add_executor_job(
+            self._file_store.hash_file_if_regular, real_path
+        )
+        if current_hash is None:
+            raise HomeAssistantError(
+                "Blueprint file could not be verified before publishing its source"
+            )
+        if current_hash != expected_file_hash:
+            raise FileRevisionMismatchError(
+                "Blueprint file changed before its source was published"
+            )
+        domain = normalize_domain(self._get_functional_domain(path)) or str(
+            (self.data.get(path) or {}).get("domain") or ""
+        )
+        previous_entry = copy.deepcopy(self._persisted_metadata.get(relative_path))
+        previous_staged = copy.deepcopy(self._staged_sources.get(relative_path))
+        runtime_row = self.data.get(path)
+        previous_row = copy.deepcopy(runtime_row) if runtime_row is not None else None
+        candidate_entry: dict[str, object] = {}
+        _missing = object()
+
+        def _restore_attempt_fields() -> None:
+            """Revert only fields this attempt owns that still hold its values.
+
+            Newer changes to other fields (a manual pin or dismissal made
+            while verification ran) are preserved.
+            """
+            entry_now = self._persisted_metadata.get(relative_path)
+            if entry_now is not None:
+                for field_name in (
+                    "source_url",
+                    "local_file_hash",
+                    "etag",
+                    "last_modified",
+                    "remote_hash",
+                ):
+                    if entry_now.get(field_name) != candidate_entry.get(field_name):
+                        continue
+                    previous_value = (previous_entry or {}).get(field_name, _missing)
+                    if previous_value is _missing:
+                        entry_now.pop(field_name, None)
+                    else:
+                        entry_now[field_name] = previous_value
+                if previous_entry is None and not entry_now:
+                    self._persisted_metadata.pop(relative_path, None)
+            # Restore exact pre-publish marker; publishing flags are attempt-local.
+            if previous_staged is not None:
+                self._staged_sources[relative_path] = previous_staged
+            elif (marker := self._staged_sources.get(relative_path)) is not None and marker.get(
+                "publishing"
+            ):
+                self._staged_sources.pop(relative_path, None)
+            # Restore onto the live row re-read under the save lock, not
+            # the row captured before verification: a scan may have
+            # published a fresh row object meanwhile, and editing the
+            # captured object would leave the candidate on the live row.
+            live_row = self.data.get(path) if isinstance(self.data, dict) else None
+            if live_row is not None and previous_row is not None:
+                for field_name in (
+                    "source_url",
+                    "local_file_hash",
+                    "etag",
+                    "last_modified",
+                    "remote_hash",
+                    "remote_content",
+                    "_cached_git_diff",
+                    "local_hash",
+                ):
+                    if live_row.get(field_name) != candidate_entry.get(field_name):
+                        continue
+                    previous_value = previous_row.get(field_name, _missing)
+                    if previous_value is _missing:
+                        live_row.pop(field_name, None)
+                    else:
+                        live_row[field_name] = previous_value
+                if live_row.get("pinned") is not True:
+                    live_row["updatable"] = previous_row.get("updatable", False)
+
+        async def _rollback_locked(publishing_marker: dict[str, object] | None = None) -> None:
+            """Restore the prior association while holding the save lock."""
+            _restore_attempt_fields()
+            if publishing_marker is not None:
+                self._staged_sources[relative_path] = publishing_marker
+            try:
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides={
+                        relative_path: {
+                            name: (previous_entry or {}).get(name) for name in candidate_entry
+                        }
+                    },
+                )
+            except Exception:
+                _LOGGER.exception("Failed to persist publication rollback for %s", relative_path)
+
+        async def _rollback_and_persist() -> None:
+            """Serialize a rollback initiated outside the save lock."""
+            async with self._save_lock:
+                await _rollback_locked()
+
+        async with self._save_lock:
+            entry = dict(self._persisted_metadata.get(relative_path, {}))
+            previous_source = entry.get("source_url")
+            source_changed = not (
+                isinstance(previous_source, str)
+                and registry.are_same_source(previous_source, source_url)
+            )
+            entry["source_url"] = source_url
+            entry["local_file_hash"] = expected_file_hash
+            # Trust staged validators only on exact hash match.
+            staged = self._staged_sources.get(relative_path)
+            staged_validators_usable = (
+                staged is not None
+                and staged.get("local_file_hash") == expected_file_hash
+                and registry.are_same_source(str(staged.get("source_url") or ""), source_url)
+            )
+            if staged_validators_usable and staged is not None:
+                for field_name in ("etag", "last_modified"):
+                    staged_value = staged.get(field_name)
+                    if isinstance(staged_value, str):
+                        entry[field_name] = staged_value
+                    else:
+                        entry.pop(field_name, None)
+                if remote_hash is not None:
+                    entry["remote_hash"] = remote_hash
+                elif source_changed:
+                    # The old source's remote hash must not survive next
+                    # to the new source's validators.
+                    entry.pop("remote_hash", None)
+            elif source_changed or staged is not None:
+                for field_name in ("etag", "last_modified", "remote_hash"):
+                    entry.pop(field_name, None)
+                if remote_hash is not None:
+                    entry["remote_hash"] = remote_hash
+            # Keep marker + previous association until re-verification.
+            publishing_entry = staged
+            if publishing_entry is None:
+                publishing_entry = {}
+                self._staged_sources[relative_path] = publishing_entry
+            publishing_entry["publishing"] = True
+            publishing_entry.pop("unverified", None)
+            publishing_entry["source_url"] = source_url
+            publishing_entry["local_file_hash"] = expected_file_hash
+            for marker_field, previous_field in (
+                ("previous_source_url", "source_url"),
+                ("previous_local_file_hash", "local_file_hash"),
+            ):
+                previous_value = (previous_entry or {}).get(previous_field)
+                if isinstance(previous_value, str):
+                    publishing_entry[marker_field] = previous_value
+                else:
+                    publishing_entry.pop(marker_field, None)
+            self._record_pending_reload_locked(domain, relative_path)
+            self._mark_pending_reload_state()
+            # Candidate in payload only; live row stays confirmed until verified.
+            candidate_overrides = {
+                relative_path: {
+                    field_name: entry.get(field_name)
+                    for field_name in (
+                        "remote_hash",
+                        "etag",
+                        "last_modified",
+                        "source_url",
+                        "local_file_hash",
+                    )
+                }
+            }
+            # Normalize to the override values actually written (absent == None).
+            candidate_entry = {
+                field_name: entry.get(field_name)
+                for field_name in (
+                    "remote_hash",
+                    "etag",
+                    "last_modified",
+                    "source_url",
+                    "local_file_hash",
+                )
+            }
+
+            async def _compensate_failed_save() -> None:
+                """Restore fields and confirm the rollback in the owned task.
+
+                A failed write may still have landed on disk (failure
+                after the storage rename), so the outcome is unknown:
+                attempt a compensating write and confirm it. When that
+                cannot be confirmed, reinstate the publishing marker so
+                in-memory recovery matches the possible on-disk state.
+                """
+                _restore_attempt_fields()
+                try:
+                    await self._async_save_metadata_locked(
+                        force=True, skip_filter=True, raise_errors=True
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Failed to confirm publication rollback for %s", relative_path
+                    )
+                    marker = copy.deepcopy(publishing_entry)
+                    marker["publishing"] = True
+                    marker.pop("unverified", None)
+                    marker["source_url"] = source_url
+                    marker["local_file_hash"] = expected_file_hash
+                    self._staged_sources[relative_path] = marker
+
+            save_task: asyncio.Future[None] = asyncio.ensure_future(
+                self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides=candidate_overrides,
+                )
+            )
+            try:
+                await _await_owned_save(save_task)
+            except asyncio.CancelledError:
+                # Owned write settled; rollback + shielded confirm, then propagate.
+                await _await_owned_shielded(asyncio.ensure_future(_compensate_failed_save()))
+                raise
+            except Exception:
+                await _await_owned_task(asyncio.ensure_future(_compensate_failed_save()))
+                raise
+
+        # Withhold the updated-data notification until the second hash
+        # verifies: listeners must never observe the candidate source
+        # before the file content is confirmed.
+        try:
+            verified_hash = await self.hass.async_add_executor_job(
+                self._file_store.hash_file_if_regular, real_path
+            )
+        except asyncio.CancelledError:
+            try:
+                await _await_owned_shielded(asyncio.ensure_future(_rollback_and_persist()))
+            except Exception:
+                _LOGGER.exception(
+                    "Publication rollback after cancellation failed for %s", relative_path
+                )
+            raise
+        except Exception:
+            verified_hash = None
+        if verified_hash != expected_file_hash:
+            await _rollback_and_persist()
+            raise FileRevisionMismatchError(
+                "Blueprint file changed while its source was being published"
+            )
+
+        # Verified: retire the recovery record durably before publishing.
+        async def _verify_active() -> None:
+            """Require the candidate revision to still be active."""
+            active_hash = await self.hass.async_add_executor_job(
+                self._file_store.hash_file_if_regular, real_path
+            )
+            if active_hash != expected_file_hash:
+                raise FileRevisionMismatchError(
+                    "Blueprint file changed while its source was being published"
+                )
+
+        def _apply_candidate() -> None:
+            """Publish the verified candidate to the live row."""
+            live_row = self.data.get(path)
+            if live_row is not None:
+                live_row.update(candidate_entry)
+                live_row["updatable"] = False
+                live_row["remote_content"] = None
+                live_row["_cached_git_diff"] = None
+                if semantic_hash is None:
+                    live_row.pop("local_hash", None)
+                else:
+                    live_row["local_hash"] = semantic_hash
+            self.async_set_updated_data(self.data)
+
+        async def _recover_retirement() -> None:
+            """Keep the revision-bound marker if retirement cannot be verified."""
+            await _rollback_locked(self._staged_sources.get(relative_path))
+
+        retiring = False
+        try:
+            async with self._save_lock:
+                # Recheck under the lock: an external edit may have landed
+                # after the second verification unlocked.
+                await _verify_active()
+                # Keep the publishing marker through the confirming save
+                # and a post-save hash check; retire it only after both.
+                await _await_owned_save(
+                    asyncio.ensure_future(
+                        self._async_save_metadata_locked(
+                            force=True,
+                            skip_filter=True,
+                            raise_errors=True,
+                            candidate_overrides=candidate_overrides,
+                        )
+                    )
+                )
+                await _verify_active()
+                retiring = True
+                await self._async_retire_staged_source_locked(
+                    relative_path,
+                    candidate_overrides,
+                    _verify_active,
+                    _apply_candidate,
+                    _recover_retirement,
+                )
+        except asyncio.CancelledError:
+            if not retiring:
+                await _await_owned_shielded(asyncio.ensure_future(_rollback_and_persist()))
+            raise
+        except Exception:
+            if not retiring:
+                await _rollback_and_persist()
+            raise
+        return domain
+
+    async def async_publish_verified_blueprint_install(
+        self,
+        path: str,
+        relative_path: str,
+        source_url: str,
+        expected_file_hash: str,
+        *,
+        prepared: PreparedBlueprintInstall | None = None,
+    ) -> str:
+        """Publish a deferred install's source after verifying its file."""
+        real_path = os.path.realpath(path)
+        semantic_hash = None
+        if prepared is not None:
+            if hashlib.sha256(prepared.content.encode("utf-8")).hexdigest() != expected_file_hash:
+                raise FileRevisionMismatchError("Prepared blueprint does not match the install")
+            semantic_hash = hash_content(
+                prepared.content, source_url, expected_domain=prepared.functional_domain
+            )
+        async with (
+            self._file_store.transaction(real_path),
+            self._async_inflight_registration(real_path),
+        ):
+            domain = await self._async_publish_source_locked(
+                path, relative_path, source_url, expected_file_hash, semantic_hash=semantic_hash
+            )
+            if prepared is not None and semantic_hash is not None:
+                previous_hash = (prepared.current or {}).get("local_hash")
+                self._fire_update_event(
+                    blueprint_name=prepared.name,
+                    domain=domain,
+                    relative_path=relative_path,
+                    source_url=source_url,
+                    previous_hash=str(previous_hash) if previous_hash is not None else None,
+                    new_hash=semantic_hash,
+                    is_auto_update=False,
+                    had_breaking_risks=bool((prepared.current or {}).get("breaking_risks")),
+                )
+            return domain
+
+    async def async_discard_rejected_staged_source(
+        self,
+        path: str,
+        relative_path: str,
+        expected_source_url: str,
+        expected_revision: int | None,
+    ) -> None:
+        """Discard a staged source superseded by a confirmed different source."""
+        if expected_revision is None:
+            return
+        real_path = os.path.realpath(path)
+        if self._file_revisions.get(real_path, 0) != expected_revision:
+            return
+        try:
+            content, snapshot = await self.hass.async_add_executor_job(
+                self._file_store.read_revision_snapshot, path
+            )
+        except (OSError, UnicodeDecodeError):
+            return
+        parsed = (
+            self._parse_blueprint_data(path, content, relative_path, snapshot.content_hash)
+            if content
+            else None
+        )
+        current_source = parsed.get("source_url") if parsed else None
+        discard_confirmed = bool(
+            isinstance(current_source, str)
+            and not registry.are_same_source(current_source, expected_source_url)
+        )
+        async with self._save_lock:
+            if discard_confirmed:
+                try:
+                    observed = await self.hass.async_add_executor_job(
+                        self._file_store.hash_file_if_regular, path
+                    )
+                except OSError:
+                    return
+                # Re-verify ownership under the lock: a newer install may
+                # have replaced the marker while we waited.
+                staged = self._staged_sources.get(relative_path)
+                staged_source = staged.get("source_url") if staged else None
+                still_expected = (
+                    observed == snapshot.content_hash
+                    and self._file_revisions.get(real_path, 0) == expected_revision
+                    and isinstance(staged_source, str)
+                    and registry.are_same_source(staged_source, expected_source_url)
+                )
+                if still_expected and parsed is not None:
+                    self._staged_sources.pop(relative_path, None)
+                    if path in self.data:
+                        self.data[path].update(
+                            {
+                                **parsed,
+                                "relative_path": relative_path,
+                                "etag": None,
+                                "last_modified": None,
+                                "remote_hash": None,
+                                "remote_content": None,
+                                "invalid_remote_hash": None,
+                                "_cached_git_diff": None,
+                                "last_error": None,
+                                "updatable": False,
+                            }
+                        )
+                    persisted = self._persisted_metadata.get(relative_path, {})
+                    for field_name in (
+                        "source_url",
+                        "etag",
+                        "last_modified",
+                        "remote_hash",
+                        "local_file_hash",
+                    ):
+                        persisted.pop(field_name, None)
+                    if not self._has_meaningful_metadata(persisted):
+                        self._persisted_metadata.pop(relative_path, None)
+            try:
+                await self._async_save_metadata_locked(
+                    force=True, skip_filter=True, raise_errors=True
+                )
+            except Exception:
+                _LOGGER.exception("Failed to discard rejected staged source for %s", path)
+            self.async_set_updated_data(self.data)
 
     def _prepare_blueprint_install(
         self,
@@ -3554,6 +6510,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         remote_content: str,
         remote_hash: str | None,
         source_url: str | None,
+        prefer_source_url: bool = False,
     ) -> PreparedBlueprintInstall:
         """Validate and normalize one blueprint installation."""
         real_path = os.path.realpath(path)
@@ -3570,6 +6527,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             blueprint_block,
             real_path,
             source_url=source_url,
+            prefer_source_url=prefer_source_url,
         )
         final_source_url_val = metadata.get("source_url")
         final_source_url = (
@@ -3584,6 +6542,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 expected_domain=functional_domain,
                 core_parity=True,
             )
+            serialized_source = self._parse_blueprint_data(path, content, "")
+            declared_source = serialized_source.get("source_url") if serialized_source else None
+            if not isinstance(declared_source, str) or not registry.are_same_source(
+                declared_source, final_source_url
+            ):
+                raise HomeAssistantError(
+                    "Serialized blueprint does not declare the resolved source URL"
+                )
         else:
             content = normalize_content(remote_content)
         expected_hash = hash_content(
@@ -3678,9 +6644,18 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
     ) -> dict[str, object]:
         """Build the synchronized coordinator state for an installation."""
         current = prepared.current or {}
-        final_etag = etag if etag is not None else current.get("etag")
+        current_source = current.get("source_url")
+        # Validators describe one source only; reuse solely on equivalence.
+        same_source = (
+            isinstance(current_source, str)
+            and isinstance(prepared.source_url, str)
+            and registry.are_same_source(current_source, prepared.source_url)
+        )
+        final_etag = etag if etag is not None else (current.get("etag") if same_source else None)
         final_last_modified = (
-            last_modified if last_modified is not None else current.get("last_modified")
+            last_modified
+            if last_modified is not None
+            else (current.get("last_modified") if same_source else None)
         )
         semantic_hash = (
             hash_content(prepared.content, prepared.source_url)
@@ -3714,29 +6689,228 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         blueprint_block: dict[str, object] | None,
         metadata: dict[str, object],
         persist: bool = True,
+        expected_active_hash: str | None = None,
+        active_path: str | None = None,
+        on_published: Callable[[], None] | None = None,
     ) -> None:
-        """Persist install metadata when the blueprint is tracked or parseable."""
-        if path in self.data:
-            self.data[path].update(metadata)
-        elif blueprint_block:
-            self.data[path] = metadata
+        """Record pending reload, update rows, and confirm the metadata write."""
+        domain_value = metadata.get("domain")
+        domain = domain_value if isinstance(domain_value, str) else ""
+        relative_value = metadata.get("relative_path")
+        relative_path = relative_value if isinstance(relative_value, str) else ""
+        candidate = {
+            name: metadata.get(name)
+            for name in ("source_url", "local_file_hash", "remote_hash", "etag", "last_modified")
+        }
+
+        async def _verify_active_unchanged() -> None:
+            """Rehash the active file; raise when it no longer matches."""
+            if active_path is None or expected_active_hash is None:
+                return
+            try:
+                current_hash = await self.hass.async_add_executor_job(
+                    self._file_store.hash_file_if_regular, active_path
+                )
+            except FileRevisionMismatchError as err:
+                raise HomeAssistantError(
+                    "Blueprint file changed while finalizing the install"
+                ) from err
+            if current_hash != expected_active_hash:
+                raise HomeAssistantError("Blueprint file changed while finalizing the install")
+
+        def _apply_candidate() -> None:
+            """Publish the detached candidate to the live and persisted rows."""
+            if path in self.data:
+                self.data[path].update(metadata)
+            elif blueprint_block:
+                self.data[path] = metadata
+            if relative_path:
+                entry = self._persisted_metadata.setdefault(relative_path, {})
+                for field_name, value in candidate.items():
+                    if value is not None:
+                        entry[field_name] = value
+                    else:
+                        entry.pop(field_name, None)
+            self._mark_pending_reload_state()
+            self.async_set_updated_data(self.data)
+            if on_published is not None:
+                on_published()
+
+        async with self._save_lock:
+            await _verify_active_unchanged()
+            if path not in self.data and not blueprint_block:
+                return
+            if domain:
+                self._record_pending_reload_locked(domain, relative_path or None)
+            self._mark_pending_reload_state()
+            if not persist:
+                _apply_candidate()
+            else:
+                await self._async_save_file_candidate_locked(
+                    relative_path,
+                    candidate,
+                    _verify_active_unchanged,
+                    _apply_candidate,
+                )
+
+    async def _async_save_file_candidate_locked(
+        self,
+        relative_path: str | None,
+        candidate: dict[str, object],
+        verify_active: Callable[[], Awaitable[None]],
+        apply_candidate: Callable[[], None],
+    ) -> None:
+        """Save a detached file candidate with restart recovery until verified."""
+        previous = dict(self._persisted_metadata.get(relative_path or "", {}))
+        intent: dict[str, object] | None = None
+        if relative_path and isinstance(candidate.get("local_file_hash"), str):
+            intent = {
+                "finalize_on_match": True,
+                **self._staged_sources.get(relative_path, {}),
+                "local_file_hash": candidate["local_file_hash"],
+            }
+            source = candidate.get(
+                "source_url", intent.get("source_url", previous.get("source_url"))
+            )
+            if isinstance(source, str):
+                intent["source_url"] = source
+            marker = {**intent, "publishing": True}
+            for name in ("source_url", "local_file_hash"):
+                if isinstance(previous.get(name), str):
+                    marker[f"previous_{name}"] = previous[name]
+                else:
+                    marker.pop(f"previous_{name}", None)
+            self._staged_sources[relative_path] = marker
+
+        async def _restore_candidate(marker: dict[str, object]) -> None:
+            """Restore the prior association and keep a revision-bound marker."""
+            if not relative_path:
+                return
+            self._staged_sources[relative_path] = marker
+            self._persisted_metadata[relative_path] = previous
+            try:
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides={
+                        relative_path: {name: previous.get(name) for name in candidate}
+                    },
+                )
+            except Exception:
+                _LOGGER.exception("Could not save prior metadata for %s", relative_path)
+
+        try:
+            await _await_owned_save(
+                asyncio.ensure_future(
+                    self._async_save_metadata_locked(
+                        force=True,
+                        skip_filter=True,
+                        raise_errors=True,
+                        candidate_overrides={relative_path: candidate} if relative_path else None,
+                    )
+                )
+            )
+            await verify_active()
+        except BaseException:
+            if intent is not None:
+                await _await_owned_shielded(asyncio.ensure_future(_restore_candidate(intent)))
+            raise
+        if relative_path and intent is not None:
+            publishing_marker = self._staged_sources[relative_path]
+            await self._async_retire_staged_source_locked(
+                relative_path,
+                {relative_path: candidate},
+                verify_active,
+                apply_candidate,
+                lambda: _restore_candidate(publishing_marker),
+            )
         else:
-            return
-        if persist:
-            await self._async_save_metadata(force=True)
-        self.async_set_updated_data(self.data)
+            apply_candidate()
+
+    @staticmethod
+    def _invalidate_sealed_row(row: dict[str, object], source: object) -> None:
+        """Keep the sealed association without advertising a superseded revision."""
+        row["source_url"] = source
+        row["updatable"] = False
+        for name in (
+            "local_hash",
+            "local_file_hash",
+            "remote_hash",
+            "invalid_remote_hash",
+            "remote_content",
+            "etag",
+            "last_modified",
+            "_cached_git_diff",
+        ):
+            row.pop(name, None)
+
+    async def _async_retire_staged_source_locked(
+        self,
+        relative_path: str,
+        candidate_overrides: dict[str, dict[str, object]],
+        verify_active: Callable[[], Awaitable[None]],
+        apply_candidate: Callable[[], None],
+        recover: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Settle retirement, verification and publication as one owned operation."""
+
+        async def _retire() -> None:
+            """Complete the confirmed transition or compensate an uncertain write."""
+            try:
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides=candidate_overrides,
+                    excluded_staged_path=relative_path,
+                )
+                await verify_active()
+                # This seal commits the source decision. Once recovery evidence
+                # is gone, edits must be treated as post-publication changes.
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides=candidate_overrides,
+                    excluded_staged_path=relative_path,
+                    retirement_complete=True,
+                )
+            except Exception:
+                await recover()
+                raise
+            self._staged_sources.pop(relative_path, None)
+            # The seal commits the source, but an edit during that write
+            # invalidates the revision we are about to announce.
+            try:
+                await verify_active()
+            except (HomeAssistantError, OSError):
+                # Ordinary saves merge the live row over persisted metadata.
+                # Keep the sealed association without advertising stale hashes.
+                for row in self.data.values():
+                    if row.get("relative_path") == relative_path:
+                        self._invalidate_sealed_row(
+                            row, candidate_overrides[relative_path].get("source_url")
+                        )
+                self.async_update_listeners()
+                raise
+            apply_candidate()
+
+        await _await_owned_save(asyncio.ensure_future(_retire()))
 
     async def _async_finalize_blueprint_install(
         self,
         path: str,
         prepared: PreparedBlueprintInstall,
         file_result: FileTransactionResult,
-        reload_services: bool,
-        etag: str | None,
-        last_modified: str | None,
-        is_auto_update: bool,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        is_auto_update: bool = False,
     ) -> None:
-        """Reconcile committed state, announce it, and recover reload failures."""
+        """Confirm installed state durably, then announce it.
+
+        Reload dispatch is the caller's job (outside the file transaction).
+        """
         self._warn_if_blueprint_domain_mismatches(
             path,
             prepared.parsed,
@@ -3752,25 +6926,45 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             etag,
             last_modified,
         )
+        # Recheck the active bytes before announcing this revision: an
+        # external edit after the worker verified must not be confirmed.
+        # A hash read racing that edit raises a revision mismatch; report
+        # it like the digest comparison below so callers see the
+        # HomeAssistantError finalization contract either way.
+        try:
+            active_hash = await self.hass.async_add_executor_job(
+                self._file_store.hash_file_if_regular, prepared.real_path
+            )
+        except FileRevisionMismatchError as err:
+            raise HomeAssistantError(
+                "Blueprint file changed before install finalization completed"
+            ) from err
+        if active_hash != file_result.content_hash:
+            raise HomeAssistantError("Blueprint file changed before install finalization completed")
+
+        def _announce_install() -> None:
+            """Announce publication even if the caller cancelled during retirement."""
+            self._fire_update_event(
+                blueprint_name=prepared.name,
+                domain=prepared.functional_domain,
+                relative_path=prepared.relative_path,
+                source_url=prepared.source_url,
+                previous_hash=previous_hash,
+                new_hash=str(metadata["local_hash"]),
+                is_auto_update=is_auto_update,
+                had_breaking_risks=had_breaking_risks,
+            )
+            _LOGGER.info("Blueprint at %s updated successfully", prepared.real_path)
+
         await self._async_store_installed_blueprint_metadata(
             path,
             prepared.blueprint_block,
             metadata,
-            persist=not reload_services,
+            persist=True,
+            expected_active_hash=file_result.content_hash,
+            active_path=prepared.real_path,
+            on_published=_announce_install,
         )
-        self._fire_update_event(
-            blueprint_name=prepared.name,
-            domain=prepared.functional_domain,
-            relative_path=prepared.relative_path,
-            source_url=prepared.source_url,
-            previous_hash=previous_hash,
-            new_hash=str(metadata["local_hash"]),
-            is_auto_update=is_auto_update,
-            had_breaking_risks=had_breaking_risks,
-        )
-        if reload_services:
-            await self.async_reconcile_reload_services([prepared.functional_domain])
-        _LOGGER.info("Blueprint at %s updated successfully", prepared.real_path)
 
     def _resolve_blueprint_metadata(
         self,
@@ -3778,14 +6972,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         bp_block: dict[str, object] | None,
         real_path: str,
         source_url: str | None = None,
+        prefer_source_url: bool = False,
     ) -> dict[str, object]:
         """Resolve blueprint metadata merging new content with cached data.
 
         This method merges newly parsed content with existing cache. It:
         1. Resolves the blueprint name, preferring the new content.
-        2. Implements Strict URL Persistence: the cached source_url is always
-           preserved if it exists to maintain update tracking stability and
-           prevent URL hijacking from blueprint content.
+        2. Resolves ``source_url`` by precedence: by default the current
+           row's source wins over the supplied ``source_url`` argument,
+           which wins over the declared blueprint source; with
+           ``prefer_source_url=True`` the supplied argument wins instead.
         3. Resolves the relative path based on the actual file location.
         """
         current = self.data.get(path) if self.data else None
@@ -3796,10 +6992,15 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             or "Unknown"
         )
 
+        current_source_url = current.get("source_url") if current else None
         raw_source_url = (
-            (current.get("source_url") if current else None)
-            or source_url
-            or (bp_block.get("source_url") if bp_block else None)
+            (source_url or current_source_url or (bp_block.get("source_url") if bp_block else None))
+            if prefer_source_url
+            else (
+                current_source_url
+                or source_url
+                or (bp_block.get("source_url") if bp_block else None)
+            )
         )
 
         if isinstance(raw_source_url, str):
@@ -3924,7 +7125,26 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """Serialize and restore a validated backup as one per-path transaction."""
         real_path = os.path.realpath(path)
         async with self._file_store.transaction(real_path):
-            return await self._async_restore_blueprint_locked(path, version)
+            result = await self._async_restore_blueprint_locked(path, version)
+        if result.get("success"):
+            domain = normalize_domain(self._get_functional_domain(path)) or ""
+
+            async def _reload_and_refresh() -> None:
+                """Reload the restored domain and refresh outside the transaction."""
+                if domain and not result.get("verification_pending"):
+                    await self.async_reconcile_reload_services([domain])
+                try:
+                    await self.async_request_refresh()
+                except Exception:
+                    _LOGGER.exception(
+                        "Blueprint restore committed, but the immediate refresh failed"
+                    )
+
+            reload_task = self.hass.async_create_background_task(
+                _reload_and_refresh(), name=f"{DOMAIN}_restore_reload"
+            )
+            await asyncio.shield(reload_task)
+        return result
 
     async def _async_restore_blueprint_locked(
         self, path: str, version: int = 1
@@ -3951,6 +7171,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         ):
             return validation_result
 
+        # Mark in flight before intent recording.
+        async with self._reload_dispatch_lock:
+            self._inflight_counts[real_path] = self._inflight_counts.get(real_path, 0) + 1
         try:
             prepared = await self._async_prepare_blueprint_restore(
                 path,
@@ -3960,30 +7183,181 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if prepared is None:
                 return self._blueprint_restore_result(False, "missing_backup")
 
-            success, message, new_backups_count = await self.hass.async_add_executor_job(
-                BlueprintUpdateCoordinator._execute_restore_file,
-                real_path,
-                version,
-                max_backups,
-                prepared.content,
-                prepared.precondition,
+            # Persist intent pre-worker for crash recovery.
+            intent_relative = get_blueprint_relative_path(self.hass, real_path)
+            intent_domain = normalize_domain(prepared.domain) or prepared.domain
+            intent_recorded = False
+            previous_staged: dict[str, object] | None = None
+            attempt_generation: int | None = None
+
+            async def _discard_restore_intent() -> None:
+                """Restore pre-attempt staged/pending state after a failed restore."""
+                if not intent_recorded or not intent_relative:
+                    return
+                async with self._save_lock:
+                    changed = False
+                    current = self._staged_sources.get(intent_relative)
+                    if (
+                        current is not None
+                        and current.get("finalize_on_match") is True
+                        and current.get("local_file_hash")
+                        == hashlib.sha256(prepared.content.encode("utf-8")).hexdigest()
+                    ):
+                        if previous_staged is None:
+                            self._staged_sources.pop(intent_relative, None)
+                        else:
+                            self._staged_sources[intent_relative] = previous_staged
+                        changed = True
+                    if attempt_generation is not None:
+                        changed |= self._discard_reload_attempt_locked(
+                            intent_domain, intent_relative, attempt_generation
+                        )
+                    if not changed:
+                        return
+                    try:
+                        await self._async_save_metadata_locked(
+                            force=True, skip_filter=True, raise_errors=True
+                        )
+                    except Exception:
+                        _LOGGER.exception(
+                            "Failed to persist restore intent discard for %s", intent_relative
+                        )
+
+            try:
+                async with self._save_lock:
+                    if intent_relative:
+                        previous_staged = copy.deepcopy(self._staged_sources.get(intent_relative))
+                        intent_entry: dict[str, object] = {
+                            "local_file_hash": hashlib.sha256(
+                                prepared.content.encode("utf-8")
+                            ).hexdigest(),
+                            "finalize_on_match": True,
+                        }
+                        if isinstance(prepared.tracked_source_url, str):
+                            intent_entry["source_url"] = prepared.tracked_source_url
+                        self._staged_sources[intent_relative] = intent_entry
+                        intent_recorded = True
+                    self._record_pending_reload_locked(
+                        intent_domain, intent_relative, provisional=True
+                    )
+                    attempt_generation = self._pending_reloads[intent_domain].generation
+                    self._mark_pending_reload_state()
+                    await _await_owned_save(
+                        asyncio.ensure_future(
+                            self._async_save_metadata_locked(
+                                force=True, skip_filter=True, raise_errors=True
+                            )
+                        )
+                    )
+            except asyncio.CancelledError:
+                await _await_owned_shielded(asyncio.ensure_future(_discard_restore_intent()))
+                raise
+            except Exception as err:
+                await _discard_restore_intent()
+                return self._blueprint_restore_result(False, "system_error", error=str(err))
+
+            self._begin_scan_mutation(real_path)
+            restore_task = asyncio.ensure_future(
+                self.hass.async_add_executor_job(
+                    BlueprintUpdateCoordinator._execute_restore_file,
+                    real_path,
+                    version,
+                    max_backups,
+                    prepared.content,
+                    prepared.precondition,
+                )
             )
+            try:
+                success, message, new_backups_count = await asyncio.shield(restore_task)
+            except asyncio.CancelledError:
+                # Settle the executor inside this transaction before
+                # propagating: releasing the path lock under a running
+                # restore worker would let another install recover its
+                # live claim as an orphan.
+                current_task = asyncio.current_task()
+                if current_task is not None:
+                    current_task.uncancel()
+                settled: tuple[bool, str, int] | None = None
+                try:
+                    settled = await _await_owned_shielded(restore_task)
+                except Exception:
+                    settled = None
+                if settled is not None and (
+                    settled[0] or settled[1] == _RESTORE_COMMITTED_UNVERIFIED
+                ):
+                    self._bump_file_revision(real_path)
+                    restored_rel = get_blueprint_relative_path(self.hass, real_path)
+                    restore_domain = normalize_domain(prepared.domain) or prepared.domain
+                    if settled[0]:
+                        await _await_owned_shielded(
+                            asyncio.ensure_future(
+                                self.async_record_pending_reload(restore_domain, restored_rel)
+                            )
+                        )
+                    else:
+                        await _await_owned_shielded(
+                            asyncio.ensure_future(
+                                self._async_record_restore_unverified(
+                                    prepared, restored_rel, restore_domain
+                                )
+                            )
+                        )
+                elif settled is not None and settled[1] == _RESTORE_ROLLBACK_INCOMPLETE:
+                    pass  # Keep intent: preserved claim remains recoverable.
+                else:
+                    await _await_owned_shielded(asyncio.ensure_future(_discard_restore_intent()))
+                raise
             if not success:
                 _LOGGER.error(
                     "Failed to restore blueprint at %s: %s",
                     real_path,
                     message,
                 )
+                if message == _RESTORE_COMMITTED_UNVERIFIED:
+                    self._bump_file_revision(real_path)
+                    restored_rel = get_blueprint_relative_path(self.hass, real_path)
+                    await self._async_record_restore_unverified(
+                        prepared,
+                        restored_rel,
+                        normalize_domain(prepared.domain) or prepared.domain,
+                    )
+                    return {
+                        **self._blueprint_restore_result(True, "restore_verification_pending"),
+                        "verification_pending": True,
+                    }
                 if message == _RESTORE_REVISION_MISMATCH:
+                    await _discard_restore_intent()
                     return self._blueprint_restore_result(
                         False,
                         "system_error",
                         error=_LOCAL_REVISION_MISMATCH_ERROR,
                     )
+                if message == _RESTORE_ROLLBACK_INCOMPLETE:
+                    # Keep intent + pending reload: the preserved claim is
+                    # the recovery source; a retry recovers it first.
+                    return self._blueprint_restore_result(
+                        False,
+                        "system_error",
+                        error=(
+                            "Blueprint restore rollback was incomplete; "
+                            "the claimed revision is preserved for recovery"
+                        ),
+                    )
+                await _discard_restore_intent()
                 error = "Filesystem error during restoration" if message == "system_error" else None
                 return self._blueprint_restore_result(False, message, error=error)
 
-            await self._async_finalize_blueprint_restore(path, prepared, new_backups_count)
+            self._bump_file_revision(real_path)
+            try:
+                await self._async_finalize_blueprint_restore(path, prepared, new_backups_count)
+            except (HomeAssistantError, OSError):
+                # The worker already rotated the backups. The staged digest
+                # lets the next scan retry publication without restoring again.
+                _LOGGER.exception("Restore committed; finalization pending for %s", real_path)
+                return {
+                    **self._blueprint_restore_result(True, "restore_finalization_pending"),
+                    "finalization_pending": True,
+                }
             return self._blueprint_restore_result(True, message)
         except BlueprintRestoreValidationError as err:
             _LOGGER.warning(
@@ -4006,6 +7380,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         except Exception as err:
             _LOGGER.exception("Failed to restore blueprint at %s", real_path)
             return self._blueprint_restore_result(False, "system_error", error=str(err))
+        finally:
+            remaining = self._inflight_counts.get(real_path, 0) - 1
+            if remaining > 0:
+                self._inflight_counts[real_path] = remaining
+            else:
+                self._inflight_counts.pop(real_path, None)
 
     @staticmethod
     def _blueprint_restore_result(
@@ -4059,6 +7439,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         version: int,
     ) -> PreparedBlueprintRestore | None:
         """Read and validate a backup before allowing filesystem mutation."""
+        # A preserved claim from an incomplete rollback must land back at
+        # the active path before the precondition is captured.
+        self._begin_scan_mutation(real_path)
+        await _await_owned_save(
+            asyncio.ensure_future(
+                self.hass.async_add_executor_job(
+                    BlueprintFileStore.recover_orphaned_claims, [real_path]
+                )
+            )
+        )
         precondition = await self.hass.async_add_executor_job(
             self._file_store.capture_precondition,
             real_path,
@@ -4157,44 +7547,72 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         prepared: PreparedBlueprintRestore,
         new_backups_count: int,
     ) -> None:
-        """Synchronize restored state, reload its domain, and refresh data."""
+        """Synchronize restored state and confirm it durably (no reload here)."""
         relative_path = get_blueprint_relative_path(self.hass, prepared.real_path)
-        if relative_path and relative_path in self._persisted_metadata:
-            entry = self._persisted_metadata[relative_path]
-            entry["etag"] = None
-            entry["remote_hash"] = None
-            entry["last_modified"] = None
-
+        restored_hash = hash_content(
+            prepared.content,
+            (prepared.tracked_source_url if isinstance(prepared.tracked_source_url, str) else None),
+        )
+        restored_file_hash = hashlib.sha256(prepared.content.encode("utf-8")).hexdigest()
+        # Recheck the active bytes before announcing this revision.
+        active_hash = await self.hass.async_add_executor_job(
+            self._file_store.hash_file_if_regular, prepared.real_path
+        )
+        if active_hash != restored_file_hash:
+            raise HomeAssistantError("Blueprint file changed before restore finalization completed")
         data_path = path if path in self.data else prepared.real_path
-        if data_path in self.data:
-            restored_hash = hash_content(
-                prepared.content,
-                (
-                    prepared.tracked_source_url
-                    if isinstance(prepared.tracked_source_url, str)
-                    else None
-                ),
+
+        async def _verify_active_unchanged() -> None:
+            """Rehash the active file; raise when it no longer matches."""
+            current_hash = await self.hass.async_add_executor_job(
+                self._file_store.hash_file_if_regular, prepared.real_path
             )
-            self.data[data_path].update(
-                {
-                    "etag": None,
-                    "last_modified": None,
-                    "local_hash": restored_hash,
-                    "local_file_hash": hashlib.sha256(prepared.content.encode("utf-8")).hexdigest(),
-                    "remote_hash": None,
-                    "remote_content": None,
-                    "updatable": False,
-                    "backups_count": new_backups_count,
-                    "_cached_git_diff": None,
-                }
-            )
+            if current_hash != restored_file_hash:
+                raise HomeAssistantError("Blueprint file changed while finalizing the restore")
+
+        def _apply_candidate() -> None:
+            """Publish the detached restore candidate to the live rows."""
+            if relative_path:
+                entry = self._persisted_metadata.setdefault(relative_path, {})
+                entry.pop("etag", None)
+                entry.pop("remote_hash", None)
+                entry.pop("last_modified", None)
+                entry["local_file_hash"] = restored_file_hash
+            if data_path in self.data:
+                self.data[data_path].update(
+                    {
+                        "etag": None,
+                        "last_modified": None,
+                        "local_hash": restored_hash,
+                        "local_file_hash": restored_file_hash,
+                        "remote_hash": None,
+                        "remote_content": None,
+                        "updatable": False,
+                        "backups_count": new_backups_count,
+                        "_cached_git_diff": None,
+                    }
+                )
+            self._mark_pending_reload_state()
             self.async_set_updated_data(self.data)
-        await self.async_reconcile_reload_services([prepared.domain])
-        try:
-            await self.async_request_refresh()
-        except Exception:
-            _LOGGER.exception(
-                "Blueprint restore committed, but the immediate refresh request failed"
+
+        async with self._save_lock:
+            await _verify_active_unchanged()
+            self._record_pending_reload_locked(
+                normalize_domain(prepared.domain) or prepared.domain,
+                relative_path,
+            )
+            self._mark_pending_reload_state()
+            await self._async_save_file_candidate_locked(
+                relative_path,
+                {
+                    "source_url": prepared.tracked_source_url,
+                    "etag": None,
+                    "remote_hash": None,
+                    "last_modified": None,
+                    "local_file_hash": restored_file_hash,
+                },
+                _verify_active_unchanged,
+                _apply_candidate,
             )
 
     def get_cached_git_diff(
@@ -4523,10 +7941,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         bp_id = parts[-1] if len(parts) > 1 else relative_path
         return get_blueprint_usage_entities(self.hass, domain, bp_id)
 
-    def _get_entities_using_blueprint(self, relative_path: str) -> list[str] | None:
-        """Get entity IDs of automations, scripts, and templates using the given blueprint."""
-        return self._get_blueprint_consumers(relative_path)
-
     async def _async_validate_blueprint_consumers(
         self,
         relative_path: str,
@@ -4630,9 +8044,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     blueprint_inputs = BlueprintInputs(blueprint_obj, config)
                     blueprint_inputs.validate()
                     substituted_config = blueprint_inputs.async_substitute()
-                    await self._async_validate_substituted_domain_config(
-                        domain, entity_id, substituted_config
-                    )
+                    await self._async_run_domain_validator(domain, entity_id, substituted_config)
                 except (HomeAssistantError, vol.Invalid) as err:
                     risks.append(
                         {
@@ -4668,7 +8080,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                             fallback_bp_inputs = BlueprintInputs(blueprint_obj, fallback_config)
                             fallback_bp_inputs.validate()
                             substituted_fallback = fallback_bp_inputs.async_substitute()
-                            await self._async_validate_substituted_domain_config(
+                            await self._async_run_domain_validator(
                                 domain, entity_id, substituted_fallback
                             )
                         except (HomeAssistantError, vol.Invalid) as err:
@@ -4732,9 +8144,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             blueprint_dict, include_empty_defaults=True
         )
         try:
-            await self._async_validate_substituted_domain_config(
-                domain, relative_path, substituted_baseline
-            )
+            await self._async_run_domain_validator(domain, relative_path, substituted_baseline)
         except (HomeAssistantError, vol.Invalid) as err:
             if is_dummy_validation_error(err, synthetic_values, substituted_baseline):
                 _LOGGER.debug(
@@ -4829,26 +8239,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             raise HomeAssistantError(str(err_msg))
         return validated
 
-    async def _async_validate_substituted_domain_config(
-        self,
-        domain: FunctionalDomain,
-        config_key: str,
-        substituted_config: dict[str, object],
-    ) -> None:
-        """Validate a fully substituted blueprint config against Home Assistant Core domain schemas.
-
-        Args:
-            domain: Functional domain (automation, script, template).
-            config_key: Entity ID or path label for error reporting.
-            substituted_config: Config dictionary after input substitution.
-
-        Raises:
-            HomeAssistantError: If configuration fails domain validation.
-            vol.Invalid: If configuration fails schema validation.
-
-        """
-        await self._async_run_domain_validator(domain, config_key, substituted_config)
-
     async def async_summarize_risks(self, risks: Iterable[Mapping[str, object]]) -> str:
         """Create a localized newline-separated string of risks.
 
@@ -4901,22 +8291,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         lines = await asyncio.gather(*[_translate_risk(r) for r in risks])
         return "\n".join(lines)
-
-    async def async_format_diff_block(self, diff_text: str | None) -> str:
-        """Format git diff with localized title, adaptive markdown fences, and collapsible details.
-
-        Args:
-            diff_text: Raw unified diff string, or None.
-
-        Returns:
-            A formatted Markdown string containing the collapsible details block,
-            or an empty string if diff_text is empty or whitespace-only.
-
-        """
-        if not isinstance(diff_text, str) or not diff_text.strip():
-            return ""
-        diff_title = await self.async_translate("git_diff_title")
-        return format_diff_block(diff_text, diff_title)
 
     async def async_format_blueprint_notes(
         self,
@@ -5571,14 +8945,22 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
                 # Compatibility Guard: Auto-pin and Auto-unpin state machine
                 rel_path_val = str(info.get("relative_path") or "")
+                pin_snapshot = self._current_pin_snapshot(rel_path_val) if rel_path_val else None
                 persisted_entry = (
                     self._persisted_metadata.get(rel_path_val) if rel_path_val else None
                 ) or {}
-                is_pinned = bool(info.get("pinned") or persisted_entry.get("pinned"))
-                pinned_reason = info.get("pinned_reason") or persisted_entry.get("pinned_reason")
-                upstream_bad_hash = info.get("upstream_incompatible_hash") or persisted_entry.get(
-                    "upstream_incompatible_hash"
-                )
+                if pin_snapshot is not None and pin_snapshot.get("pinned"):
+                    is_pinned = True
+                    pinned_reason = pin_snapshot.get("pinned_reason")
+                    upstream_bad_hash = pin_snapshot.get("upstream_incompatible_hash")
+                else:
+                    is_pinned = bool(info.get("pinned") or persisted_entry.get("pinned"))
+                    pinned_reason = info.get("pinned_reason") or persisted_entry.get(
+                        "pinned_reason"
+                    )
+                    upstream_bad_hash = info.get(
+                        "upstream_incompatible_hash"
+                    ) or persisted_entry.get("upstream_incompatible_hash")
 
                 if is_pinned and updatable and remote_hash:
                     if pinned_reason == PinReason.MANUAL.value:
@@ -5593,20 +8975,56 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         comp_report = await self.async_validate_local_blueprint_compatibility(
                             rel_path_val, path, remote_content
                         )
+                        pin_unchanged = (
+                            pin_snapshot is None
+                            or self._current_pin_snapshot(rel_path_val) == pin_snapshot
+                        )
                         if comp_report.severity is not None:
                             updatable = False
-                            if rel_path_val:
-                                persisted_record = self._persisted_metadata.setdefault(
-                                    rel_path_val, {}
-                                )
-                                persisted_record["upstream_incompatible_hash"] = remote_hash
-                            if self.data and path in self.data:
-                                self.data[path]["upstream_incompatible_hash"] = remote_hash
-                                self.data[path]["updatable"] = False
-                            await self._async_save_persisted_metadata()
+                            if rel_path_val and pin_unchanged:
+                                # Recheck refresh ownership and the pin
+                                # snapshot atomically before mutating, so
+                                # stale work cannot stamp incompatibility
+                                # over a newer pin or refresh.
+                                async with self._save_lock:
+                                    if self._is_current_refresh_item(
+                                        refresh_work
+                                    ) and self._current_pin_snapshot(rel_path_val) == (
+                                        pin_snapshot
+                                    ):
+                                        persisted_record = self._persisted_metadata.setdefault(
+                                            rel_path_val, {}
+                                        )
+                                        persisted_record["upstream_incompatible_hash"] = remote_hash
+                                        if self.data and path in self.data:
+                                            self.data[path]["upstream_incompatible_hash"] = (
+                                                remote_hash
+                                            )
+                                            self.data[path]["updatable"] = False
+                                        await self._async_save_metadata_locked(
+                                            force=True, skip_filter=True
+                                        )
                         else:
-                            await self.async_unpin_blueprint(rel_path_val, path)
-                            self._async_delete_incompatibility_issue(path)
+                            try:
+                                unpinned = await self.async_unpin_blueprint(
+                                    rel_path_val,
+                                    path,
+                                    expected_pin=pin_snapshot,
+                                    refresh_work=refresh_work,
+                                    raise_errors=True,
+                                )
+                            except HomeAssistantError:
+                                # Fetch this clean revision again to retry the unpin.
+                                new_etag = new_last_modified = None
+                                unpinned = False
+                                _LOGGER.warning(
+                                    "Could not save automatic unpin for %s", path, exc_info=True
+                                )
+                            if unpinned:
+                                self._async_delete_incompatibility_issue(path)
+                            else:
+                                # A changed or unconfirmed pin still blocks updates.
+                                updatable = False
         except (HomeAssistantError, InvalidBlueprint) as err:
             _LOGGER.warning(
                 "Invalid blueprint content from %s: %s",
@@ -5625,12 +9043,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             remote_hash = None
             last_error = format_error_message("processing_error", err)
 
-        if not last_error:
-            self._async_delete_withdrawn_issue(path)
-
         risks = await self._detect_risks_for_update(path, info, remote_content)
         if not self._is_current_refresh_item(refresh_work):
             return
+        if not last_error:
+            # Delete withdrawn issue only if still current.
+            self._async_delete_withdrawn_issue(path)
         if self.data and path in self.data:
             self.data[path]["breaking_risks"] = risks
 
@@ -5670,8 +9088,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         info: Mapping[str, object],
         remote_content: str,
         session: httpx.AsyncClient | None = None,
+        local_content: str | None = None,
     ) -> list[StructuredRisk]:
-        """Detect potential breaking changes for a blueprint update."""
+        """Detect potential breaking changes for a blueprint update.
+
+        ``local_content`` supplies the exact local revision to diff against
+        (e.g. a ``read_revision_snapshot`` capture); without it the file is
+        re-read by path.
+        """
         risks = []
         relative_path_obj = info.get("relative_path")
         if not isinstance(relative_path_obj, str) or not relative_path_obj:
@@ -5686,10 +9110,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             ]
         relative_path = relative_path_obj
 
-        if self.data and path in self.data:
+        # A missing live row must not skip risk detection when the caller
+        # supplied the reviewed snapshot content (the withdrawn-blueprint
+        # repair review): otherwise the review presents as risk-free
+        # without any breaking-change or consumer validation.
+        if (self.data and path in self.data) or local_content is not None:
             local_file = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative_path)
             try:
-                entity_ids = self._get_entities_using_blueprint(relative_path)
+                entity_ids = self._get_blueprint_consumers(relative_path)
                 if entity_ids is None:
                     raise HomeAssistantError("Could not determine blueprint consumers")
                 full_configs = self._get_entities_configs(entity_ids)
@@ -5701,7 +9129,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         {str(k): v for k, v in inp.items()} if isinstance(inp, dict) else {}
                     )
 
-                old_content = await self.hass.async_add_executor_job(read_local_file, local_file)
+                old_content = local_content
+                if old_content is None:
+                    old_content = await self.hass.async_add_executor_job(
+                        read_local_file, local_file
+                    )
                 if old_content:
                     risks = self._detect_breaking_changes(old_content, remote_content, configs)
 
@@ -5768,7 +9200,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         relative_path_obj = info.get("relative_path")
         relative_path = relative_path_obj if isinstance(relative_path_obj, str) else None
-        in_use_entities = self._get_entities_using_blueprint(relative_path) if relative_path else []
+        in_use_entities = self._get_blueprint_consumers(relative_path) if relative_path else []
         has_compatibility_risk = any(
             risk.get("type") == BlueprintRiskType.COMPATIBILITY for risk in risks
         )
@@ -5792,10 +9224,40 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             )
             return True
 
+        if relative_path and await self._async_is_blueprint_pinned(relative_path):
+            persisted_pin = self._persisted_metadata.get(relative_path, {})
+            runtime_pin = self.data.get(path, {}) if self.data else {}
+            if (
+                persisted_pin.get("pinned_reason") == PinReason.MANUAL.value
+                or runtime_pin.get("pinned_reason") == PinReason.MANUAL.value
+            ):
+                _LOGGER.debug("Blueprint %s became manually pinned; suppressing auto-update", path)
+                if self.data and path in self.data:
+                    self.data[path]["updatable"] = False
+                return True
+
         local_file_hash = info.get("local_file_hash")
         if not isinstance(local_file_hash, str):
             _LOGGER.error("Cannot auto-update %s without a scanned local file hash", path)
             return False
+
+        install_progress = BlueprintInstallProgress()
+
+        def _attempt_still_owns_row() -> bool:
+            """Return whether no newer commit superseded this attempt's row."""
+            if install_progress.revision is None:
+                return True
+            if self._file_revisions.get(os.path.realpath(path)) != install_progress.revision:
+                return False
+            row = self.data.get(path) if self.data else None
+            row_hash = row.get("local_file_hash") if isinstance(row, dict) else None
+            committed_hash = (
+                install_progress.file_result.content_hash
+                if install_progress.file_result is not None
+                else None
+            )
+            owned_hashes = {value for value in (committed_hash, local_file_hash) if value}
+            return not (isinstance(row_hash, str) and owned_hashes and row_hash not in owned_hashes)
 
         try:
             await self.async_install_blueprint(
@@ -5810,6 +9272,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 source_url=source_url,
                 file_precondition=FileRevisionPrecondition.existing(local_file_hash),
                 refresh_work=refresh_work,
+                install_progress=install_progress,
             )
             name_val = info.get("name")
             if isinstance(name_val, str):
@@ -5822,6 +9285,120 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             return True
         except Exception as err:
             _LOGGER.exception("Auto-update failed for %s", path)
+            if install_progress.committed and install_progress.file_result is None:
+                # Unverified commit: reconcile reload, stamp nothing.
+                domain_val = info.get("domain")
+                domain_str = str(domain_val) if domain_val else FunctionalDomain.AUTOMATION
+                try:
+                    await _await_owned_task(
+                        asyncio.ensure_future(self.async_reconcile_reload_services([domain_str]))
+                    )
+                except Exception:
+                    _LOGGER.exception(
+                        "Committed-unverified auto-update reload reconcile failed for %s", path
+                    )
+                if self.data and path in self.data and _attempt_still_owns_row():
+                    self.data[path].update(
+                        {
+                            "updatable": True,
+                            "update_blocking_reason": BlueprintBlockingReason.SYSTEM_ERROR,
+                            "auto_update_last_error": sanitize_error_detail(str(err)),
+                        }
+                    )
+                return True
+            if install_progress.committed:
+                # Committed: retry owned finalization, report installed only if it lands.
+                retry_succeeded = False
+                try:
+                    prepared = install_progress.prepared
+                    file_result = install_progress.file_result
+                    if (
+                        prepared is not None
+                        and file_result is not None
+                        and _attempt_still_owns_row()
+                    ):
+                        # A surviving staged marker means the first finalize
+                        # failed before retiring it and firing the event.
+                        # Finalize only this attempt's marker: reacquire the path
+                        # lock and re-verify revision, marker hash, and active file.
+                        real_path = os.path.realpath(path)
+                        async with (
+                            self._hold_scan_publication(real_path),
+                            self._file_store.transaction(real_path),
+                        ):
+                            marker = self._staged_sources.get(prepared.relative_path)
+                            committed_hash = file_result.content_hash
+                            active_hash = await self.hass.async_add_executor_job(
+                                self._file_store.hash_file_if_regular,
+                                os.path.realpath(path),
+                            )
+                            if (
+                                marker is not None
+                                and marker.get("local_file_hash") == committed_hash
+                                and active_hash == committed_hash
+                                and _attempt_still_owns_row()
+                            ):
+                                await _await_owned_task(
+                                    asyncio.ensure_future(
+                                        self._async_finalize_blueprint_install(
+                                            path,
+                                            prepared,
+                                            file_result,
+                                            etag=new_etag,
+                                            last_modified=new_last_modified,
+                                            is_auto_update=True,
+                                        )
+                                    )
+                                )
+                                retry_succeeded = True
+                except Exception:
+                    _LOGGER.exception("Committed auto-update metadata retry failed for %s", path)
+                committed_hash = (
+                    install_progress.file_result.content_hash
+                    if install_progress.file_result is not None
+                    else None
+                )
+                if not retry_succeeded:
+                    # Keep the last published identity: the worker's digest
+                    # alone does not confirm the active file at finalization.
+                    if self.data and path in self.data and _attempt_still_owns_row():
+                        self.data[path].update(
+                            {
+                                "updatable": True,
+                                "update_blocking_reason": BlueprintBlockingReason.SYSTEM_ERROR,
+                                "auto_update_last_error": sanitize_error_detail(str(err)),
+                            }
+                        )
+                    return True
+                if not _attempt_still_owns_row():
+                    return True
+                if self.data and path in self.data:
+                    self.data[path].update(
+                        {
+                            "updatable": False,
+                            "remote_hash": remote_hash,
+                            "remote_content": None,
+                            "invalid_remote_hash": None,
+                            "update_blocking_reason": None,
+                            "etag": new_etag,
+                            "last_modified": new_last_modified,
+                            "auto_update_last_error": None,
+                            **(
+                                {"local_file_hash": committed_hash}
+                                if committed_hash is not None
+                                else {}
+                            ),
+                        }
+                    )
+                name_val = info.get("name")
+                if isinstance(name_val, str):
+                    results_to_notify.append(name_val)
+                domain_val = info.get("domain")
+                updated_domains.add(str(domain_val) if domain_val else FunctionalDomain.AUTOMATION)
+                return True
+            if not self._is_current_refresh_item(refresh_work):
+                # Superseded while installing: never stamp the newer row.
+                return True
             if self.data and path in self.data:
                 self.data[path].update(
                     {
@@ -6022,17 +9599,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         return content, new_etag, new_last_modified
 
     @property
-    def _last_request_time(self) -> float:
-        """Compatibility property for tests."""
-        return max(self._last_request_times.values(), default=0.0)
-
-    @_last_request_time.setter
-    def _last_request_time(self, val: float) -> None:
-        """Compatibility property setter for tests."""
-        self._last_request_times.clear()
-        self._last_request_times["_default_"] = val
-
-    @property
     def check_compatibility(self) -> bool:
         """Return whether to check blueprint compatibility."""
         if not self.config_entry:
@@ -6047,6 +9613,25 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             )
         )
 
+    def _has_inactive_incompatibility_issue(self) -> bool:
+        """Return whether an inactive incompatibility issue still needs checking.
+
+        Non-persistent issues reload as inactive entries with cleared data
+        after restart; their deterministic ID still identifies the affected
+        blueprint, so the guard must recheck them.
+        """
+        issue_registry = ir.async_get(self.hass)
+        for (iss_domain, iss_id), issue_entry in issue_registry.issues.items():
+            if iss_domain != DOMAIN:
+                continue
+            if issue_entry.active is not False:
+                continue
+            if issue_entry.dismissed_version is not None:
+                continue
+            if self._is_incompatible_blueprint_issue(iss_domain, iss_id, issue_entry):
+                return True
+        return False
+
     async def async_check_ha_version_update(self, force: bool = False) -> bool:
         """Check if Home Assistant or integration version has changed since last recorded version.
 
@@ -6059,7 +9644,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """
         current_version = get_ha_version(self.hass)
         current_integ_version = await get_integration_version(self.hass)
-        if force:
+        if force or self._guard_pass_incomplete:
+            return True
+        if self._has_inactive_incompatibility_issue():
             return True
         if self._last_ha_version is None:
             return True
@@ -6075,20 +9662,133 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             or self._last_integration_version != current_integ_version
         )
 
-    async def async_save_ha_version(self, version: str) -> None:
-        """Persist the validated Home Assistant and integration version to storage.
+    async def _async_matches_compatibility_evidence(self, expected: dict[str, str]) -> bool:
+        """Check that the eligible files still match a compatibility pass."""
 
-        Args:
-            version: Home Assistant version string to store.
+        def _matches() -> bool:
+            """Read file-set and revision evidence in the executor."""
+            eligible = set(self._eligible_blueprint_paths(self.hass, True))
+            if {relative for _, relative, _ in eligible} != expected.keys():
+                return False
+            signatures = {
+                path: self._file_store._file_identity(os.lstat(path)) for path, _, _ in eligible
+            }
+            if not all(
+                self._file_store.hash_file_if_regular(path) == expected[relative]
+                for path, relative, _ in eligible
+            ):
+                return False
+            if set(self._eligible_blueprint_paths(self.hass, True)) != eligible:
+                return False
+            return all(
+                self._file_store._file_identity(os.lstat(path)) == signature
+                for path, signature in signatures.items()
+            )
 
-        """
-        self._last_ha_version = version
+        try:
+            return await self.hass.async_add_executor_job(_matches)
+        except (OSError, FileRevisionMismatchError):
+            return False
+
+    async def async_save_ha_version(
+        self,
+        version: str,
+        expected_generation: int | None = None,
+        *,
+        expected_cancel_generation: int | None = None,
+        validated_files: dict[str, str] | None = None,
+    ) -> bool:
+        """Confirm a compatibility stamp for the file set the guard validated."""
+
+        def _owns_pass() -> bool:
+            """Check refresh and cancellation ownership."""
+            return (
+                expected_generation is None or self._refresh_generation == expected_generation
+            ) and (
+                expected_cancel_generation is None
+                or self._guard_cancel_generation == expected_cancel_generation
+            )
+
         integ_version = await get_integration_version(self.hass)
-        if integ_version != UNKNOWN_VERSION:
-            self._last_integration_version = integ_version
-        elif self._last_integration_version == UNKNOWN_VERSION:
-            self._last_integration_version = None
-        await self._async_save_persisted_metadata()
+        async with self._save_lock:
+            if not self.setup_complete or not _owns_pass():
+                return False
+            previous = (self._last_ha_version, self._last_integration_version)
+            previous_evidence = self._version_evidence
+            attempted_integration = (
+                integ_version if integ_version != UNKNOWN_VERSION else previous[1]
+            )
+            attempt = (
+                version,
+                None if attempted_integration == UNKNOWN_VERSION else attempted_integration,
+            )
+
+            async def _check_pass() -> bool:
+                """Recheck the reviewed bytes and ownership after a write."""
+                if (
+                    not _owns_pass()
+                    or (self._last_ha_version, self._last_integration_version) != previous
+                ):
+                    return False
+                if (
+                    validated_files is not None
+                    and not await self._async_matches_compatibility_evidence(validated_files)
+                ):
+                    return False
+                return (
+                    _owns_pass()
+                    and (self._last_ha_version, self._last_integration_version) == previous
+                )
+
+            async def _restore_stamp() -> None:
+                """Keep a rejected stamp retryable even if compensation fails."""
+                self._guard_pass_incomplete = True
+                try:
+                    await self._async_save_metadata_locked(
+                        force=True,
+                        raise_errors=True,
+                        version_overrides=(self._last_ha_version, self._last_integration_version),
+                        version_evidence=previous_evidence,
+                    )
+                except HomeAssistantError:
+                    _LOGGER.warning("Rejected compatibility stamp rollback was not confirmed")
+
+            # Write a provisional stamp first. If the write lands while the
+            # guard is invalidated, its marker forces validation after restart.
+            provisional = asyncio.ensure_future(
+                self._async_save_metadata_locked(
+                    force=True,
+                    raise_errors=True,
+                    version_overrides=attempt,
+                    version_evidence=True,
+                    adopt_version=False,
+                )
+            )
+            try:
+                await _await_owned_save(provisional)
+                if await _check_pass():
+                    await _await_owned_save(
+                        asyncio.ensure_future(
+                            self._async_save_metadata_locked(
+                                force=True,
+                                raise_errors=True,
+                                version_overrides=attempt,
+                                version_evidence=validated_files,
+                                adopt_version=False,
+                            )
+                        )
+                    )
+                    if await _check_pass():
+                        self._last_ha_version, self._last_integration_version = attempt
+                        return True
+            except HomeAssistantError:
+                if provisional.exception() is not None:
+                    return False
+            except asyncio.CancelledError:
+                await _await_owned_shielded(asyncio.ensure_future(_restore_stamp()))
+                raise
+            await _await_owned_save(asyncio.ensure_future(_restore_stamp()))
+            return False
 
     async def _apply_request_pacing(self, url: str) -> None:
         """Enforce a random pacing delay between outbound HTTP requests per domain.
@@ -6415,20 +10115,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
     @staticmethod
     def _read_blueprint_file(full_path: str) -> tuple[str, str]:
-        """Read a blueprint file, decode as UTF-8, and compute physical SHA-256 hash.
-
-        Handles binary bytes (standard runtime) and str mocks (unit test fixtures).
-        """
-        with open(full_path, "rb") as f:
-            raw_bytes = f.read()
-
-        if isinstance(raw_bytes, bytes):
-            content = raw_bytes.decode("utf-8")
-            file_hash = hashlib.sha256(raw_bytes).hexdigest()
-        else:
-            content = str(raw_bytes)
-            file_hash = hashlib.sha256(content.encode("utf-8")).hexdigest()
-
+        """Read and hash one verified regular-file revision without blocking on pipes."""
+        content, revision = BlueprintFileStore.read_revision_snapshot(full_path)
+        file_hash = revision.content_hash
+        if file_hash is None:
+            raise FileRevisionMismatchError("Missing hash for scanned blueprint")
         return content, file_hash
 
     @staticmethod
@@ -6437,8 +10128,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         context: BlueprintScanContext,
     ) -> BlueprintMetadata | None:
         """Scan and process a single blueprint file."""
-        if os.path.islink(full_path):
-            _LOGGER.warning("Skipping blueprint symlink: %s", full_path)
+        try:
+            if not stat.S_ISREG(os.lstat(full_path).st_mode):
+                return None
+        except OSError:
+            if not BlueprintFileStore.path_is_absent(full_path):
+                context.conflicts.add(full_path)
             return None
         real_full_path = os.path.realpath(full_path)
         try:
@@ -6473,9 +10168,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             ):
                 return None
 
-            backups_count = BlueprintUpdateCoordinator._count_backups_sync(
-                real_full_path, context.max_backups
-            )
+            backups_count = BlueprintFileStore.count_backups(real_full_path, context.max_backups)
             return {
                 **parsed_data,
                 "relative_path": relative_path,
@@ -6486,6 +10179,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             return None
         except ValueError as err:
             _LOGGER.warning("Skipping invalid blueprint at %s: %s", full_path, err)
+            return None
+        except FileRevisionMismatchError:
+            if not BlueprintFileStore.path_is_absent(full_path):
+                context.conflicts.add(full_path)
+            _LOGGER.debug("Blueprint revision unavailable during scan: %s", full_path)
             return None
         except OSError:
             _LOGGER.exception("Error reading blueprint at %s", full_path)
@@ -6500,9 +10198,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
     ) -> dict[str, BlueprintMetadata]:
         """Scan the blueprints directory for YAML files with source_url."""
         blueprint_path: str = hass.config.path(BLUEPRINTS_DATA_DIR)
-        found_blueprints: dict[str, BlueprintMetadata] = {}
+        found_blueprints = _ScannedBlueprints()
 
-        if not os.path.isdir(blueprint_path):
+        if not BlueprintUpdateCoordinator._scan_directory_exists(blueprint_path):
             _LOGGER.debug("Blueprints directory not found: %s", blueprint_path)
             return found_blueprints
 
@@ -6516,16 +10214,17 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             filter_mode=filter_mode,
             selected_set=selected_set,
             max_backups=max_backups,
+            conflicts=found_blueprints.conflicts,
         )
 
         for domain in ALLOWED_RELOAD_DOMAINS:
             domain_path = os.path.join(blueprint_path, domain)
-            if not os.path.isdir(domain_path):
+            if not BlueprintUpdateCoordinator._scan_directory_exists(domain_path):
                 continue
 
             for root, _, files in os.walk(domain_path):
                 for file in files:
-                    if not file.endswith(YAML_EXTENSIONS):
+                    if not file.lower().endswith(YAML_EXTENSIONS):
                         continue
 
                     full_path = os.path.join(root, file)
@@ -6550,21 +10249,99 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             content = validated_content
             if content is None:
                 content = BlueprintFileStore.read_backup(real_path, version)
-            result = BlueprintFileStore.restore(
+            result = BlueprintFileStore.install(
                 real_path,
                 content,
                 max_backups,
+                create_backup=True,
                 precondition=precondition,
+                restoring=True,
             )
             return True, "success", result.backups_count
         except FileNotFoundError:
             return False, "missing_backup", 0
+        except FileReplacementVerificationError as err:
+            _LOGGER.error("Blueprint restore committed but unverified at %s: %s", real_path, err)
+            return False, _RESTORE_COMMITTED_UNVERIFIED, 0
         except FileRevisionMismatchError as err:
             _LOGGER.warning("Rejected stale blueprint restore at %s: %s", real_path, err)
             return False, _RESTORE_REVISION_MISMATCH, 0
+        except FileClaimRollbackIncompleteError as err:
+            _LOGGER.warning("Blueprint restore rollback incomplete at %s: %s", real_path, err)
+            return False, _RESTORE_ROLLBACK_INCOMPLETE, 0
         except (OSError, ValueError) as err:
             _LOGGER.exception("Filesystem error during blueprint restoration: %s", err)
             return False, "system_error", 0
+
+    @staticmethod
+    def _scan_directory_exists(path: str) -> bool:
+        """Treat missing scan directories as absent without hiding I/O failures."""
+        try:
+            return stat.S_ISDIR(os.stat(path).st_mode)
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _eligible_blueprint_paths(
+        hass: HomeAssistant, include_claim_targets: bool = False
+    ) -> list[tuple[str, str, str]]:
+        """List eligible blueprint files as (full_path, relative_path, domain)."""
+        blueprint_path = hass.config.path(BLUEPRINTS_DATA_DIR)
+        if not BlueprintUpdateCoordinator._scan_directory_exists(blueprint_path):
+            return []
+        real_blueprint_path = os.path.realpath(blueprint_path)
+        eligible: list[tuple[str, str, str]] = []
+        walk_errors: list[OSError] = []
+        for domain in ALLOWED_RELOAD_DOMAINS:
+            domain_path = os.path.join(blueprint_path, domain)
+            if not BlueprintUpdateCoordinator._scan_directory_exists(domain_path):
+                continue
+            for root, _, files in os.walk(domain_path, onerror=walk_errors.append):
+                for file in files:
+                    claim_target = (
+                        BlueprintFileStore._parse_claim_target_name(file)
+                        if include_claim_targets
+                        else None
+                    )
+                    file = claim_target or file
+                    if not file.lower().endswith(YAML_EXTENSIONS):
+                        continue
+                    full_path = os.path.join(root, file)
+                    if claim_target is not None:
+                        # A claim protects its original name even if a symlink
+                        # now occupies it. Resolve only the containing directory.
+                        parent = get_blueprint_relative_path(hass, root)
+                        if parent:
+                            eligible.append((full_path, f"{parent}/{file}", domain))
+                        continue
+                    if os.path.islink(full_path):
+                        continue
+                    real_full_path = os.path.realpath(full_path)
+                    try:
+                        if (
+                            os.path.commonpath([real_full_path, real_blueprint_path])
+                            != real_blueprint_path
+                        ):
+                            continue
+                    except (ValueError, OSError):
+                        continue
+                    try:
+                        if not stat.S_ISREG(os.lstat(full_path).st_mode):
+                            continue
+                    except FileNotFoundError:
+                        continue
+                    except OSError:
+                        # Let the per-file reader report the error.
+                        pass
+                    relative_path = get_blueprint_relative_path(hass, full_path)
+                    if not relative_path:
+                        continue
+                    eligible.append((full_path, relative_path, domain))
+        if walk_errors:
+            raise OSError(f"Could not scan blueprint directory: {walk_errors[0]}") from walk_errors[
+                0
+            ]
+        return eligible
 
     @staticmethod
     def _scan_all_local_blueprint_files_sync(
@@ -6581,94 +10358,60 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             Dictionary of blueprint metadata indexed by full file path.
 
         """
-        blueprint_path = hass.config.path(BLUEPRINTS_DATA_DIR)
         found: dict[str, dict[str, object]] = {}
-        if not os.path.isdir(blueprint_path):
-            return found
 
-        real_blueprint_path = os.path.realpath(blueprint_path)
+        eligible = BlueprintUpdateCoordinator._eligible_blueprint_paths(hass)
+        for full_path, relative_path, domain in eligible:
+            try:
+                content, file_hash = BlueprintUpdateCoordinator._read_blueprint_file(full_path)
+                bp_dict: dict[str, object] = {}
+                with contextlib.suppress(HomeAssistantError):
+                    parsed = yaml_util.parse_yaml(content)
+                    if isinstance(parsed, dict):
+                        bp_dict = parsed
+                bp_info = bp_dict.get("blueprint")
+                if not isinstance(bp_info, dict):
+                    bp_info = {}
 
-        for domain in ALLOWED_RELOAD_DOMAINS:
-            domain_path = os.path.join(blueprint_path, domain)
-            if not os.path.isdir(domain_path):
-                continue
+                raw_name = bp_info.get("name")
+                name = (
+                    raw_name.strip()
+                    if isinstance(raw_name, str) and raw_name.strip()
+                    else os.path.basename(full_path)
+                )
+                source_url = bp_info.get("source_url")
+                clean_url = (
+                    source_url.strip() if isinstance(source_url, str) and source_url.strip() else ""
+                )
+                func_domain = normalize_domain(bp_info.get("domain") or domain)
 
-            for root, _, files in os.walk(domain_path):
-                for file in files:
-                    if not file.endswith(YAML_EXTENSIONS):
-                        continue
-
-                    full_path = os.path.join(root, file)
-                    if os.path.islink(full_path):
-                        continue
-                    real_full_path = os.path.realpath(full_path)
-                    try:
-                        if (
-                            os.path.commonpath([real_full_path, real_blueprint_path])
-                            != real_blueprint_path
-                        ):
-                            continue
-                    except (ValueError, OSError):
-                        continue
-
-                    relative_path = get_blueprint_relative_path(hass, full_path)
-                    if not relative_path:
-                        continue
-
-                    try:
-                        content, file_hash = BlueprintUpdateCoordinator._read_blueprint_file(
-                            full_path
-                        )
-                        bp_dict: dict[str, object] = {}
-                        with contextlib.suppress(HomeAssistantError):
-                            parsed = yaml_util.parse_yaml(content)
-                            if isinstance(parsed, dict):
-                                bp_dict = parsed
-                        bp_info = bp_dict.get("blueprint")
-                        if not isinstance(bp_info, dict):
-                            bp_info = {}
-
-                        raw_name = bp_info.get("name")
-                        name = (
-                            raw_name.strip()
-                            if isinstance(raw_name, str) and raw_name.strip()
-                            else os.path.basename(full_path)
-                        )
-                        source_url = bp_info.get("source_url")
-                        clean_url = (
-                            source_url.strip()
-                            if isinstance(source_url, str) and source_url.strip()
-                            else ""
-                        )
-                        func_domain = normalize_domain(bp_info.get("domain") or domain)
-
-                        found[full_path] = {
-                            "name": name,
-                            "domain": func_domain,
-                            "source_url": clean_url,
-                            "relative_path": relative_path,
-                            "path": full_path,
-                            "content": content,
-                            "local_file_hash": file_hash,
-                            "local_hash": (
-                                hash_content(content, clean_url, expected_domain=func_domain)
-                                if clean_url
-                                else file_hash
-                            ),
-                        }
-                    except (HomeAssistantError, ValueError, OSError) as err:
-                        _LOGGER.warning(
-                            "Failed to read local blueprint file %s during scan: %s",
-                            full_path,
-                            err,
-                        )
-                        found[full_path] = {
-                            "name": os.path.basename(full_path),
-                            "domain": domain,
-                            "relative_path": relative_path,
-                            "path": full_path,
-                            "scan_error": str(err),
-                        }
+                found[full_path] = {
+                    "name": name,
+                    "domain": func_domain,
+                    "source_url": clean_url,
+                    "relative_path": relative_path,
+                    "path": full_path,
+                    "content": content,
+                    "local_file_hash": file_hash,
+                    "local_hash": (
+                        hash_content(content, clean_url, expected_domain=func_domain)
+                        if clean_url
+                        else file_hash
+                    ),
+                }
+            except (HomeAssistantError, ValueError, OSError) as err:
+                _LOGGER.warning(
+                    "Failed to read local blueprint file %s during scan: %s",
+                    full_path,
+                    err,
+                )
+                found[full_path] = {
+                    "name": os.path.basename(full_path),
+                    "domain": domain,
+                    "relative_path": relative_path,
+                    "path": full_path,
+                    "scan_error": str(err),
+                }
 
         return found
 
@@ -7340,8 +11083,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             )
             return None
 
-        modernized = modernize_legacy_blueprint_yaml(
-            content, domain, dynamic_replacements=dynamic_replacements
+        # Modernization is CPU-bound (repeated whole-document YAML composes);
+        # keep it off the event loop so a large blueprint cannot stall HA.
+        modernized: str = await self.hass.async_add_executor_job(
+            modernize_legacy_blueprint_yaml, content, domain, dynamic_replacements
         )
         if modernized == content:
             return None
@@ -7393,23 +11138,53 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """Schedule post-HA-update compatibility check as a background task.
 
         Args:
-            force: If True, execute check even if version hasn't changed.
+            force: If True, cancel any running pass and run a fresh one.
 
         Returns:
             Created or currently running asyncio.Task, or None if disabled.
-
         """
+        if getattr(self, "_shutdown_requested", False):
+            # A shutting-down coordinator must not resurrect background work
+            # (e.g. an options listener racing unload): the cancel generation
+            # was already bumped by shutdown, so a new pass would not abort.
+            _LOGGER.debug("Post-HA-update compatibility guard not scheduled: shutting down")
+            return None
         if not self.check_compatibility and not force:
             _LOGGER.debug("Post-HA-update compatibility guard is disabled")
             return None
 
-        if self._post_ha_update_task and not self._post_ha_update_task.done():
+        previous_task = self._post_ha_update_task
+        if previous_task and not previous_task.done() and not force:
             _LOGGER.debug("Post-HA-update compatibility guard task is already running")
-            return self._post_ha_update_task
+            return previous_task
 
         async def _run_guard() -> None:
-            """Run guard coroutine, log unexpected exceptions, and clear task reference."""
+            """Cancel the predecessor if forced, then run the guard pass."""
             try:
+                if force and previous_task is not None and not previous_task.done():
+                    previous_task.cancel()
+                    # Shielded wait: the predecessor's own cancellation is
+                    # absorbed so this forced successor can run, while our
+                    # own cancellation propagates (distinguished via
+                    # ``cancelling()``: predecessor-finished cancellation
+                    # leaves it at zero, ours leaves it positive). The
+                    # wait lives inside the cleanup scope below so a
+                    # propagated cancellation still clears the task ref.
+                    while not previous_task.done():
+                        try:
+                            await asyncio.shield(previous_task)
+                        except asyncio.CancelledError:
+                            current_task = asyncio.current_task()
+                            if current_task is not None and current_task.cancelling():
+                                raise
+                            if previous_task.done():
+                                break
+                            raise
+                        except Exception:
+                            break
+                    current_task = asyncio.current_task()
+                    if current_task is not None and current_task.cancelling():
+                        raise asyncio.CancelledError
                 await self.async_run_post_update_compatibility_guard(force=force)
             except asyncio.CancelledError:
                 _LOGGER.debug("Post-HA-update compatibility guard task was cancelled")
@@ -7423,26 +11198,54 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 if asyncio.current_task() is self._post_ha_update_task:
                     self._post_ha_update_task = None
 
-        self._post_ha_update_task = self.hass.async_create_background_task(
+        guard_task = self.hass.async_create_background_task(
             _run_guard(),
             name=f"{DOMAIN}_post_ha_update_check",
         )
-        return self._post_ha_update_task
+        self._post_ha_update_task = guard_task
+        # An eagerly completed task already ran its cleanup before the
+        # assignment above; clear the stale slot so it cannot linger.
+        if guard_task.done() and self._post_ha_update_task is guard_task:
+            self._post_ha_update_task = None
+        return guard_task
+
+    async def async_cancel_post_update_compatibility_guard(self) -> None:
+        """Cancel and await the running guard pass, preserving any replacement."""
+        # Invalidate even untracked manual runs before touching the task.
+        self._guard_cancel_generation = getattr(self, "_guard_cancel_generation", 0) + 1
+        task = self._post_ha_update_task
+        if task is None or task.done():
+            return
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        if self._post_ha_update_task is task:
+            self._post_ha_update_task = None
 
     async def async_run_post_update_compatibility_guard(self, force: bool = False) -> None:
         """Run compatibility guard check across all installed local blueprints.
 
-        Called automatically on Home Assistant startup after core update.
+        The whole pass reruns when a refresh lands during it, so findings
+        and the HA version are never persisted from a stale scan.
 
         Args:
             force: If True, execute check even if version hasn't changed.
-
         """
         if not self.check_compatibility and not force:
             _LOGGER.debug("Post-HA-update compatibility guard is disabled")
             return
 
+        # Capture the generation before waiting for the lock: a disable
+        # (or unload/shutdown) landing while this request queues must
+        # invalidate it instead of being adopted as its starting point.
+        # A request started after that transition captures the new
+        # generation and may still run with ``force=True``.
+        cancel_generation = self._guard_cancel_generation
         async with self._post_ha_update_lock:
+            if cancel_generation != self._guard_cancel_generation:
+                self._guard_pass_incomplete = True
+                _LOGGER.debug("Compatibility guard request superseded while waiting for lock")
+                return
             should_run = await self.async_check_ha_version_update(force=force)
             if not should_run:
                 _LOGGER.debug(
@@ -7454,134 +11257,564 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 "Running post-HA-update blueprint compatibility guard for version %s",
                 get_ha_version(self.hass),
             )
+
+            async def _matches_scanned_revision(
+                full_path: str, scanned_info: Mapping[str, object]
+            ) -> bool:
+                """Return whether the file still has the hash and revision scanned."""
+                real_path = os.path.realpath(full_path)
+                if real_path in self._inflight_counts:
+                    return False
+                expected_hash = scanned_info.get("local_file_hash")
+                if not isinstance(expected_hash, str):
+                    return True
+                revision = self._file_revisions.get(real_path, 0)
+                try:
+                    current_hash = await self.hass.async_add_executor_job(
+                        self._file_store.hash_file_if_regular,
+                        full_path,
+                    )
+                except (OSError, FileRevisionMismatchError):
+                    return False
+                if (
+                    real_path in self._inflight_counts
+                    or self._file_revisions.get(real_path, 0) != revision
+                ):
+                    return False
+                return current_hash == expected_hash
+
             completed_cleanly = False
+            pass_generation: int | None = None
+            validated_files: dict[str, str] = {}
             try:
-                all_blueprints = await self.async_scan_all_local_blueprint_files()
-                has_failures = False
-
-                for full_path, bp_info in all_blueprints.items():
-                    await asyncio.sleep(0)  # Yield to event loop
-                    if not isinstance(bp_info, dict) or bp_info.get("scan_error"):
-                        has_failures = True
-                        continue
-                    rel_path_obj = bp_info.get("relative_path")
-                    rel_path = (
-                        str(rel_path_obj)
-                        if rel_path_obj
-                        else get_blueprint_relative_path(self.hass, full_path)
-                    )
-                    if not rel_path:
-                        _LOGGER.debug(
-                            "Ignoring invalid or unsafe blueprint path during "
-                            "post-update compatibility check: %s",
-                            full_path,
-                        )
-                        continue
-                    content = str(bp_info.get("content") or "")
-                    domain = normalize_domain(bp_info.get("domain"))
-                    local_hash = str(
-                        bp_info.get("local_hash") or bp_info.get("local_file_hash") or ""
-                    )
-
-                    persisted_meta = self._persisted_metadata.get(rel_path) or {}
-                    dismissed_data = persisted_meta.get("dismissed_warning")
-                    if isinstance(dismissed_data, dict):
-                        dismissed_at_hash = dismissed_data.get("dismissed_at_hash")
-                        dismissed_at_ha_version = dismissed_data.get("dismissed_at_ha_version")
-                        current_ha_version = get_ha_version(self.hass)
-                        if (
-                            local_hash != dismissed_at_hash
-                            or current_ha_version != dismissed_at_ha_version
-                        ):
-                            await self.async_set_dismissed_warning(rel_path, full_path, None)
-                            dismissed_data = None
-
+                while True:
+                    if cancel_generation != self._guard_cancel_generation:
+                        self._guard_pass_incomplete = True
+                        _LOGGER.debug("Compatibility guard cancelled by disable; aborting pass")
+                        break
+                    pass_generation = self._refresh_generation
+                    mutation_epochs = dict(self._scan_mutation_epochs)
+                    inflight_paths = set(self._inflight_counts)
+                    has_failures = False
+                    # Issue changes are collected, not applied, until the
+                    # generation recheck passes: a refresh landing mid-pass
+                    # discards the whole stale changeset and reruns.
+                    pending_creates: list[
+                        tuple[
+                            str,
+                            CompatibilityReport,
+                            Mapping[str, object],
+                            tuple[str, str] | None,
+                            dict[str, object],
+                        ]
+                    ] = []
+                    pending_deletes: list[tuple[str, Mapping[str, object]]] = []
                     try:
-                        async with asyncio.timeout(_POST_UPDATE_GUARD_TIMEOUT):
-                            report = await self.async_validate_local_blueprint_compatibility(
-                                rel_path, full_path, content
-                            )
-                            if not report.severity:
-                                self._async_delete_incompatibility_issue(full_path)
-                                continue
-
-                            if (
-                                report.severity == IncompatibilitySeverity.DEPRECATION
-                                and isinstance(dismissed_data, dict)
-                            ):
-                                # User dismissed this warning for this file hash and HA version
-                                continue
-
-                            candidate = await self.async_generate_modernized_candidate(
-                                rel_path,
-                                full_path,
-                                content,
-                                domain,
-                                dynamic_replacements=report.renamed_keys,
-                            )
-                            self._async_create_incompatibility_issue(
-                                full_path, report, info=bp_info, candidate=candidate
-                            )
-                    except TimeoutError:
-                        has_failures = True
+                        all_blueprints = await self.async_scan_all_local_blueprint_files()
+                    except OSError as err:
+                        self._guard_pass_incomplete = True
                         _LOGGER.warning(
-                            "Post-HA-update compatibility check timed out for %s after %ss",
-                            rel_path,
-                            _POST_UPDATE_GUARD_TIMEOUT,
+                            "Compatibility guard scan incomplete; withholding clean completion: %s",
+                            err,
                         )
-                    except Exception as err:
-                        has_failures = True
-                        _LOGGER.exception(
-                            "Error inspecting compatibility for %s: %s", rel_path, err
-                        )
+                        break
 
-                if not has_failures:
-                    completed_cleanly = True
-                    valid_issue_ids: set[str] = set()
-                    for full_path, info in all_blueprints.items():
-                        if not isinstance(info, dict):
+                    for full_path, bp_info in all_blueprints.items():
+                        await asyncio.sleep(0)  # Yield to event loop
+                        if not isinstance(bp_info, dict) or bp_info.get("scan_error"):
+                            has_failures = True
                             continue
-                        rel_path_obj = info.get("relative_path")
+                        rel_path_obj = bp_info.get("relative_path")
                         rel_path = (
                             str(rel_path_obj)
                             if rel_path_obj
                             else get_blueprint_relative_path(self.hass, full_path)
                         )
-                        if rel_path:
-                            valid_issue_ids.add(
-                                self.get_incompatible_issue_id(
-                                    rel_path, normalize_domain(info.get("domain"))
+                        if not rel_path:
+                            _LOGGER.debug(
+                                "Ignoring invalid or unsafe blueprint path during "
+                                "post-update compatibility check: %s",
+                                full_path,
+                            )
+                            continue
+                        content = str(bp_info.get("content") or "")
+                        domain = normalize_domain(bp_info.get("domain"))
+                        local_hash = str(
+                            bp_info.get("local_hash") or bp_info.get("local_file_hash") or ""
+                        )
+                        if not await _matches_scanned_revision(full_path, bp_info):
+                            has_failures = True
+                            _LOGGER.debug(
+                                "Skipping stale compatibility scan revision for %s", full_path
+                            )
+                            continue
+
+                        try:
+                            async with asyncio.timeout(_POST_UPDATE_GUARD_TIMEOUT):
+                                persisted_meta = self._persisted_metadata.get(rel_path) or {}
+                                dismissed_data = persisted_meta.get("dismissed_warning")
+                                current_ha_version = get_ha_version(self.hass)
+                                if isinstance(dismissed_data, dict) and (
+                                    local_hash != dismissed_data.get("dismissed_at_hash")
+                                    or current_ha_version
+                                    != dismissed_data.get("dismissed_at_ha_version")
+                                ):
+                                    raw_hash = bp_info.get("local_file_hash")
+                                    await self.async_set_dismissed_warning(
+                                        rel_path,
+                                        full_path,
+                                        expected_dismissal=dict(dismissed_data),
+                                        expected_cancel_generation=cancel_generation,
+                                        expected_file_hash=raw_hash
+                                        if isinstance(raw_hash, str)
+                                        else None,
+                                    )
+                                report = await self.async_validate_local_blueprint_compatibility(
+                                    rel_path, full_path, content
                                 )
+                                if not await _matches_scanned_revision(full_path, bp_info):
+                                    has_failures = True
+                                    _LOGGER.debug(
+                                        "Skipping stale compatibility findings for %s",
+                                        full_path,
+                                    )
+                                    continue
+                                if not report.severity:
+                                    pending_deletes.append((full_path, bp_info))
+                                    continue
+
+                                persisted_meta = self._persisted_metadata.get(rel_path) or {}
+                                dismissed_now = persisted_meta.get("dismissed_warning")
+                                if (
+                                    report.severity == IncompatibilitySeverity.DEPRECATION
+                                    and isinstance(dismissed_now, dict)
+                                    and dismissed_now.get("dismissed_at_hash") == local_hash
+                                    and dismissed_now.get("dismissed_at_ha_version")
+                                    == current_ha_version
+                                ):
+                                    continue
+                                candidate = await self.async_generate_modernized_candidate(
+                                    rel_path,
+                                    full_path,
+                                    content,
+                                    domain,
+                                    dynamic_replacements=report.renamed_keys,
+                                )
+                                if not await _matches_scanned_revision(full_path, bp_info):
+                                    has_failures = True
+                                    _LOGGER.debug(
+                                        "Skipping stale compatibility candidate for %s",
+                                        full_path,
+                                    )
+                                    continue
+                                pending_creates.append(
+                                    (
+                                        full_path,
+                                        report,
+                                        bp_info,
+                                        candidate,
+                                        self._current_pin_snapshot(rel_path),
+                                    )
+                                )
+                        except TimeoutError:
+                            has_failures = True
+                            _LOGGER.warning(
+                                "Post-HA-update compatibility check timed out for %s after %ss",
+                                rel_path,
+                                _POST_UPDATE_GUARD_TIMEOUT,
                             )
-                    issue_registry = ir.async_get(self.hass)
-                    for (iss_domain, iss_id), issue_entry in list(issue_registry.issues.items()):
-                        if (
-                            iss_domain == DOMAIN
-                            and self._is_incompatible_blueprint_issue(
-                                iss_domain, iss_id, issue_entry
+                        except Exception as err:
+                            has_failures = True
+                            _LOGGER.exception(
+                                "Error inspecting compatibility for %s: %s", rel_path, err
                             )
-                            and iss_id not in valid_issue_ids
-                        ):
-                            file_path: str | None = None
-                            if issue_entry is not None:
-                                data = getattr(issue_entry, "data", None)
-                                if isinstance(data, dict):
-                                    file_path = data.get("path")
-                                    if not file_path and (rel := data.get("relative_path")):
-                                        file_path = self.hass.config.path(
-                                            BLUEPRINTS_DATA_DIR, str(rel)
-                                        )
-                            if file_path and os.path.exists(file_path):
+
+                    if self._refresh_generation != pass_generation:
+                        _LOGGER.debug("Refresh landed during compatibility guard; rerunning pass")
+                        continue
+                    if cancel_generation != self._guard_cancel_generation:
+                        self._guard_pass_incomplete = True
+                        _LOGGER.debug("Compatibility guard disabled mid-pass; discarding results")
+                        break
+
+                    # Revalidate each queued result against the file's current
+                    # revision immediately before applying it: a file edited
+                    # after its validation must not publish stale findings,
+                    # and the pass must not record clean while it does.
+                    # Recheck the generation after each awaited final
+                    # verification, before applying: a refresh landing
+                    # during verification discards the remaining stale
+                    # applies and reruns the pass instead of pruning or
+                    # saving the version from stale findings.
+                    stale_generation = False
+                    for delete_path, delete_info in pending_deletes:
+                        matched = await _matches_scanned_revision(delete_path, delete_info)
+                        if cancel_generation != self._guard_cancel_generation:
+                            break
+                        if self._refresh_generation != pass_generation:
+                            stale_generation = True
+                            break
+                        if not matched:
+                            has_failures = True
+                            _LOGGER.debug(
+                                "Skipping stale compatibility deletion for %s", delete_path
+                            )
+                            continue
+                        self._async_delete_incompatibility_issue(delete_path)
+                    if not stale_generation and cancel_generation == self._guard_cancel_generation:
+                        for (
+                            create_path,
+                            create_report,
+                            create_info,
+                            create_candidate,
+                            create_pin_snapshot,
+                        ) in pending_creates:
+                            matched = await _matches_scanned_revision(create_path, create_info)
+                            if cancel_generation != self._guard_cancel_generation:
+                                break
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            if not matched:
                                 has_failures = True
-                                completed_cleanly = False
-                                _LOGGER.warning(
-                                    "Blueprint file %s still exists; skipping issue deletion "
-                                    "for %s and marking scan incomplete",
-                                    file_path,
-                                    iss_id,
+                                _LOGGER.debug(
+                                    "Skipping stale compatibility findings for %s", create_path
                                 )
                                 continue
-                            ir.async_delete_issue(self.hass, DOMAIN, iss_id)
+                            rel_obj = create_info.get("relative_path")
+                            create_rel = (
+                                str(rel_obj)
+                                if rel_obj
+                                else get_blueprint_relative_path(self.hass, create_path)
+                            )
+                            if (
+                                create_rel
+                                and self._current_pin_snapshot(create_rel) != create_pin_snapshot
+                            ):
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Skipping compatibility findings for %s; pin changed",
+                                    create_path,
+                                )
+                                continue
+                            # Apply-time dismissal recheck: skip deprecation only.
+                            if create_report.severity == IncompatibilitySeverity.DEPRECATION:
+                                dismissed_now = (
+                                    (self._persisted_metadata.get(create_rel) or {}).get(
+                                        "dismissed_warning"
+                                    )
+                                    if create_rel
+                                    else None
+                                )
+                                scanned_hash = str(
+                                    create_info.get("local_hash")
+                                    or create_info.get("local_file_hash")
+                                    or ""
+                                )
+                                if (
+                                    isinstance(dismissed_now, dict)
+                                    and dismissed_now.get("dismissed_at_hash") == scanned_hash
+                                    and dismissed_now.get("dismissed_at_ha_version")
+                                    == get_ha_version(self.hass)
+                                ):
+                                    continue
+                            if cancel_generation != self._guard_cancel_generation:
+                                break
+                            self._async_create_incompatibility_issue(
+                                create_path,
+                                create_report,
+                                info=create_info,
+                                candidate=create_candidate,
+                            )
+                    if cancel_generation != self._guard_cancel_generation:
+                        self._guard_pass_incomplete = True
+                        break
+                    if not stale_generation:
+                        # Stability sweep: stat changes force another pass.
+                        # All per-file stats run in one executor job.
+                        def _collect_file_signatures(
+                            paths: tuple[str, ...],
+                        ) -> dict[str, tuple[int, int, int] | None]:
+                            """Return (inode, mtime_ns, size) per file, in executor."""
+                            signatures: dict[str, tuple[int, int, int] | None] = {}
+                            for file_path in paths:
+                                try:
+                                    stat_result = os.stat(file_path)
+                                except OSError:
+                                    signatures[file_path] = None
+                                    continue
+                                signatures[file_path] = (
+                                    stat_result.st_ino,
+                                    stat_result.st_mtime_ns,
+                                    stat_result.st_size,
+                                )
+                            return signatures
+
+                        stable = False
+                        for _attempt in range(3):
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            signatures_before = await self.hass.async_add_executor_job(
+                                _collect_file_signatures, tuple(all_blueprints)
+                            )
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            for scanned_path, scanned_info in all_blueprints.items():
+                                if not isinstance(scanned_info, dict):
+                                    continue
+                                matched = await _matches_scanned_revision(
+                                    scanned_path, scanned_info
+                                )
+                                if self._refresh_generation != pass_generation:
+                                    stale_generation = True
+                                    break
+                                if not matched:
+                                    has_failures = True
+                                    _LOGGER.debug(
+                                        "Compatibility revision changed for %s",
+                                        scanned_path,
+                                    )
+                            if stale_generation or has_failures:
+                                break
+                            signatures_after = await self.hass.async_add_executor_job(
+                                _collect_file_signatures, tuple(all_blueprints)
+                            )
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            try:
+                                eligible = await self.hass.async_add_executor_job(
+                                    self._eligible_blueprint_paths, self.hass, True
+                                )
+                            except OSError as err:
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Compatibility eligibility walk failed; "
+                                    "withholding clean completion: %s",
+                                    err,
+                                )
+                                break
+                            if {path for path, _rel, _dom in eligible} - set(all_blueprints):
+                                # Added after scanning: withhold clean completion.
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Blueprint set grew during compatibility guard; "
+                                    "withholding clean completion"
+                                )
+                                break
+                            # Edits landing during discovery must also be
+                            # seen: sweep once more after it and compare.
+                            signatures_final = await self.hass.async_add_executor_job(
+                                _collect_file_signatures, tuple(all_blueprints)
+                            )
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            # One final observation: paths added after the
+                            # eligibility walk must also match the scan set.
+                            try:
+                                eligible_final = await self.hass.async_add_executor_job(
+                                    self._eligible_blueprint_paths, self.hass, True
+                                )
+                            except OSError as err:
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Final compatibility eligibility walk failed; "
+                                    "withholding clean completion: %s",
+                                    err,
+                                )
+                                break
+                            if {path for path, _rel, _dom in eligible_final} - set(all_blueprints):
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Blueprint set changed during final guard check; "
+                                    "withholding clean completion"
+                                )
+                                break
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            # Post-discovery signatures: edits during
+                            # the final walk must not pass pre-walk facts.
+                            signatures_post = await self.hass.async_add_executor_job(
+                                _collect_file_signatures, tuple(all_blueprints)
+                            )
+                            if self._refresh_generation != pass_generation:
+                                stale_generation = True
+                                break
+                            if (
+                                signatures_before
+                                == signatures_after
+                                == signatures_final
+                                == signatures_post
+                            ):
+                                stable = True
+                                break
+                        if not stale_generation and not has_failures and not stable:
+                            has_failures = True
+                            _LOGGER.debug(
+                                "Compatibility scan kept changing; withholding clean completion"
+                            )
+                    if cancel_generation != self._guard_cancel_generation:
+                        self._guard_pass_incomplete = True
+                        break
+                    if stale_generation:
+                        _LOGGER.debug(
+                            "Refresh landed during compatibility guard apply; rerunning pass"
+                        )
+                        continue
+
+                    if not has_failures:
+                        valid_issue_ids: set[str] = set()
+                        for full_path, info in all_blueprints.items():
+                            if not isinstance(info, dict):
+                                continue
+                            rel_path_obj = info.get("relative_path")
+                            rel_path = (
+                                str(rel_path_obj)
+                                if rel_path_obj
+                                else get_blueprint_relative_path(self.hass, full_path)
+                            )
+                            if rel_path:
+                                valid_issue_ids.add(
+                                    self.get_incompatible_issue_id(
+                                        rel_path, normalize_domain(info.get("domain"))
+                                    )
+                                )
+                        issue_registry = ir.async_get(self.hass)
+                        pathless_issue_ids: list[str] = []
+
+                        for (iss_domain, iss_id), issue_entry in list(
+                            issue_registry.issues.items()
+                        ):
+                            if (
+                                iss_domain == DOMAIN
+                                and self._is_incompatible_blueprint_issue(
+                                    iss_domain, iss_id, issue_entry
+                                )
+                                and iss_id not in valid_issue_ids
+                            ):
+                                file_path: str | None = None
+                                if issue_entry is not None:
+                                    data = getattr(issue_entry, "data", None)
+                                    if isinstance(data, dict):
+                                        raw_path = data.get("path")
+                                        rel = data.get("relative_path")
+                                        if isinstance(raw_path, str) and raw_path:
+                                            file_path = raw_path
+                                        elif isinstance(rel, str) and rel:
+                                            file_path = self.hass.config.path(
+                                                BLUEPRINTS_DATA_DIR, rel
+                                            )
+                                if not file_path:
+                                    pathless_issue_ids.append(iss_id)
+                                    continue
+                                if not await self.hass.async_add_executor_job(
+                                    self._path_absent_without_unresolved_claim, file_path
+                                ):
+                                    has_failures = True
+                                    _LOGGER.warning(
+                                        "Could not confirm blueprint %s is absent; "
+                                        "retaining issue %s and marking scan incomplete",
+                                        file_path,
+                                        iss_id,
+                                    )
+                                    continue
+                                real_path = os.path.realpath(file_path)
+                                if (
+                                    real_path in inflight_paths
+                                    or real_path in self._inflight_counts
+                                    or self._scan_mutation_epochs.get(real_path)
+                                    != mutation_epochs.get(real_path)
+                                ):
+                                    has_failures = True
+                                    _LOGGER.debug(
+                                        "Blueprint file %s is mid-transaction; retaining issue %s",
+                                        file_path,
+                                        iss_id,
+                                    )
+                                    continue
+                                if (
+                                    cancel_generation != self._guard_cancel_generation
+                                    or self._refresh_generation != pass_generation
+                                ):
+                                    break
+                                ir.async_delete_issue(self.hass, DOMAIN, iss_id)
+
+                        # Inactive issues reload without paths. Use one fresh
+                        # eligibility check immediately before pruning that batch.
+                        if (
+                            pathless_issue_ids
+                            and cancel_generation == self._guard_cancel_generation
+                            and self._refresh_generation == pass_generation
+                        ):
+                            try:
+                                eligible_now = await self.hass.async_add_executor_job(
+                                    self._eligible_blueprint_paths, self.hass, True
+                                )
+                            except OSError:
+                                has_failures = True
+                                _LOGGER.debug(
+                                    "Eligibility rewalk failed while pruning", exc_info=True
+                                )
+                            else:
+                                eligible_ids = {
+                                    self.get_incompatible_issue_id(rel_path, domain)
+                                    for _, rel_path, domain in eligible_now
+                                    if rel_path
+                                }
+                                protected_paths = (
+                                    inflight_paths
+                                    | self._inflight_counts.keys()
+                                    | {
+                                        path
+                                        for path, epoch in self._scan_mutation_epochs.items()
+                                        if epoch != mutation_epochs.get(path)
+                                    }
+                                )
+                                for path in protected_paths:
+                                    relative_path = get_blueprint_relative_path(self.hass, path)
+                                    if relative_path:
+                                        eligible_ids.add(
+                                            self.get_incompatible_issue_id(
+                                                relative_path, relative_path.split("/", 1)[0]
+                                            )
+                                        )
+                                if (
+                                    cancel_generation == self._guard_cancel_generation
+                                    and self._refresh_generation == pass_generation
+                                ):
+                                    for iss_id in pathless_issue_ids:
+                                        if iss_id in eligible_ids:
+                                            has_failures = True
+                                            _LOGGER.warning(
+                                                "Retaining path-less issue %s for a live mutation "
+                                                "or present blueprint",
+                                                iss_id,
+                                            )
+                                        else:
+                                            ir.async_delete_issue(self.hass, DOMAIN, iss_id)
+
+                    if cancel_generation != self._guard_cancel_generation:
+                        self._guard_pass_incomplete = True
+                        break
+                    if self._refresh_generation != pass_generation:
+                        _LOGGER.debug(
+                            "Refresh landed during compatibility guard prune; rerunning pass"
+                        )
+                        continue
+                    completed_cleanly = not has_failures
+                    self._guard_pass_incomplete = has_failures
+                    validated_files = {
+                        relative: digest
+                        for info in all_blueprints.values()
+                        if isinstance(info, dict)
+                        and isinstance(relative := info.get("relative_path"), str)
+                        and isinstance(digest := info.get("local_file_hash"), str)
+                    }
+                    break
             except asyncio.CancelledError:
                 _LOGGER.info("Post-HA-update compatibility check was cancelled before completion")
                 raise
@@ -7591,5 +11824,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 )
                 raise
             finally:
-                if completed_cleanly and (current_version := get_ha_version(self.hass)):
-                    await self.async_save_ha_version(current_version)
+                if (
+                    completed_cleanly
+                    and cancel_generation == self._guard_cancel_generation
+                    and (current_version := get_ha_version(self.hass))
+                ):
+                    saved_version = await self.async_save_ha_version(
+                        current_version,
+                        expected_generation=pass_generation,
+                        expected_cancel_generation=cancel_generation,
+                        validated_files=validated_files,
+                    )
+                    if saved_version is False:
+                        self._guard_pass_incomplete = True

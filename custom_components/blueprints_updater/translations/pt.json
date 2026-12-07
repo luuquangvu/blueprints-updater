@@ -65,13 +65,7 @@
       }
     }
   },
-  "entity": {
-    "update": {
-      "blueprint": {
-        "name": "{name}"
-      }
-    }
-  },
+  "entity": { "update": { "blueprint": { "name": "{name}" } } },
   "services": {
     "reload": {
       "name": "Recarregar blueprints",
@@ -133,33 +127,42 @@
           "change_url": {
             "title": "Atualizar URL de origem",
             "description": "Introduza um novo URL de origem para {name} ({path}).",
-            "data": {
-              "url": "Novo URL do blueprint"
-            }
+            "data": { "url": "Novo URL do blueprint" }
           },
           "confirm_risks": {
             "title": "Rever alterações",
             "description": "Reveja as alterações para {name}:\n\n{risk_report}\n\nComo deseja proceder?",
-            "data": {
-              "risk_action": "Opções de ação"
-            }
+            "data": { "risk_action": "Opções de ação" }
           },
           "delete_blueprint": {
             "title": "Eliminar blueprint",
             "description": "Tem a certeza de que deseja eliminar {name} ({path})?\n\nAtualmente utilizado por {usage_count} entidade(s), incluindo automações, scripts e entidades de template: {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Compreendo que isto irá quebrar automações, scripts e entidades de template dependentes"
+              "confirm_delete_in_use": "Eliminar o blueprint pode afetar o funcionamento das entidades indicadas. Qualquer nova utilização detetada requer outra confirmação."
             }
           }
         },
         "error": {
           "missing_url": "O URL é obrigatório.",
           "invalid_url": "URL do blueprint inválido ou inacessível.",
-          "confirmation_required": "É necessária confirmação para eliminar um blueprint em utilização.",
-          "usage_discovery_failed": "Não foi possível determinar a utilização do blueprint. Tente novamente."
+          "confirmation_required": "É necessária confirmação para eliminar este blueprint.",
+          "usage_discovery_failed": "Não foi possível determinar a utilização do blueprint. Tente novamente.",
+          "backup_recovery_failed": "Não foi possível restaurar algumas cópias de segurança do blueprint. Confirme novamente para repetir o restauro.",
+          "revision_capture_failed": "Não foi possível ler o ficheiro do blueprint para revisão. Tente novamente.",
+          "file_changed": "O ficheiro do blueprint foi alterado. Reveja o ficheiro atual e confirme novamente."
         },
         "abort": {
-          "missing_issue_data": "Faltam dados necessários do problema do blueprint."
+          "missing_issue_data": "Faltam dados necessários do problema do blueprint.",
+          "patch_failed": "Falha ao atualizar o URL de origem do blueprint: {error}",
+          "file_changed": "O ficheiro do blueprint mudou antes de a reparação poder terminar: {error}",
+          "delete_failed": "Falha ao eliminar o blueprint: {path}",
+          "backup_verification_failed": "A eliminação foi interrompida porque não foi possível verificar as cópias de segurança de {path}. Tente novamente.",
+          "delete_recovery_failed": "A recuperação após a eliminação falhou e o ficheiro do blueprint continua ausente: {path}",
+          "delete_recovery_unknown": "Não foi possível confirmar o restauro do ficheiro do blueprint. Verifique o ficheiro em {path}.",
+          "delete_recovery_failed_preserved": "Não foi possível guardar o registo de recarga pendente para {path}. Verifique o ficheiro do blueprint.",
+          "delete_cleanup_failed": "O blueprint foi eliminado, mas não foi possível confirmar a remoção das cópias de segurança: {path}",
+          "backup_cleanup_failed": "Não foi possível confirmar a remoção das cópias de segurança. Algumas poderão já ter sido eliminadas: {path}",
+          "finalize_failed": "O ficheiro do blueprint foi instalado, mas não foi possível finalizar a alteração do URL de origem: {error}"
         }
       }
     },
@@ -180,30 +183,22 @@
           "auto_fix": {
             "title": "Pré-visualizar correção automática",
             "description": "Reveja as alterações propostas para **{name}** (`{path}`).\n\n{patch_notice}\n\n```diff\n{diff_text}\n```\n\nA aplicação desta correção criará uma cópia de segurança (.bak.1) e fixará este blueprint para evitar que atualizações com problemas substituam a sua correção. Quando o autor original publicar uma versão compatível oficial, o blueprint será desafixado automaticamente.",
-            "data": {
-              "confirm_apply": "Aplicar estas alterações"
-            }
+            "data": { "confirm_apply": "Aplicar estas alterações" }
           },
           "acknowledge": {
             "title": "Dispensar aviso de compatibilidade",
             "description": "Está a dispensar temporariamente este aviso para **{name}** (`{path}`).\n\nNota: este aviso passará a ser um erro impeditivo a partir do Home Assistant {breaks_in_ha_version}. A compatibilidade será verificada novamente ao atualizar o Home Assistant ou ao editar o ficheiro.",
-            "data": {
-              "confirm_acknowledge": "Dispensar este aviso por agora"
-            }
+            "data": { "confirm_acknowledge": "Dispensar este aviso por agora" }
           },
           "change_url": {
             "title": "Mudar para fork da comunidade",
             "description": "Introduza o URL de um fork atualizado da comunidade para **{name}** (`{path}`).\n\nPara não interromper as automações existentes, o blueprint permanecerá no seu caminho atual (`{relative_path}`), e as futuras atualizações seguirão o novo URL.",
-            "data": {
-              "url": "URL do fork da comunidade"
-            }
+            "data": { "url": "URL do fork da comunidade" }
           },
           "confirm_fork": {
             "title": "Confirmar mudança para fork",
             "description": "Reveja a compatibilidade e as alterações do fork para **{name}**:\n\n{fork_notice}\n\n```diff\n{diff_text}\n```",
-            "data": {
-              "fork_action": "Opções de ação"
-            }
+            "data": { "fork_action": "Opções de ação" }
           },
           "unpin": {
             "title": "Desafixar blueprint",
@@ -216,6 +211,8 @@
         "error": {
           "missing_url": "O URL é obrigatório.",
           "invalid_url": "URL do blueprint inválido ou inacessível.",
+          "revision_capture_failed": "Não foi possível ler o ficheiro do blueprint para revisão. Tente novamente.",
+          "file_changed": "O ficheiro do blueprint foi alterado. Reveja a versão atual.",
           "fork_breaking_error": "Este fork não é compatível com o Home Assistant {ha_version}: {error}",
           "confirmation_required": "Assinale a caixa de confirmação para continuar.",
           "unpin_failed": "Não foi possível desafixar o blueprint: {error}"
@@ -224,26 +221,30 @@
           "missing_issue_data": "Faltam dados necessários do problema do blueprint.",
           "patch_failed": "Falha ao aplicar a correção: {error}",
           "file_changed": "O ficheiro do blueprint foi modificado antes de aplicar a correção: {error}",
+          "finalize_failed": "O ficheiro do blueprint foi instalado, mas a reparação não pôde ser concluída: {error}",
           "apply_success": "Correção aplicada com sucesso e blueprint fixado.",
           "fork_applied": "Monitorização do blueprint mudada para o fork com sucesso.",
+          "unpin_failed": "Não foi possível desafixar o blueprint: {error}",
           "unpinned_success": "Blueprint desafixado com sucesso."
         }
       }
     }
   },
   "exceptions": {
-    "missing_entity_id": {
-      "message": "Falta o parâmetro entity_id."
-    },
+    "missing_entity_id": { "message": "Falta o parâmetro entity_id." },
     "invalid_entity": {
       "message": "Entidade de atualização de blueprint inválida."
     },
     "not_found": {
       "message": "Ficheiro original do blueprint não encontrado."
     },
-    "success": {
-      "message": "Cópia de segurança restaurada com sucesso."
+    "restore_verification_pending": {
+      "message": "A verificação do restauro está pendente. O ficheiro ativo e as cópias de segurança numeradas podem já ter sido alterados. Não repita o restauro."
     },
+    "restore_finalization_pending": {
+      "message": "Cópia de segurança restaurada. A confirmação dos metadados está pendente. Não repita o restauro."
+    },
+    "success": { "message": "Cópia de segurança restaurada com sucesso." },
     "missing_backup": {
       "message": "Ficheiro de cópia de segurança em falta. Pode não ter sido criada uma cópia de segurança durante a atualização anterior."
     },
@@ -253,9 +254,7 @@
     "system_error": {
       "message": "Erro de sistema durante o restauro: {error}"
     },
-    "missing_url": {
-      "message": "Parâmetro URL em falta."
-    },
+    "missing_url": { "message": "Parâmetro URL em falta." },
     "no_coordinator": {
       "message": "Nenhum coordenador ativo encontrado. Verifique a configuração da integração."
     },
@@ -274,21 +273,13 @@
     "invalid_yaml": {
       "message": "O ficheiro importado não é um blueprint YAML válido."
     },
-    "empty_blueprint_content": {
-      "message": "Conteúdo recebido vazio"
-    },
-    "fetch_blueprint_error": {
-      "message": "Erro ao procurar: {error}"
-    },
-    "unsafe_blueprint_url": {
-      "message": "URL insegura: {url}"
-    },
+    "empty_blueprint_content": { "message": "Conteúdo recebido vazio" },
+    "fetch_blueprint_error": { "message": "Erro ao procurar: {error}" },
+    "unsafe_blueprint_url": { "message": "URL insegura: {url}" },
     "unsafe_blueprint_path": {
       "message": "O caminho de destino não é seguro: {path}"
     },
-    "blueprint_validation_error": {
-      "message": "Erro de validação: {error}"
-    },
+    "blueprint_validation_error": { "message": "Erro de validação: {error}" },
     "import_invalid_source_type": {
       "message": "Tipo de source_url inválido: {type}. Uma cadeia de caracteres (string) é esperada."
     }
