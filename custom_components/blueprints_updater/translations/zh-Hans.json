@@ -193,7 +193,7 @@
           },
           "change_url": {
             "title": "切换至社区分支 (Fork)",
-            "description": "请输入已修复此问题的社区分支 URL。\n\n为确保现有自动化不受影响，蓝图在本地文件系统中的路径（`{relative_path}`）保持不变，仅更新源切换为新 URL。",
+            "description": "请输入 **{name}**（`{path}`）的社区分支更新地址。\n\n为确保现有自动化不受影响，蓝图在本地文件系统中的路径（`{relative_path}`）保持不变，仅更新源切换为新 URL。",
             "data": {
               "url": "社区分支 URL"
             }
