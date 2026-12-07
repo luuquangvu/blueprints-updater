@@ -22,6 +22,7 @@ from .compat import patch_service_call_compat
 
 # Capture the real getaddrinfo before the test harness patches it.
 _real_getaddrinfo = socket.getaddrinfo
+_real_asyncio_sleep = asyncio.sleep
 
 patch_service_call_compat()
 
@@ -43,9 +44,20 @@ def respx_mock():
 
 @pytest.fixture(autouse=True)
 def mock_asyncio_sleep():
-    """Mock asyncio.sleep for all tests to run instantly."""
-    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-        mock_sleep.return_value = None
+    """Mock asyncio.sleep for all tests to run instantly.
+
+    Positive delays return immediately, but ``sleep(0)`` keeps its real
+    yield-to-the-loop semantics so cancellation/settle tests that await
+    ``asyncio.sleep(0)`` actually let other tasks run.
+    """
+
+    async def _fake_sleep(delay=0, result=None):
+        """Skip positive delays; delegate zero-delay yields to the real sleep."""
+        if not delay:
+            await _real_asyncio_sleep(0)
+        return result
+
+    with patch("asyncio.sleep", _fake_sleep):
         yield
 
 
@@ -54,6 +66,9 @@ def mock_coordinator_store():
     """Mock Home Assistant storage for unit tests."""
     with patch("custom_components.blueprints_updater.coordinator.Store") as mock_store:
         mock_store.return_value.async_load = AsyncMock(return_value={})
+        # Success-path doubles explicitly confirm the write, mirroring the
+        # production Store shim contract (only True adopts the payload).
+        mock_store.return_value.last_write_succeeded = True
         mock_store.return_value.async_save = AsyncMock(return_value=None)
         yield mock_store
 

@@ -11,12 +11,16 @@ from custom_components.blueprints_updater.const import (
 )
 from custom_components.blueprints_updater.ha_compat import httpx
 
+from .utils import merge_previous_rows
+
 
 @pytest.mark.asyncio
 async def test_metadata_persistence_failures(coordinator, mock_makedirs):
     """Test failures during metadata persistence."""
     coordinator.setup_complete = True
     coordinator.data = {"p1": {"relative_path": "a.yaml", "etag": "e"}}
+    # Simulate the load-time baseline async_setup would have captured.
+    coordinator._load_baseline_metadata = {}
 
     mock_store = AsyncMock()
     coordinator._store = mock_store
@@ -84,7 +88,7 @@ async def test_blueprint_installation_security_and_errors(coordinator, tmp_path)
             "custom_components.blueprints_updater.file_store.shutil.copy2",
             side_effect=OSError("Permission denied"),
         ),
-        pytest.raises(OSError, match="Permission denied"),
+        pytest.raises(HomeAssistantError, match="Permission denied"),
     ):
         await coordinator.async_install_blueprint(str(safe_path), "content", backup=True)
 
@@ -119,14 +123,45 @@ async def test_notification_handling(coordinator, mock_makedirs):
 
 @pytest.mark.asyncio
 async def test_invalidate_metadata(coordinator, mock_makedirs):
-    """Test metadata invalidation."""
+    """The source-change merge clears the old validator before the next fetch."""
     path = "automation/test.yaml"
-    coordinator._persisted_metadata = {path: {"etag": "e"}}
-    prev = {"relative_path": path, "etag": "e", "source_url": "old"}
+    old_url = "https://old.example/blueprint.yaml"
+    new_url = "https://new.example/blueprint.yaml"
+    validators = {"etag": "e", "last_modified": "Wed, 01 Jul 2026 12:00:00 GMT"}
+    coordinator._persisted_metadata = {path: {**validators, "remote_hash": "old-hash"}}
+    prev = {**validators, "relative_path": path, "remote_hash": "old-hash", "source_url": old_url}
     coordinator.data = {path: prev}
-    coordinator._invalidate_blueprint_metadata(path, "old", "new", prev)
-    assert path not in coordinator._persisted_metadata
+    returned = []
+    invalidate = coordinator._invalidate_blueprint_metadata
+
+    def record_result(*args):
+        """Capture the invalidated row that the scan merges."""
+        row = invalidate(*args)
+        returned.append(row)
+        return row
+
+    results: dict[str, dict[str, object]] = {
+        path: {"relative_path": path, "source_url": new_url, "local_hash": "local"}
+    }
+    with patch.object(coordinator, "_invalidate_blueprint_metadata", side_effect=record_result):
+        merge_previous_rows(coordinator, results)
+    coordinator.data = results
+    assert returned[0]["etag"] is None
     assert coordinator.data[path]["etag"] is None
+    await coordinator._async_save_metadata(force=True, skip_filter=True)
+    assert coordinator._persisted_metadata[path]["source_url"] == new_url
+    assert coordinator._persisted_metadata[path]["etag"] is None
+    assert coordinator._persisted_metadata[path]["last_modified"] is None
+    durable = coordinator._durable_payload
+    assert durable is not None
+    metadata = durable["metadata"]
+    assert isinstance(metadata, dict)
+    assert metadata[path]["last_modified"] is None
+    fetch = AsyncMock(return_value=(None, None, None))
+    session = MagicMock()
+    with patch.object(coordinator, "_async_fetch_content", fetch):
+        await coordinator._async_update_blueprint_in_place(session, path, results[path], [], set())
+    fetch.assert_awaited_once_with(session, new_url, etag=None, last_modified=None, force=False)
 
 
 @pytest.mark.asyncio

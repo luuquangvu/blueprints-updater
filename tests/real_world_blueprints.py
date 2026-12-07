@@ -243,7 +243,7 @@ async def _fetch_integration_snapshot(
 ) -> BlueprintSnapshot:
     """Fetch one blueprint through the integration and capture its metadata."""
     content, canonical_url, author, name, _response = await _retry_fetch(
-        lambda: coordinator.async_fetch_import_data(url),
+        lambda: coordinator._async_fetch_import_data(url),
         f"integration import for {url}",
     )
     return BlueprintSnapshot(
@@ -341,7 +341,7 @@ async def get_blueprint_content(
         return snapshot.content
 
     content, _, _, _, _ = await _retry_fetch(
-        lambda: coordinator.async_fetch_import_data(url),
+        lambda: coordinator._async_fetch_import_data(url),
         f"compatibility fetch for {url}",
     )
     return content

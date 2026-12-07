@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Final, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -14,6 +13,7 @@ from homeassistant.components.blueprint.errors import InvalidBlueprint
 from homeassistant.const import CONF_DEFAULT
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import selector as ha_selector
 from homeassistant.helpers.template import HassLoader, TemplateEnvironment
 from homeassistant.util import yaml as yaml_util
 from homeassistant.util.yaml.objects import Input
@@ -25,7 +25,6 @@ from custom_components.blueprints_updater.blueprint_validation import (
     _check_template_imports,
     _collect_action_child_lines,
     _extract_custom_template_paths,
-    _inspect_scoped_math,
     _is_dummy_value_valid_for_selector,
     _scan_custom_template_paths,
     async_extract_custom_template_paths,
@@ -46,7 +45,6 @@ from custom_components.blueprints_updater.blueprint_validation import (
     get_affected_entities,
     get_blueprint_block,
     get_blueprint_schema,
-    get_ha_live_selectors,
     hash_content,
     is_input_mandatory,
     is_invalid_for_input_default,
@@ -442,6 +440,30 @@ def test_validate_safe_input_usages():
     }
     errors2 = validate_safe_input_usages(node, empty_defaults, "path.to.node")
     assert any("service" in err or "target" in err for err in errors2)
+
+
+def test_filter_only_calls(hass: HomeAssistant) -> None:
+    """Distinguish filter-only calls from valid filters and locally bound functions."""
+    env = TemplateEnvironment(hass)
+
+    def check(source: str) -> list[str]:
+        return check_ha_template_ast_compatibility(env.parse(source), env)
+
+    for name in ("from_json", "to_json"):
+        errors = check(f"header\n{{{{ {name}(payload) }}}}")
+        assert len(errors) == 1
+        assert f"line 2: '{name}()'" in errors[0]
+        assert f"use '| {name}' instead" in errors[0]
+
+    assert not check("{{ payload | from_json(default={}) | to_json }}")
+    assert not check("{{ helpers.from_json(payload) }}")
+    assert not check("{% macro from_json(x) %}{{ x }}{% endmacro %}{{ from_json(payload) }}")
+    assert not check(
+        "{% macro parse(x) %}{{ from_json(x) }}{% endmacro %}"
+        "{% set from_json = decoder %}{{ parse(payload) }}"
+    )
+    env.globals["from_json"] = env.globals["dict"]
+    assert not check("{{ from_json(payload) }}")
 
 
 def test_check_ha_template_ast_compatibility(
@@ -1130,52 +1152,13 @@ def test_check_template_imports_short_circuits_without_imports() -> None:
         mock_extract.assert_not_called()
 
 
-def test_inspect_scoped_math_subtree():
-    """Test _inspect_scoped_math directly on an AST node."""
-    env = TemplateEnvironment(None)
-    ast = env.parse("{{ math.sqrt(16) }}")
-    errors: list[str] = []
-    reported_lines: set[int] = set()
-    _inspect_scoped_math(
-        ast,
-        env,
-        current_scope=set(),
-        reported_math_lines=reported_lines,
-        errors=errors,
-        math_globals_desc=" (available globals: sqrt)",
-    )
-    assert len(errors) == 1
-    assert "math" in errors[0]
+def test_unavailable_selector_rejected(monkeypatch):
+    """A local dummy generator cannot grant support absent from Core."""
+    monkeypatch.delitem(ha_selector.SELECTORS, "boolean")
+    assert not _is_dummy_value_valid_for_selector({"boolean": {}}, True)
 
 
-def test_get_ha_live_selectors():
-    """Test retrieving live selectors from Home Assistant Core."""
-    selectors = get_ha_live_selectors()
-    assert isinstance(selectors, Mapping)
-    assert len(selectors) > 0
-    assert SelectorType.ENTITY in selectors
-    assert SelectorType.TARGET in selectors
-    assert SelectorType.NUMBER in selectors
-
-    # Test SelectorType enum values match strings
-    assert SelectorType.ACTION == "action"
-    assert SelectorType.LOCATION == "location"
-    assert SelectorType.MEDIA == "media"
-
-    # Test with exception or None
-    with patch("homeassistant.helpers.selector.SELECTORS", None):
-        assert get_ha_live_selectors() == {}
-
-
-def test_all_live_ha_selectors_registered_in_enum() -> None:
-    """Verify that every live selector in Home Assistant Core is registered in SelectorType."""
-    live_selectors = get_ha_live_selectors()
-    assert len(live_selectors) > 0
-    assert set(live_selectors).issubset(set(SelectorType))
-    assert SelectorType.FILTER not in live_selectors
-
-
-_MINIMAL_SELECTOR_CONFIGS: Final[dict[SelectorType, dict[str, object]]] = {
+_MINIMAL_SELECTOR_CONFIGS: Final[dict[str, dict[str, object]]] = {
     SelectorType.ATTRIBUTE: {"entity_id": "light.dummy"},
     SelectorType.AUTOMATION_BEHAVIOR: {"mode": "trigger"},
     SelectorType.CHOOSE: {"choices": {"choice_a": {"selector": {"boolean": {}}}}},
@@ -1189,16 +1172,12 @@ _MINIMAL_SELECTOR_CONFIGS: Final[dict[SelectorType, dict[str, object]]] = {
     SelectorType.STATE: {"entity_id": "light.dummy"},
 }
 
-_ALL_LIVE_HA_SELECTORS: Final[tuple[SelectorType, ...]] = tuple(
-    s for s in SelectorType if s != SelectorType.FILTER
-)
 
-
-@pytest.mark.parametrize("selector_type", _ALL_LIVE_HA_SELECTORS)
-def test_selector_dummy_value_validation(selector_type: SelectorType) -> None:
+@pytest.mark.parametrize("selector_type", sorted(ha_selector.SELECTORS))
+def test_selector_dummy_value_validation(selector_type: str) -> None:
     """Verify that selector produces a valid dummy value satisfying live schema."""
     config = _MINIMAL_SELECTOR_CONFIGS.get(selector_type, {})
-    sel_cfg: dict[str, object] = {selector_type.value: config}
+    sel_cfg: dict[str, object] = {selector_type: config}
 
     dummy = generate_dummy_input_value(sel_cfg)
     assert dummy is not None

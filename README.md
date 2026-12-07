@@ -137,6 +137,8 @@ When installing an update from the Home Assistant dashboard, you will have the o
 >
 > A requested backup is verified before the active blueprint is replaced. If backup creation fails, the update is stopped. Restores are also validated as UTF-8 YAML, checked against the expected blueprint domain and source, and serialized with updates to the same file.
 
+> Blueprint storage must support hard links and directory `fsync`. On network or virtual filesystems without directory `fsync`, the updater cannot confirm that changes will survive a crash. If you see “Directory sync not confirmed”, check the mount and the active file before retrying.
+
 ### Restoring a Backup
 
 If you find that a newly updated blueprint breaks your automations, scripts, or templates or has an incompatible change, you can easily revert to the previous version:

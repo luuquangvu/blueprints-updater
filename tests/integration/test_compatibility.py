@@ -437,7 +437,7 @@ action:
             "automation.test": {"use_blueprint": {"path": relative_path, "input": consumer_input}}
         }
     )
-    monkeypatch.setattr(coordinator, "_get_entities_using_blueprint", lambda _: list(consumers))
+    monkeypatch.setattr(coordinator, "_get_blueprint_consumers", lambda _: list(consumers))
     monkeypatch.setattr(coordinator, "_get_entities_configs", lambda _: consumers)
     monkeypatch.setattr(
         "custom_components.blueprints_updater.coordinator.read_local_file", lambda _: None
