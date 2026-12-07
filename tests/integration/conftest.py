@@ -8,11 +8,14 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.storage import Store
 
 from custom_components.blueprints_updater import coordinator as coordinator_module
 from custom_components.blueprints_updater.const import DOMAIN
 from tests.ha_test_harness import HARNESS_MODULE, MockConfigEntry
+
+# The production Store subclass (real HA backend plus confirmed-write
+# tracking); captured at import time before the autouse mock replaces it.
+_REAL_STORE = coordinator_module.Store
 
 
 @pytest.fixture
@@ -44,8 +47,8 @@ def auto_enable_custom_integrations(enable_custom_integrations: None) -> None:
 def real_coordinator_store(mock_coordinator_store: MagicMock) -> Generator[None]:
     """Ensure integration tests use real Home Assistant storage without mock interference."""
     del mock_coordinator_store
-    with patch.object(coordinator_module, "Store", Store):
-        assert coordinator_module.Store is Store, (
+    with patch.object(coordinator_module, "Store", _REAL_STORE):
+        assert coordinator_module.Store is _REAL_STORE, (
             "Expected real Home Assistant Store in integration tests, but Store is mocked"
         )
         yield

@@ -52,9 +52,9 @@ def test_ha_forum_provider_parse_content_edge_cases():
     )
 
 
-def test_registry_iteration():
-    """Test iterating through the registry."""
-    providers = list(registry)
+def test_registry_contains_default_providers():
+    """Test the registry holds the default provider instances."""
+    providers = list(registry._providers)
     assert len(providers) >= 3
     assert any(isinstance(p, GitHubProvider) for p in providers)
     assert any(isinstance(p, HAForumProvider) for p in providers)

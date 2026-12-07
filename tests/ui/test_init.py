@@ -1,5 +1,6 @@
 """Tests for Blueprints Updater initialization."""
 
+import contextlib
 from datetime import timedelta
 from types import MappingProxyType
 from typing import Any
@@ -16,10 +17,12 @@ from custom_components.blueprints_updater.__init__ import (
     async_update_options,
 )
 from custom_components.blueprints_updater.const import (
+    CONF_CHECK_COMPATIBILITY,
     DOMAIN,
     FunctionalDomain,
 )
 from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoordinator
+from tests.ha_test_harness import MockConfigEntry
 
 
 def _setup_test_coordinator(hass: HomeAssistant, entry_id: str, coordinator: Any) -> None:
@@ -74,7 +77,6 @@ async def test_service_registration(hass: HomeAssistant):
     coordinator_mock.config_entry = entry
     coordinator_mock.async_setup = AsyncMock()
     coordinator_mock.async_config_entry_first_refresh = AsyncMock()
-    coordinator_mock.async_check_backup_exists = AsyncMock(return_value=True)
 
     _setup_test_coordinator(hass, entry.entry_id, coordinator_mock)
 
@@ -136,7 +138,6 @@ async def test_service_handlers(hass: HomeAssistant):
     coordinator_mock.config_entry = entry
     coordinator_mock.async_setup = AsyncMock()
     coordinator_mock.async_config_entry_first_refresh = AsyncMock()
-    coordinator_mock.async_check_backup_exists = AsyncMock(return_value=True)
     coordinator_mock.async_request_refresh = AsyncMock()
 
     _setup_test_coordinator(hass, entry.entry_id, coordinator_mock)
@@ -225,7 +226,6 @@ async def test_restore_blueprint_handler(hass: HomeAssistant):
     coordinator_mock.config_entry = entry
     coordinator_mock.async_setup = AsyncMock()
     coordinator_mock.async_config_entry_first_refresh = AsyncMock()
-    coordinator_mock.async_check_backup_exists = AsyncMock(return_value=True)
 
     _setup_test_coordinator(hass, entry.entry_id, coordinator_mock)
 
@@ -450,7 +450,6 @@ async def test_restore_handler_multi_coordinator_selection(hass: HomeAssistant):
     coordinator_two = MagicMock(spec=BlueprintUpdateCoordinator)
     coordinator_two.config_entry = entry_two
     coordinator_two.data = {}
-    coordinator_two.async_check_backup_exists = AsyncMock(return_value=True)
 
     _setup_test_coordinator(hass, entry_one.entry_id, coordinator_one)
     _setup_test_coordinator(hass, entry_two.entry_id, coordinator_two)
@@ -661,6 +660,18 @@ async def test_async_update_all_handler_continues_on_failure(hass: HomeAssistant
 
 
 @pytest.mark.asyncio
+async def test_async_update_options_missing_coordinator_returns(hass: HomeAssistant):
+    """An options update for an unloaded entry is a no-op, not a KeyError."""
+    entry = MagicMock()
+    entry.entry_id = "missing_entry"
+    entry.options = {"update_interval": 12}
+    coordinators: dict[str, BlueprintUpdateCoordinator] = {}
+    hass.data.setdefault(DOMAIN, {})["coordinators"] = coordinators
+
+    await async_update_options(hass, entry)
+
+
+@pytest.mark.asyncio
 async def test_async_update_options_refreshes_coordinator(hass: HomeAssistant):
     """Test that async_update_options refreshes the coordinator's config entry and interval."""
     entry = MagicMock()
@@ -678,6 +689,267 @@ async def test_async_update_options_refreshes_coordinator(hass: HomeAssistant):
     assert coordinator_mock.config_entry == entry
     assert coordinator_mock.update_interval == timedelta(hours=12)
     assert coordinator_mock.async_request_refresh.called
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_guard_transitions(hass: HomeAssistant):
+    """Disabling cancels the guard; enabling schedules a forced pass."""
+    entry = MagicMock()
+    entry.entry_id = "test_entry"
+    entry.options = {"update_interval": 12}
+
+    coordinator_mock = MagicMock(spec=BlueprintUpdateCoordinator)
+    coordinator_mock.async_request_refresh = AsyncMock()
+    coordinator_mock.async_cancel_post_update_compatibility_guard = AsyncMock()
+    coordinator_mock.async_clear_incompatibility_issues = MagicMock()
+    coordinator_mock.async_schedule_post_update_compatibility_guard = MagicMock()
+    coordinator_mock.check_compatibility = False
+    # Cached enabled while the property already reads disabled (HA mutated
+    # options first): this is the enabled-to-disabled transition quadrant.
+    coordinator_mock._check_compatibility_cached = True
+
+    _setup_test_coordinator(hass, entry.entry_id, coordinator_mock)
+
+    await async_update_options(hass, entry)
+    coordinator_mock.async_cancel_post_update_compatibility_guard.assert_awaited_once()
+    coordinator_mock.async_clear_incompatibility_issues.assert_called_once()
+    coordinator_mock.async_schedule_post_update_compatibility_guard.assert_not_called()
+    assert coordinator_mock._check_compatibility_cached is False
+
+    # Re-enable: Core mutates entry.options before firing the listener, so
+    # the property already reads True while the cache still holds False.
+    coordinator_mock.check_compatibility = True
+    await async_update_options(hass, entry)
+    coordinator_mock.async_schedule_post_update_compatibility_guard.assert_called_once_with(
+        force=True
+    )
+    assert coordinator_mock._check_compatibility_cached is True
+
+
+def _real_coordinator_with_entry(hass: HomeAssistant, *, enabled: bool):
+    """Build a real coordinator whose entry starts with compatibility state."""
+    options = {CONF_CHECK_COMPATIBILITY: enabled}
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={},
+        options=options,
+        entry_id="test_entry",
+    )
+    with patch("homeassistant.helpers.frame.report_usage"):
+        coordinator = BlueprintUpdateCoordinator(hass, entry, timedelta(hours=24))
+    _setup_test_coordinator(hass, entry.entry_id, coordinator)
+    return entry, coordinator, options
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_first_enable_from_disabled_real_coordinator(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+):
+    """The first enable after a disabled start schedules the forced pass."""
+    import asyncio
+
+    entry, coordinator, options = _real_coordinator_with_entry(hass, enabled=False)
+    # Construction captured the initial disabled value before any update.
+    assert coordinator._check_compatibility_cached is False
+    assert coordinator.check_compatibility is False
+    schedule = MagicMock()
+    monkeypatch.setattr(coordinator, "async_request_refresh", AsyncMock())
+    monkeypatch.setattr(coordinator, "async_schedule_post_update_compatibility_guard", schedule)
+    monkeypatch.setattr(coordinator, "async_cancel_post_update_compatibility_guard", AsyncMock())
+    monkeypatch.setattr(coordinator, "async_clear_incompatibility_issues", MagicMock())
+
+    # Mirror HA: mutate the shared entry options, then fire the listener.
+    options[CONF_CHECK_COMPATIBILITY] = True
+    assert entry.options[CONF_CHECK_COMPATIBILITY] is True
+    assert coordinator.check_compatibility is True
+    await asyncio.wait_for(async_update_options(hass, entry), timeout=10)
+
+    assert coordinator.check_compatibility is True
+    assert coordinator._check_compatibility_cached is True
+    schedule.assert_called_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_cancelled_refresh_still_schedules_forced_guard(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+):
+    """Cancelling the enable refresh still schedules the forced pass."""
+    import asyncio
+
+    entry, coordinator, options = _real_coordinator_with_entry(hass, enabled=False)
+    schedule = MagicMock()
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_refresh():
+        """Block until released, then return."""
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(coordinator, "async_request_refresh", AsyncMock(side_effect=_gated_refresh))
+    monkeypatch.setattr(coordinator, "async_schedule_post_update_compatibility_guard", schedule)
+    monkeypatch.setattr(coordinator, "async_cancel_post_update_compatibility_guard", AsyncMock())
+    monkeypatch.setattr(coordinator, "async_clear_incompatibility_issues", MagicMock())
+
+    options[CONF_CHECK_COMPATIBILITY] = True
+    assert entry.options[CONF_CHECK_COMPATIBILITY] is True
+    assert coordinator.check_compatibility is True
+    task = asyncio.create_task(async_update_options(hass, entry))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        task.cancel()
+    except BaseException:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(task, timeout=10)
+        raise
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    schedule.assert_called_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_overlapping_transitions_latest_enable_wins(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+):
+    """A stale enable listener cannot schedule after disable+re-enable."""
+    import asyncio
+
+    entry, coordinator, options = _real_coordinator_with_entry(hass, enabled=False)
+    entered_first = asyncio.Event()
+    release_first = asyncio.Event()
+    later_done = asyncio.Event()
+    refresh_calls = 0
+
+    async def gated_refresh() -> None:
+        """Gate only the first listener's refresh."""
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if refresh_calls == 1:
+            entered_first.set()
+            await release_first.wait()
+        else:
+            later_done.set()
+
+    schedule = MagicMock()
+    monkeypatch.setattr(coordinator, "async_request_refresh", gated_refresh)
+    monkeypatch.setattr(coordinator, "async_schedule_post_update_compatibility_guard", schedule)
+    monkeypatch.setattr(coordinator, "async_cancel_post_update_compatibility_guard", AsyncMock())
+    monkeypatch.setattr(coordinator, "async_clear_incompatibility_issues", MagicMock())
+
+    async def _fire_listener() -> None:
+        """Fire one options listener task, mirroring HA's update dispatch."""
+        await async_update_options(hass, entry)
+
+    first_task: asyncio.Task[None] | None = None
+    try:
+        options[CONF_CHECK_COMPATIBILITY] = True
+        assert entry.options[CONF_CHECK_COMPATIBILITY] is True
+        assert coordinator.check_compatibility is True
+        first_task = asyncio.create_task(_fire_listener())
+        await asyncio.wait_for(entered_first.wait(), timeout=10)
+
+        # Disable completes while the first enable is still refreshing.
+        later_done.clear()
+        options[CONF_CHECK_COMPATIBILITY] = False
+        await asyncio.wait_for(_fire_listener(), timeout=10)
+        await asyncio.wait_for(later_done.wait(), timeout=10)
+        schedule.assert_not_called()
+
+        # The second enable completes and is the only one to schedule.
+        options[CONF_CHECK_COMPATIBILITY] = True
+        await asyncio.wait_for(_fire_listener(), timeout=10)
+        schedule.assert_called_once_with(force=True)
+    except BaseException:
+        release_first.set()
+        if first_task is not None and not first_task.done():
+            first_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, TimeoutError):
+                await asyncio.wait_for(first_task, timeout=10)
+        raise
+    release_first.set()
+    # Let the stale first listener finish; it must not schedule again.
+    assert first_task is not None
+    await asyncio.wait_for(first_task, timeout=10)
+    schedule.assert_called_once_with(force=True)
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_stale_disable_listener_skips_clear_for_replacement(
+    hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch
+):
+    """A discarded coordinator's listener must not clear replacement issues."""
+    import asyncio
+
+    entry, coordinator, _options = _real_coordinator_with_entry(hass, enabled=False)
+    clear = MagicMock()
+    entered_cancel = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def _gated_cancel():
+        """Block the disable-path cancel until released."""
+        entered_cancel.set()
+        await release_cancel.wait()
+
+    monkeypatch.setattr(
+        coordinator,
+        "async_cancel_post_update_compatibility_guard",
+        AsyncMock(side_effect=_gated_cancel),
+    )
+    monkeypatch.setattr(coordinator, "async_clear_incompatibility_issues", clear)
+    refresh_mock = AsyncMock()
+    monkeypatch.setattr(coordinator, "async_request_refresh", refresh_mock)
+
+    task = asyncio.create_task(async_update_options(hass, entry))
+    try:
+        await asyncio.wait_for(entered_cancel.wait(), timeout=10)
+        # Replacement coordinator registers while the old listener waits.
+        replacement = MagicMock()
+        hass.data[DOMAIN]["coordinators"][entry.entry_id] = replacement
+    finally:
+        release_cancel.set()
+    await asyncio.wait_for(task, timeout=10)
+
+    clear.assert_not_called()
+    replacement.async_clear_incompatibility_issues.assert_not_called()
+    # The stale listener must not refresh the discarded coordinator either.
+    refresh_mock.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_async_update_options_superseded_disable_skips_refresh(hass, monkeypatch):
+    """A disable waiting on cancellation cannot refresh after re-enable."""
+    import asyncio
+
+    entry, coordinator, options = _real_coordinator_with_entry(hass, enabled=True)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def cancel_guard():
+        """Pause the disable listener until after re-enable completes."""
+        entered.set()
+        await release.wait()
+
+    refresh = AsyncMock()
+    monkeypatch.setattr(coordinator, "async_request_refresh", refresh)
+    monkeypatch.setattr(coordinator, "async_cancel_post_update_compatibility_guard", cancel_guard)
+    monkeypatch.setattr(coordinator, "async_schedule_post_update_compatibility_guard", MagicMock())
+    options[CONF_CHECK_COMPATIBILITY] = False
+    stale = asyncio.create_task(async_update_options(hass, entry))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        options[CONF_CHECK_COMPATIBILITY] = True
+        await async_update_options(hass, entry)
+    finally:
+        release.set()
+        await asyncio.wait_for(stale, timeout=10)
+    refresh.assert_awaited_once()
+
+    await async_update_options(hass, entry)
+    assert refresh.await_count == 2
 
 
 @pytest.mark.asyncio

@@ -44,7 +44,7 @@ async def test_template_usage_warning(hass: HomeAssistant):
         "custom_components.blueprints_updater.utils.templates_with_blueprint",
         return_value=["template.test_entity"],
     ) as mock_templates_with_blueprint:
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
         assert notes is not None
         assert "[usage_warning]" in notes
         mock_templates_with_blueprint.assert_called_with(hass, "test.yaml")

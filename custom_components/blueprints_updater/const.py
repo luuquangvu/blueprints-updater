@@ -102,12 +102,15 @@ STORAGE_KEY_DATA = f"{DOMAIN}_data"
 STORAGE_KEY_LAST_HA_VERSION = "last_ha_version"
 STORAGE_KEY_LAST_INTEGRATION_VERSION = "last_integration_version"
 STORAGE_KEY_HASH_ALGORITHM_VERSION = "hash_algorithm_version"
+STORAGE_KEY_STAGED_METADATA = "staged_metadata"
+STORAGE_KEY_PENDING_RELOAD_DETAILS = "pending_reload_details"
 CURRENT_HASH_ALGORITHM_VERSION = 2
 UNKNOWN_VERSION: Final[str] = "unknown"
 """Sentinel value representing an unavailable integration version."""
 METADATA_STORAGE_FIELDS = (
     "etag",
     "remote_hash",
+    "local_file_hash",
     "source_url",
     "last_modified",
     "pinned",
@@ -346,3 +349,5 @@ class RepairError(StrEnum):
     INVALID_URL = "invalid_url"
     CONFIRMATION_REQUIRED = "confirmation_required"
     USAGE_DISCOVERY_FAILED = "usage_discovery_failed"
+    REVISION_CAPTURE_FAILED = "revision_capture_failed"
+    FILE_CHANGED = "file_changed"

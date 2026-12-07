@@ -190,12 +190,15 @@ async def test_reload_lifecycle_independent_of_setup(hass: HomeAssistant) -> Non
         cast(MagicMock, hass.services.has_service).return_value = False
         await async_setup_entry(hass, entry)
 
-        calls_after_reload = [
-            call.args[2] if len(call.args) > 2 else call.kwargs.get("service")
-            for call in mock_register.call_args_list
-        ]
-        assert "reload" in calls_after_reload
-        assert "update_all" in calls_after_reload
+        try:
+            calls_after_reload = [
+                call.args[2] if len(call.args) > 2 else call.kwargs.get("service")
+                for call in mock_register.call_args_list
+            ]
+            assert "reload" in calls_after_reload
+            assert "update_all" in calls_after_reload
+        finally:
+            await async_unload_entry(hass, entry)
 
 
 @pytest.mark.asyncio
@@ -275,9 +278,31 @@ async def test_coordinator_error_paths_fetch_refresh_and_configs(hass: HomeAssis
     with (
         patch.object(coordinator.hass.services, "async_call", new_callable=AsyncMock) as mock_call,
         patch.object(coordinator.hass.services, "has_service", return_value=True),
+        patch.object(
+            coordinator, "_async_reload_with_confirmation", new_callable=AsyncMock
+        ) as mock_confirm,
     ):
+        mock_confirm.return_value = True
         await coordinator.async_reload_services(None)
-        assert mock_call.call_count == len(ALLOWED_RELOAD_DOMAINS)
+        # Automation/template are confirmed via events; script uses the call.
+        # Derive the split from the production domain set so a fourth reload
+        # domain fails here for the right reason (unclassified dispatch).
+        confirmed_pairs = {
+            (call.args[0], call.args[1])
+            for call in mock_confirm.await_args_list
+            if len(call.args) > 1
+        }
+        expected_confirmed = {
+            (FunctionalDomain.AUTOMATION, "automation_reloaded"),
+            (FunctionalDomain.TEMPLATE, "event_template_reloaded"),
+        }
+        assert {domain for domain, _event in confirmed_pairs} == {
+            domain for domain in ALLOWED_RELOAD_DOMAINS if domain != FunctionalDomain.SCRIPT
+        }
+        # Pairs, not separate sets: swapped domain/event names must fail.
+        assert confirmed_pairs == expected_confirmed
+        assert mock_confirm.await_count == len(expected_confirmed)
+        mock_call.assert_awaited_once_with(FunctionalDomain.SCRIPT, "reload", blocking=True)
 
 
 @pytest.mark.asyncio
@@ -314,6 +339,46 @@ async def test_unload_failure_does_not_clear_services(hass: HomeAssistant) -> No
     mock_remove.assert_not_called()
 
     mock_unload_platforms.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_unload_shutdown_failure_stays_retryable(hass: HomeAssistant) -> None:
+    """A failed shutdown leaves the coordinator registered for a retry unload.
+
+    The coordinator must only be popped after a successful shutdown; the
+    failed attempt propagates and skips service cleanup, and a second
+    unload attempt retries the shutdown and then cleans up.
+    """
+    entry = MagicMock()
+    entry.entry_id = "shutdown_failure_entry"
+    coordinator = MagicMock()
+    coordinator.async_shutdown = AsyncMock(side_effect=[RuntimeError("shutdown failed"), None])
+
+    hass.data.setdefault(DOMAIN, {})
+    hass.data[DOMAIN]["coordinators"] = {entry.entry_id: coordinator}
+
+    with (
+        patch.object(
+            hass.config_entries,
+            "async_unload_platforms",
+            return_value=True,
+            new_callable=AsyncMock,
+        ),
+        patch.object(hass.services, "has_service", return_value=True),
+        patch.object(hass.services, "async_remove") as mock_remove,
+    ):
+        with pytest.raises(RuntimeError, match="shutdown failed"):
+            await async_unload_entry(hass, entry)
+
+        # Failed shutdown: coordinator retained, no service cleanup yet.
+        assert hass.data[DOMAIN]["coordinators"] == {entry.entry_id: coordinator}
+        mock_remove.assert_not_called()
+
+        # Retry: shutdown succeeds, coordinator popped, services removed.
+        assert await async_unload_entry(hass, entry) is True
+        assert entry.entry_id not in hass.data[DOMAIN]["coordinators"]
+        assert mock_remove.call_count == len(IntegrationService)
+    assert coordinator.async_shutdown.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -368,6 +433,43 @@ async def test_setup_entry_rollback(hass: HomeAssistant) -> None:
         assert entry.entry_id not in hass.data.get(DOMAIN, {}).get("coordinators", {})
         mock_unload.assert_called_once()
         coordinator_mock.async_shutdown.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_setup_rollback_shutdown_failure_does_not_mask_original_error(
+    hass: HomeAssistant,
+) -> None:
+    """A failing rollback shutdown logs but never replaces the setup error."""
+    entry = MagicMock()
+    entry.entry_id = "rollback_masking_entry"
+    entry.data = {}
+    entry.options = {}
+    entry.state = ConfigEntryState.SETUP_IN_PROGRESS
+
+    coordinator_mock = MagicMock()
+    coordinator_mock.async_setup = AsyncMock()
+    coordinator_mock.async_config_entry_first_refresh = AsyncMock()
+    coordinator_mock.async_shutdown = AsyncMock(side_effect=RuntimeError("Shutdown Failed"))
+    coordinator_mock.data = {}
+
+    with (
+        patch(
+            "custom_components.blueprints_updater.BlueprintUpdateCoordinator",
+            return_value=coordinator_mock,
+        ),
+        patch.object(hass.config_entries, "async_forward_entry_setups", new_callable=AsyncMock),
+        patch.object(hass.config_entries, "async_unload_platforms", new_callable=AsyncMock),
+        patch(
+            "custom_components.blueprints_updater._async_register_services",
+            side_effect=Exception("Setup Failed"),
+        ),
+        pytest.raises(Exception, match="Setup Failed"),
+    ):
+        await async_setup_entry(hass, entry)
+
+    # Rollback still dropped the failed coordinator despite shutdown failing.
+    assert entry.entry_id not in hass.data.get(DOMAIN, {}).get("coordinators", {})
+    coordinator_mock.async_shutdown.assert_awaited_once()
 
 
 @pytest.mark.asyncio
