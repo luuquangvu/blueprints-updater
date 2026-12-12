@@ -148,18 +148,31 @@
             "title": "Xóa Blueprint",
             "description": "Bạn có chắc chắn muốn xóa {name} ({path}) không?\n\nBlueprint này đang được dùng bởi {usage_count} thực thể: {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Tôi hiểu việc xóa này sẽ làm gián đoạn các tự động hóa/kịch bản đang dùng"
+              "confirm_delete_in_use": "Việc xóa có thể làm gián đoạn hoạt động của các thực thể được liệt kê. Nếu phát hiện thêm nơi sử dụng, bạn cần xác nhận lại."
             }
           }
         },
         "error": {
           "missing_url": "Vui lòng nhập URL.",
           "invalid_url": "URL blueprint không hợp lệ hoặc không thể kết nối.",
-          "confirmation_required": "Vui lòng xác nhận trước khi xóa blueprint đang được sử dụng.",
-          "usage_discovery_failed": "Không thể kiểm tra các thực thể đang dùng blueprint này. Vui lòng thử lại."
+          "confirmation_required": "Vui lòng xác nhận trước khi xóa blueprint này.",
+          "usage_discovery_failed": "Không thể kiểm tra các thực thể đang dùng blueprint này. Vui lòng thử lại.",
+          "backup_recovery_failed": "Không thể khôi phục một số bản sao lưu của blueprint. Hãy xác nhận lại để thử khôi phục lần nữa.",
+          "revision_capture_failed": "Không thể đọc tệp blueprint để xem xét. Vui lòng thử lại.",
+          "file_changed": "Tệp blueprint đã thay đổi. Hãy xem lại tệp hiện tại và xác nhận lại."
         },
         "abort": {
-          "missing_issue_data": "Thiếu thông tin sự cố của blueprint."
+          "missing_issue_data": "Thiếu thông tin sự cố của blueprint.",
+          "patch_failed": "Không thể cập nhật URL nguồn của blueprint: {error}",
+          "file_changed": "Tệp blueprint đã thay đổi trước khi quá trình sửa chữa hoàn tất: {error}",
+          "delete_failed": "Không thể xóa blueprint: {path}",
+          "backup_verification_failed": "Đã dừng xóa vì không thể xác minh các bản sao lưu của {path}. Vui lòng thử lại.",
+          "delete_recovery_failed": "Không thể khôi phục sau khi xóa và tệp blueprint vẫn bị thiếu: {path}",
+          "delete_recovery_unknown": "Không thể xác nhận tệp blueprint đã được khôi phục. Hãy kiểm tra tệp tại {path}.",
+          "delete_recovery_failed_preserved": "Không thể lưu thông tin về yêu cầu tải lại đang chờ cho {path}. Hãy kiểm tra tệp blueprint.",
+          "delete_cleanup_failed": "Blueprint đã được xóa, nhưng không thể xác nhận việc xóa các bản sao lưu: {path}",
+          "backup_cleanup_failed": "Không thể xác nhận việc xóa các bản sao lưu. Một số bản sao lưu có thể đã bị xóa: {path}",
+          "finalize_failed": "Tệp blueprint đã được cài đặt nhưng không thể hoàn tất việc sửa chữa: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "Vui lòng nhập URL.",
           "invalid_url": "URL blueprint không hợp lệ hoặc không thể kết nối.",
+          "revision_capture_failed": "Không thể đọc tệp blueprint để xem xét. Vui lòng thử lại.",
+          "file_changed": "Tệp blueprint đã thay đổi. Hãy xem lại phiên bản hiện tại.",
           "fork_breaking_error": "Bản fork này không tương thích với Home Assistant {ha_version}: {error}",
           "confirmation_required": "Vui lòng xác nhận trước khi tiếp tục.",
           "unpin_failed": "Không thể bỏ ghim blueprint: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Thiếu thông tin sự cố của blueprint.",
           "patch_failed": "Không thể áp dụng bản vá: {error}",
           "file_changed": "Tệp blueprint đã bị chỉnh sửa trước khi áp dụng bản vá: {error}",
+          "finalize_failed": "Tệp blueprint đã được cài đặt, nhưng quá trình sửa chữa không thể hoàn tất: {error}",
           "apply_success": "Đã áp dụng bản sửa lỗi và ghim blueprint thành công.",
           "fork_applied": "Đã chuyển theo dõi sang bản fork thành công.",
+          "unpin_failed": "Không thể bỏ ghim blueprint: {error}",
           "unpinned_success": "Đã bỏ ghim blueprint thành công."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Không tìm thấy tệp blueprint gốc."
+    },
+    "restore_verification_pending": {
+      "message": "Đang chờ xác minh việc khôi phục. Tệp đang dùng và các bản sao lưu được đánh số có thể đã thay đổi. Không khôi phục lại."
+    },
+    "restore_finalization_pending": {
+      "message": "Đã khôi phục bản sao lưu. Đang chờ xác nhận siêu dữ liệu. Không khôi phục lại."
     },
     "success": {
       "message": "Đã khôi phục bản sao lưu thành công."

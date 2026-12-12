@@ -148,18 +148,31 @@
             "title": "Delete Blueprint",
             "description": "Are you sure you want to delete {name} ({path})?\n\nCurrently used by {usage_count} entity(ies): {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "I understand this will break dependent automations/scripts"
+              "confirm_delete_in_use": "Deleting can disrupt the listed entities. Any newly discovered usage requires another confirmation."
             }
           }
         },
         "error": {
           "missing_url": "URL is required.",
           "invalid_url": "Invalid or unreachable blueprint URL.",
-          "confirmation_required": "Confirmation is required to delete a blueprint in use.",
-          "usage_discovery_failed": "Unable to determine blueprint usage. Please try again."
+          "confirmation_required": "Confirmation is required to delete this blueprint.",
+          "usage_discovery_failed": "Unable to determine blueprint usage. Please try again.",
+          "backup_recovery_failed": "Some blueprint backups could not be restored. Submit again to retry recovery.",
+          "revision_capture_failed": "The blueprint file could not be read for review. Please try again.",
+          "file_changed": "The blueprint file changed. Please review the current file and confirm again."
         },
         "abort": {
-          "missing_issue_data": "Missing required blueprint issue data."
+          "missing_issue_data": "Missing required blueprint issue data.",
+          "patch_failed": "Failed to update the blueprint source URL: {error}",
+          "file_changed": "The blueprint file changed before the repair could finish: {error}",
+          "delete_failed": "Failed to delete blueprint: {path}",
+          "backup_verification_failed": "Deletion stopped because the backups for {path} could not be verified. Please try again.",
+          "delete_recovery_failed": "Recovery after deletion failed, and the blueprint file is still missing: {path}",
+          "delete_recovery_unknown": "Could not confirm that the blueprint file was restored. Check the file at {path}.",
+          "delete_recovery_failed_preserved": "Reload recovery could not be saved for {path}. Please check the blueprint file.",
+          "delete_cleanup_failed": "The blueprint was deleted, but backup cleanup could not be confirmed: {path}",
+          "backup_cleanup_failed": "Backup cleanup could not be confirmed. Some backups may already have been deleted: {path}",
+          "finalize_failed": "The blueprint file was installed, but the repair could not be completed: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "URL is required.",
           "invalid_url": "Invalid or unreachable blueprint URL.",
+          "revision_capture_failed": "The blueprint file could not be read for review. Please try again.",
+          "file_changed": "The blueprint file changed. Please review the current revision again.",
           "fork_breaking_error": "This fork fails Home Assistant {ha_version} validation: {error}",
           "confirmation_required": "Confirmation is required.",
           "unpin_failed": "Failed to unpin blueprint: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Missing required blueprint issue data.",
           "patch_failed": "Failed to apply modernization patch: {error}",
           "file_changed": "Blueprint file was modified before the patch could be applied: {error}",
+          "finalize_failed": "The blueprint file was installed, but the repair could not be completed: {error}",
           "apply_success": "Modernization patch applied successfully and blueprint pinned.",
           "fork_applied": "Blueprint tracking switched to fork successfully.",
+          "unpin_failed": "Failed to unpin blueprint: {error}",
           "unpinned_success": "Blueprint unpinned successfully."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Original blueprint file not found."
+    },
+    "restore_verification_pending": {
+      "message": "Restore verification is pending. The active file and numbered backups may already have changed. Do not repeat the restore."
+    },
+    "restore_finalization_pending": {
+      "message": "Backup restored. Metadata confirmation is pending. Do not repeat the restore."
     },
     "success": {
       "message": "Backup restored successfully."

@@ -24,6 +24,8 @@ from custom_components.blueprints_updater.coordinator import (
 from custom_components.blueprints_updater.file_store import FileTransactionResult
 from custom_components.blueprints_updater.utils import get_max_backups
 
+from .utils import merge_previous_rows
+
 # Pattern 1: Blackshome Sensor Light pattern
 # (filter as single dict expanded to list by schema inside selector)
 SENSOR_LIGHT_PATTERN = """blueprint:
@@ -736,35 +738,30 @@ def test_local_scan_matches_remote_hash_after_install() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("bp_name", "path", "raw_remote", "source_url"),
+    ("filename", "raw_remote", "source_url"),
     [
         (
-            "Sensor Light",
-            "/config/blueprints/automation/Blackshome/sensor-light.yaml",
+            "sensor-light.yaml",
             SENSOR_LIGHT_PATTERN,
             "https://gist.github.com/Blackshome/6edfec0ff6a25c5da0d07b88dc908238",
         ),
         (
-            "Low Battery Notifications & Actions",
-            "/config/blueprints/automation/Blackshome/low-battery.yaml",
+            "low-battery.yaml",
             LOW_BATTERY_PATTERN,
             "https://gist.github.com/Blackshome/4010fb83bb8c19b5fa1425526c6ff0e2",
         ),
         (
-            "Advanced Heating Control",
-            "/config/blueprints/automation/panhans/advanced_heating_control.yaml",
+            "advanced_heating_control.yaml",
             ADVANCED_HEATING_PATTERN,
             "https://github.com/panhans/HomeAssistant/blob/main/blueprints/automation/panhans/advanced_heating_control.yaml",
         ),
         (
-            "Target Area Select Blueprint",
-            "/config/blueprints/automation/example/target_area.yaml",
+            "target_area.yaml",
             TARGET_AREA_SELECT_PATTERN,
             "https://github.com/example/blueprints/blob/main/target_area.yaml",
         ),
         (
-            "Tuya Smart Knob",
-            "/config/blueprints/automation/tuya/smart_knob.yaml",
+            "smart_knob.yaml",
             TUYA_SMART_KNOB_PATTERN,
             TUYA_SMART_KNOB_FORUM_URL,
         ),
@@ -772,36 +769,35 @@ def test_local_scan_matches_remote_hash_after_install() -> None:
 )
 async def test_coordinator_fetch_install_unit_argument_delegation(
     coordinator: BlueprintUpdateCoordinator,
-    bp_name: str,
-    path: str,
+    tmp_path: Path,
+    filename: str,
     raw_remote: str,
     source_url: str,
 ) -> None:
     """Test unit-level coordinator install argument construction and delegation."""
-    # Phase 1: Local file exists before update check (imported by HA with injected source_url)
+    target = tmp_path / filename
+    # Phase 1: local file exists before update check (imported by HA with
+    # injected source_url); its local hash must match the remote hash.
     imported_local = ensure_source_url(raw_remote, source_url)
-    parsed = coordinator._parse_blueprint_data(path, imported_local)
+    parsed = coordinator._parse_blueprint_data(str(target), imported_local)
     assert parsed is not None
-    initial_local_hash = parsed["local_hash"]
-
-    # Phase 2: Remote content fetched and processed
     remote_hash = hash_content(raw_remote, source_url)
-    assert initial_local_hash == remote_hash
-
-    # Phase 3: Install blueprint via public coordinator method
+    assert parsed["local_hash"] == remote_hash
     remote_content_with_url = ensure_source_url(raw_remote, source_url)
-    install_result = FileTransactionResult(
-        content_hash=hashlib.sha256(remote_content_with_url.encode("utf-8")).hexdigest(),
-        backups_count=0,
-    )
-    with (
-        patch("os.path.realpath", return_value=path),
-        patch.object(
-            coordinator._file_store, "install", return_value=install_result
-        ) as mock_install,
-    ):
+
+    def _fake_install(file_path, content, *_args, **_kwargs):
+        """Write the delegated content so finalization can verify the bytes."""
+        Path(file_path).write_text(content, encoding="utf-8")
+        return FileTransactionResult(
+            content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            backups_count=0,
+        )
+
+    with patch.object(
+        coordinator._file_store, "install", side_effect=_fake_install
+    ) as mock_install:
         await coordinator.async_install_blueprint(
-            path,
+            str(target),
             remote_content=remote_content_with_url,
             remote_hash=remote_hash,
             source_url=source_url,
@@ -809,13 +805,12 @@ async def test_coordinator_fetch_install_unit_argument_delegation(
             reload_services=False,
         )
 
-    # Invariant: installation succeeded and wrote the exact canonical content
     mock_install.assert_called_once()
     bound_args = inspect.signature(coordinator._file_store.install).bind(
         *mock_install.call_args.args, **mock_install.call_args.kwargs
     )
     bound_args.apply_defaults()
-    assert bound_args.arguments["file_path"] == path
+    assert bound_args.arguments["file_path"] == str(target)
     installed_content = bound_args.arguments["content"]
     assert bound_args.arguments["max_backups"] == get_max_backups(coordinator.config_entry)
     assert bound_args.arguments["create_backup"] is False  # backup=False
@@ -823,31 +818,27 @@ async def test_coordinator_fetch_install_unit_argument_delegation(
     assert isinstance(installed_content, str)
     assert installed_content.count("source_url:") == 1
     assert source_url in installed_content
+    assert target.read_text(encoding="utf-8") == installed_content
 
-    # Phase 4: Simulate Home Assistant restart / scan of the newly installed file
-    restarted_parsed = coordinator._parse_blueprint_data(path, installed_content)
+    # Phase 4: simulate a Home Assistant restart / scan of the installed
+    # file; the reparse hash must still match the remote hash, and the
+    # startup merge must not flag a ghost update.
+    restarted_parsed = coordinator._parse_blueprint_data(str(target), installed_content)
     assert restarted_parsed is not None
-    restarted_local_hash = restarted_parsed["local_hash"]
-
-    # Invariant: local hash after restart MUST match the remote hash from metadata
-    assert restarted_local_hash == remote_hash
-
-    # Phase 5: Coordinator startup merge with persisted remote_hash
+    assert restarted_parsed["local_hash"] == remote_hash
     restarted_data: dict[str, dict[str, object]] = {
-        path: {
-            "name": bp_name,
+        str(target): {
+            "relative_path": f"automation/{filename}",
             "domain": "automation",
             "source_url": source_url,
-            "local_hash": restarted_local_hash,
+            "local_hash": restarted_parsed["local_hash"],
             "remote_hash": remote_hash,
             "updatable": False,
         }
     }
     coordinator.data = {}
-    coordinator._merge_previous_data(restarted_data)
-
-    # Invariant: Blueprint must NOT be flagged as updatable (no ghost update)
-    assert restarted_data[path]["updatable"] is False
+    merge_previous_rows(coordinator, restarted_data)
+    assert restarted_data[str(target)]["updatable"] is False
 
 
 @pytest.mark.asyncio
@@ -942,7 +933,7 @@ async def test_coordinator_fetch_install_and_restart_integration_lifecycle(
         }
     }
     coordinator.data = {}
-    coordinator._merge_previous_data(restarted_data)
+    merge_previous_rows(coordinator, restarted_data)
     assert restarted_data[target_path]["updatable"] is False
 
 
@@ -1009,7 +1000,46 @@ async def test_coordinator_install_failure_propagation(
             reload_services=False,
         )
 
-    assert coordinator.data[path] == existing_entry
+    # Rollback restores the row (plus the reload_pending marker).
+    assert coordinator.data[path] == {**existing_entry, "reload_pending": False}
+
+    # 3. When reload_pending is already true from an earlier pending reload,
+    # a failed install preserves that obligation instead of reporting false.
+    pending_entry: dict[str, object] = {
+        **existing_entry,
+        "relative_path": "automation/Blackshome/sensor-light.yaml",
+        "reload_pending": True,
+    }
+    coordinator.data = {path: dict(pending_entry)}
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(
+            "automation", "automation/Blackshome/sensor-light.yaml"
+        )
+        original_generation = coordinator._pending_reloads["automation"].generation
+
+    with (
+        patch("os.path.realpath", return_value=path),
+        patch.object(
+            coordinator._file_store,
+            "install",
+            side_effect=HomeAssistantError("Disk write failed"),
+        ),
+        pytest.raises(HomeAssistantError, match="Disk write failed"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            remote_content=remote_content,
+            remote_hash=remote_hash,
+            source_url=source_url,
+            backup=False,
+            reload_services=False,
+        )
+
+    assert coordinator.data[path] == pending_entry
+    assert coordinator.data[path]["reload_pending"] is True
+    restored_pending = coordinator._pending_reloads["automation"]
+    assert restored_pending.generation == original_generation
+    assert "automation/Blackshome/sensor-light.yaml" in (restored_pending.paths or frozenset())
 
 
 def test_multi_input_disambiguation_no_cross_wiping() -> None:

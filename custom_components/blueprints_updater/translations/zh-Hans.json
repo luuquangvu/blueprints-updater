@@ -148,18 +148,31 @@
             "title": "删除蓝图",
             "description": "确定要删除“{name}”（{path}）吗？\n\n当前正被 {usage_count} 个实体使用：{entities}。{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "我已知悉删除后将导致依赖此蓝图的自动化或脚本失效"
+              "confirm_delete_in_use": "删除可能影响所列实体的正常运行。如果发现新的依赖，需要再次确认。"
             }
           }
         },
         "error": {
           "missing_url": "请输入 URL。",
           "invalid_url": "蓝图 URL 无效或无法访问。",
-          "confirmation_required": "删除正在使用的蓝图前必须勾选确认。",
-          "usage_discovery_failed": "无法获取蓝图使用情况，请重试。"
+          "confirmation_required": "删除此蓝图前必须勾选确认。",
+          "usage_discovery_failed": "无法获取蓝图使用情况，请重试。",
+          "backup_recovery_failed": "部分蓝图备份无法恢复。请再次确认以重试恢复。",
+          "revision_capture_failed": "无法读取蓝图文件以供审核，请重试。",
+          "file_changed": "蓝图文件已变更。请查看当前文件并重新确认。"
         },
         "abort": {
-          "missing_issue_data": "缺少必要的问题诊断数据。"
+          "missing_issue_data": "缺少必要的问题诊断数据。",
+          "patch_failed": "更新蓝图源 URL 失败：{error}",
+          "file_changed": "修复完成前，蓝图文件已发生更改：{error}",
+          "delete_failed": "无法删除蓝图：{path}",
+          "backup_verification_failed": "无法验证 {path} 的备份，已停止删除。请重试。",
+          "delete_recovery_failed": "删除后的恢复失败，蓝图文件仍然缺失：{path}",
+          "delete_recovery_unknown": "无法确认蓝图文件是否已恢复。请检查文件：{path}",
+          "delete_recovery_failed_preserved": "无法保存 {path} 的重新加载恢复记录。请检查蓝图文件。",
+          "delete_cleanup_failed": "蓝图已删除，但无法确认备份是否已清理：{path}",
+          "backup_cleanup_failed": "无法确认备份是否已清理。部分备份可能已被删除：{path}",
+          "finalize_failed": "蓝图文件已安装，但无法完成修复：{error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "请输入 URL。",
           "invalid_url": "蓝图 URL 无效或无法访问。",
+          "revision_capture_failed": "无法读取蓝图文件以供审核，请重试。",
+          "file_changed": "蓝图文件已更改，请重新检查当前版本。",
           "fork_breaking_error": "该分支未通过 Home Assistant {ha_version} 的兼容性验证：{error}",
           "confirmation_required": "请勾选确认后再继续。",
           "unpin_failed": "解除蓝图锁定失败：{error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "缺少必要的问题诊断数据。",
           "patch_failed": "应用修复补丁失败：{error}",
           "file_changed": "蓝图文件在应用补丁前已被修改：{error}",
+          "finalize_failed": "蓝图文件已安装，但修复无法完成：{error}",
           "apply_success": "修复补丁应用成功，已自动锁定蓝图以提供保护。",
           "fork_applied": "已成功切换跟踪到社区分支。",
+          "unpin_failed": "解除蓝图锁定失败：{error}",
           "unpinned_success": "已成功解除蓝图锁定。"
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "未找到原始蓝图文件。"
+    },
+    "restore_verification_pending": {
+      "message": "还原结果尚待验证。当前文件和带编号的备份可能已更改。请勿重复还原。"
+    },
+    "restore_finalization_pending": {
+      "message": "备份已还原，正在等待确认元数据。请勿重复还原。"
     },
     "success": {
       "message": "备份还原成功。"

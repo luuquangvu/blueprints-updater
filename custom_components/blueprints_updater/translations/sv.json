@@ -148,18 +148,31 @@
             "title": "Ta bort blueprint",
             "description": "Är du säker på att du vill ta bort {name} ({path})?\n\nAnvänds för närvarande av {usage_count} entitet(er): {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Jag förstår att detta kommer att förstöra beroende automationer/skript"
+              "confirm_delete_in_use": "Borttagning kan störa de listade entiteternas funktion. Nyupptäckt användning kräver en ny bekräftelse."
             }
           }
         },
         "error": {
           "missing_url": "Webbadress krävs.",
           "invalid_url": "Ogiltig eller onåbar blueprint-URL.",
-          "confirmation_required": "Bekräftelse krävs för att ta bort en blueprint som används.",
-          "usage_discovery_failed": "Det gick inte att fastställa blueprint-användningen. Försök igen."
+          "confirmation_required": "Bekräftelse krävs för att ta bort den här blueprinten.",
+          "usage_discovery_failed": "Det gick inte att fastställa blueprint-användningen. Försök igen.",
+          "backup_recovery_failed": "Vissa säkerhetskopior av blueprinten kunde inte återställas. Bekräfta igen för att försöka återställa dem på nytt.",
+          "revision_capture_failed": "Det gick inte att läsa blueprint-filen för granskning. Försök igen.",
+          "file_changed": "Blueprint-filen har ändrats. Granska den aktuella filen och bekräfta igen."
         },
         "abort": {
-          "missing_issue_data": "Obligatorisk information om blueprint-problemet saknas."
+          "missing_issue_data": "Obligatorisk information om blueprint-problemet saknas.",
+          "patch_failed": "Det gick inte att uppdatera blueprintens käll-URL: {error}",
+          "file_changed": "Blueprint-filen ändrades innan reparationen kunde slutföras: {error}",
+          "delete_failed": "Det gick inte att ta bort blueprinten: {path}",
+          "backup_verification_failed": "Borttagningen avbröts eftersom säkerhetskopiorna för {path} inte kunde verifieras. Försök igen.",
+          "delete_recovery_failed": "Återställningen efter borttagningen misslyckades och blueprint-filen saknas fortfarande: {path}",
+          "delete_recovery_unknown": "Det gick inte att bekräfta att blueprint-filen återställdes. Kontrollera filen på {path}.",
+          "delete_recovery_failed_preserved": "Den väntande omladdningsuppgiften för {path} kunde inte sparas. Kontrollera blueprint-filen.",
+          "delete_cleanup_failed": "Blueprinten togs bort, men det gick inte att bekräfta att säkerhetskopiorna togs bort: {path}",
+          "backup_cleanup_failed": "Det gick inte att bekräfta att säkerhetskopiorna togs bort. Vissa kan redan ha tagits bort: {path}",
+          "finalize_failed": "Blueprint-filen installerades, men reparationen kunde inte slutföras: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "Webbadress krävs.",
           "invalid_url": "Ogiltig eller onåbar blueprint-URL.",
+          "revision_capture_failed": "Det gick inte att läsa blueprint-filen för granskning. Försök igen.",
+          "file_changed": "Blueprint-filen har ändrats. Granska den aktuella versionen igen.",
           "fork_breaking_error": "Denna fork är inte kompatibel med Home Assistant {ha_version}: {error}",
           "confirmation_required": "Markera bekräftelserutan för att fortsätta.",
           "unpin_failed": "Det gick inte att ta bort nålningen: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Obligatorisk information om blueprint-problemet saknas.",
           "patch_failed": "Det gick inte att tillämpa korrigeringen: {error}",
           "file_changed": "Blueprint-filen ändrades innan korrigeringen kunde tillämpas: {error}",
+          "finalize_failed": "Blueprint-filen installerades, men reparationen kunde inte slutföras: {error}",
           "apply_success": "Korrigeringen har tillämpats och blueprinten har nålats.",
           "fork_applied": "Spårning av blueprint har bytts till fork.",
+          "unpin_failed": "Det gick inte att ta bort nålningen: {error}",
           "unpinned_success": "Blueprinten är inte längre nålad."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Ursprunglig blueprint-fil hittades inte."
+    },
+    "restore_verification_pending": {
+      "message": "Återställningen har ännu inte verifierats. Den aktiva filen och de numrerade säkerhetskopiorna kan redan ha ändrats. Upprepa inte återställningen."
+    },
+    "restore_finalization_pending": {
+      "message": "Säkerhetskopian har återställts. Väntar på bekräftelse av metadata. Upprepa inte återställningen."
     },
     "success": {
       "message": "Backup återställdes framgångsfullt."

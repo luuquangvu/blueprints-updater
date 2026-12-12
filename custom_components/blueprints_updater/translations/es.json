@@ -148,18 +148,31 @@
             "title": "Eliminar blueprint",
             "description": "¿Está seguro de que desea eliminar {name} ({path})?\n\nActualmente utilizado por {usage_count} entidad(es): {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Entiendo que esto afectará a las automatizaciones/scripts dependientes"
+              "confirm_delete_in_use": "Eliminar el blueprint puede afectar al funcionamiento de las entidades indicadas. Si se detecta un nuevo uso, se requerirá otra confirmación."
             }
           }
         },
         "error": {
           "missing_url": "La URL es obligatoria.",
           "invalid_url": "URL del blueprint no válida o inaccesible.",
-          "confirmation_required": "Se requiere confirmación para eliminar un blueprint en uso.",
-          "usage_discovery_failed": "No se pudo determinar el uso del blueprint. Inténtelo de nuevo."
+          "confirmation_required": "Se requiere confirmación para eliminar este blueprint.",
+          "usage_discovery_failed": "No se pudo determinar el uso del blueprint. Inténtelo de nuevo.",
+          "backup_recovery_failed": "No se pudieron restaurar algunas copias de seguridad del blueprint. Confirme de nuevo para volver a intentar la restauración.",
+          "revision_capture_failed": "No se pudo leer el archivo del blueprint para revisarlo. Inténtelo de nuevo.",
+          "file_changed": "El archivo del blueprint cambió. Revise el archivo actual y confirme de nuevo."
         },
         "abort": {
-          "missing_issue_data": "Faltan los datos obligatorios del problema del blueprint."
+          "missing_issue_data": "Faltan los datos obligatorios del problema del blueprint.",
+          "patch_failed": "No se pudo actualizar la URL de origen del blueprint: {error}",
+          "file_changed": "El archivo de blueprint cambió antes de que pudiera completarse la reparación: {error}",
+          "delete_failed": "No se pudo eliminar el blueprint: {path}",
+          "backup_verification_failed": "Se detuvo la eliminación porque no se pudieron verificar las copias de seguridad de {path}. Inténtelo de nuevo.",
+          "delete_recovery_failed": "La recuperación tras la eliminación falló y el archivo del blueprint sigue sin estar disponible: {path}",
+          "delete_recovery_unknown": "No se pudo confirmar la restauración del archivo del blueprint. Compruebe el archivo en {path}.",
+          "delete_recovery_failed_preserved": "No se pudo guardar la recuperación de la recarga para {path}. Compruebe el archivo del blueprint.",
+          "delete_cleanup_failed": "Se eliminó el blueprint, pero no se pudo confirmar la eliminación de las copias de seguridad: {path}",
+          "backup_cleanup_failed": "No se pudo confirmar la eliminación de las copias de seguridad. Es posible que ya se hayan eliminado algunas: {path}",
+          "finalize_failed": "El archivo de blueprint se instaló, pero no se pudo finalizar el cambio de URL de origen: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "La URL es obligatoria.",
           "invalid_url": "URL del blueprint no válida o inaccesible.",
+          "revision_capture_failed": "No se pudo leer el archivo del blueprint para revisarlo. Inténtelo de nuevo.",
+          "file_changed": "El archivo del blueprint ha cambiado. Revise la versión actual de nuevo.",
           "fork_breaking_error": "Este fork no es compatible con Home Assistant {ha_version}: {error}",
           "confirmation_required": "Marca la casilla de confirmación para continuar.",
           "unpin_failed": "Error al desanclar el blueprint: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Faltan los datos obligatorios del problema del blueprint.",
           "patch_failed": "Error al aplicar la corrección: {error}",
           "file_changed": "El archivo de blueprint fue modificado antes de aplicar la corrección: {error}",
+          "finalize_failed": "El archivo del blueprint se instaló, pero la reparación no pudo completarse: {error}",
           "apply_success": "Corrección aplicada con éxito y blueprint anclado.",
           "fork_applied": "El seguimiento del blueprint se cambió al fork con éxito.",
+          "unpin_failed": "Error al desanclar el blueprint: {error}",
           "unpinned_success": "Blueprint desanclado con éxito."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Archivo de blueprint original no encontrado."
+    },
+    "restore_verification_pending": {
+      "message": "La verificación de la restauración está pendiente. Es posible que el archivo activo y las copias de seguridad numeradas ya hayan cambiado. No repita la restauración."
+    },
+    "restore_finalization_pending": {
+      "message": "Copia de seguridad restaurada. La confirmación de los metadatos está pendiente. No repita la restauración."
     },
     "success": {
       "message": "Copia de seguridad restaurada con éxito."

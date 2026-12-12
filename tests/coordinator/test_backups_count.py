@@ -8,7 +8,7 @@ from weakref import ref
 
 import pytest
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 
 from custom_components.blueprints_updater.const import DOMAIN, FunctionalDomain
 from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoordinator
@@ -76,6 +76,10 @@ def test_temp_write_failure_closes_stream_without_raw_descriptor_close(tmp_path)
     real_close = os.close
 
     with (
+        patch(
+            "custom_components.blueprints_updater.file_store._fsync_dir",
+            lambda _directory: None,
+        ),
         patch(
             "custom_components.blueprints_updater.file_store.os.fsync",
             side_effect=OSError("sync failed"),
@@ -170,27 +174,35 @@ def test_install_rejects_external_edit_after_scan(tmp_path) -> None:
     assert not (tmp_path / "test.yaml.bak.1").exists()
 
 
-def test_install_hashes_existing_target_only_during_initial_revision_check(tmp_path) -> None:
-    """The identity recheck does not repeat initial content validation."""
+def test_install_rejects_target_edited_during_backup_rotation(tmp_path) -> None:
+    """An edit during rotation is detected before the active file is claimed."""
     target = tmp_path / "test.yaml"
     target.write_text("scanned", encoding="utf-8")
     precondition = BlueprintFileStore.capture_precondition(str(target))
 
-    with patch.object(
-        BlueprintFileStore,
-        "_hash_file",
-        wraps=BlueprintFileStore._hash_file,
-    ) as hash_file:
+    def edit_during_rotation(*_args):
+        """Change the active file after the install's initial revision check."""
+        target.write_text("editor revision", encoding="utf-8")
+
+    with (
+        patch.object(BlueprintFileStore, "rotate_backups", side_effect=edit_during_rotation),
+        patch.object(BlueprintFileStore, "_claim_revision_path") as claim,
+        pytest.raises(FileRevisionMismatchError, match="content changed"),
+    ):
         BlueprintFileStore.install(
             str(target),
             "remote",
             max_backups=3,
-            create_backup=False,
+            create_backup=True,
             precondition=precondition,
         )
 
-    target_hash_calls = [call for call in hash_file.call_args_list if call.args == (str(target),)]
-    assert len(target_hash_calls) == 1
+    claim.assert_not_called()
+    assert target.read_text(encoding="utf-8") == "editor revision"
+    BlueprintFileStore.install(
+        str(target), "remote", 3, False, BlueprintFileStore.capture_precondition(str(target))
+    )
+    assert target.read_text(encoding="utf-8") == "remote"
 
 
 def test_install_rejects_import_target_created_after_prepare(tmp_path) -> None:
@@ -239,14 +251,13 @@ def test_install_rejects_target_created_between_revision_checks(tmp_path, monkey
     def verify_with_concurrent_create(
         file_path: str,
         precondition: FileRevisionPrecondition | None,
-        expected_identity: tuple[int, int, int, int] | None = None,
-    ) -> tuple[int, int, int, int] | None:
+    ) -> None:
         """Create the target immediately before the second revision check."""
         nonlocal verification_count
         verification_count += 1
         if verification_count == 2:
             target.write_text("created between checks", encoding="utf-8")
-        return original_verify(file_path, precondition, expected_identity)
+        return original_verify(file_path, precondition)
 
     monkeypatch.setattr(
         BlueprintFileStore,
@@ -274,7 +285,8 @@ def test_install_atomically_rejects_target_created_at_commit(tmp_path) -> None:
 
     def link_after_concurrent_create(source: str, destination: str) -> None:
         """Create the destination immediately before the no-clobber link."""
-        target.write_text("created at commit", encoding="utf-8")
+        if destination == str(target):
+            target.write_text("created at commit", encoding="utf-8")
         real_link(source, destination)
 
     with (
@@ -336,18 +348,19 @@ def test_install_allows_symlinked_ancestor_directory(tmp_path) -> None:
     assert target.read_text(encoding="utf-8") == "replacement"
 
 
-def test_restore_rejects_edit_after_prepare(tmp_path) -> None:
-    """Restore uses the same revision precondition as every other mutation."""
+def test_install_rejects_edit_after_prepare(tmp_path) -> None:
+    """Install rejects edits made after the revision precondition was captured."""
     target = tmp_path / "test.yaml"
     target.write_text("prepared", encoding="utf-8")
     precondition = BlueprintFileStore.capture_precondition(str(target))
     target.write_text("user edit", encoding="utf-8")
 
     with pytest.raises(FileRevisionMismatchError, match="content changed"):
-        BlueprintFileStore.restore(
+        BlueprintFileStore.install(
             str(target),
             "backup",
             max_backups=3,
+            create_backup=True,
             precondition=precondition,
         )
 
@@ -368,7 +381,7 @@ async def test_requested_backup_failure_aborts_install(coordinator, tmp_path):
             "custom_components.blueprints_updater.file_store.shutil.copy2",
             side_effect=OSError("disk full"),
         ),
-        pytest.raises(OSError, match="disk full"),
+        pytest.raises(HomeAssistantError, match="disk full"),
     ):
         await coordinator.async_install_blueprint(
             str(blueprint_path),
@@ -430,7 +443,7 @@ async def test_restore_source_mismatch_returns_validation_error(coordinator, tmp
 
 
 @pytest.mark.asyncio
-async def test_coordinator_count_backups_sync(coordinator, tmp_path):
+async def test_coordinator_count_backups(coordinator, tmp_path):
     """Test standard counting of backups on disk."""
     bp_file = tmp_path / "test_count.yaml"
     bp_file.write_text("v0")
@@ -438,7 +451,7 @@ async def test_coordinator_count_backups_sync(coordinator, tmp_path):
     (tmp_path / "test_count.yaml.bak.1").write_text("v1")
     (tmp_path / "test_count.yaml.bak.2").write_text("v2")
 
-    count = coordinator._count_backups_sync(str(bp_file), max_bak=5)
+    count = BlueprintFileStore.count_backups(str(bp_file), max_backups=5)
     assert count == 2
 
 
@@ -576,8 +589,6 @@ async def test_restore_blueprint_validation_fails_on_missing_backup(
     coordinator_mock.hass = hass
     coordinator_mock.async_setup = AsyncMock()
     coordinator_mock.async_config_entry_first_refresh = AsyncMock()
-    coordinator_mock._count_backups_sync = BlueprintUpdateCoordinator._count_backups_sync
-    coordinator_mock.async_check_backup_exists = AsyncMock(return_value=False)
     coordinator_mock.async_restore_blueprint = AsyncMock(
         return_value={"success": False, "translation_key": "missing_backup"}
     )
@@ -612,7 +623,7 @@ async def test_coordinator_count_backups_no_backups(coordinator, tmp_path):
     bp_file = tmp_path / "test_none.yaml"
     bp_file.write_text("v0")
 
-    count = coordinator._count_backups_sync(str(bp_file), max_bak=5)
+    count = BlueprintFileStore.count_backups(str(bp_file), max_backups=5)
     assert count == 0
 
 
@@ -625,7 +636,7 @@ async def test_coordinator_count_backups_non_contiguous(coordinator, tmp_path):
     (tmp_path / "test_non_contiguous.yaml.bak.1").write_text("v1")
     (tmp_path / "test_non_contiguous.yaml.bak.3").write_text("v3")
 
-    count = coordinator._count_backups_sync(str(bp_file), max_bak=5)
+    count = BlueprintFileStore.count_backups(str(bp_file), max_backups=5)
     assert count == 2
 
 
@@ -638,26 +649,26 @@ async def test_coordinator_count_backups_respects_max_bak(coordinator, tmp_path)
     for i in range(1, 6):
         (tmp_path / f"test_max.yaml.bak.{i}").write_text(f"v{i}")
 
-    count = coordinator._count_backups_sync(str(bp_file), max_bak=3)
+    count = BlueprintFileStore.count_backups(str(bp_file), max_backups=3)
     assert count == 3
 
 
-@pytest.mark.asyncio
-async def test_coordinator_check_backup_exists(coordinator, tmp_path):
-    """Test checking if backups exist."""
+def test_backup_path_existence(tmp_path):
+    """Numbered backup paths resolve to existing files once written."""
     bp_file = tmp_path / "test_exists.yaml"
     bp_file.write_text("v0")
 
-    assert not coordinator._check_backup_exists_sync(str(bp_file), 1)
-    assert not await coordinator.async_check_backup_exists(str(bp_file), 1)
+    def _bak(version: int) -> bool:
+        """Return whether the numbered backup file exists on disk."""
+        return os.path.isfile(BlueprintFileStore.backup_path(str(bp_file), version))
+
+    assert not _bak(1)
 
     (tmp_path / "test_exists.yaml.bak.1").write_text("v1")
-    assert coordinator._check_backup_exists_sync(str(bp_file), 1)
-    assert await coordinator.async_check_backup_exists(str(bp_file), 1)
+    assert _bak(1)
 
     (tmp_path / "test_exists.yaml.bak.2").write_text("v2")
-    assert coordinator._check_backup_exists_sync(str(bp_file), 2)
-    assert await coordinator.async_check_backup_exists(str(bp_file), 2)
+    assert _bak(2)
 
 
 @pytest.mark.asyncio
@@ -668,7 +679,7 @@ async def test_rotate_backups_limit_reduction(tmp_path) -> None:
     for i in range(1, 6):
         (tmp_path / f"test_file.yaml.bak.{i}").write_text(f"bak{i}")
 
-    BlueprintUpdateCoordinator._rotate_backups(str(file_path), max_bak=2)
+    BlueprintFileStore.rotate_backups(str(file_path), max_backups=2)
 
     # Check bak.1 and bak.2 exist
     assert (tmp_path / "test_file.yaml.bak.1").read_text() == "current"
@@ -689,7 +700,7 @@ async def test_rotate_backups_malformed_suffixes(tmp_path) -> None:
     (tmp_path / "test_file.yaml.bak.1").write_text("valid1")
 
     # Run backup rotation with limit reduction to 0
-    BlueprintUpdateCoordinator._rotate_backups(str(file_path), max_bak=0)
+    BlueprintFileStore.rotate_backups(str(file_path), max_backups=0)
 
     # Valid backup should be deleted
     assert not (tmp_path / "test_file.yaml.bak.1").exists()
@@ -708,7 +719,7 @@ async def test_rotate_backups_scandir_oserror(tmp_path) -> None:
         patch("os.scandir", side_effect=OSError("Permission denied")),
         pytest.raises(OSError, match="Permission denied"),
     ):
-        BlueprintUpdateCoordinator._rotate_backups(str(file_path), max_bak=2)
+        BlueprintFileStore.rotate_backups(str(file_path), max_backups=2)
 
 
 def test_stale_backup_entry_error_does_not_abort_discovery(tmp_path, caplog) -> None:
@@ -830,18 +841,22 @@ async def test_execute_restore_file_happy_path(tmp_path) -> None:
 
 @pytest.mark.asyncio
 async def test_execute_restore_file_temp_cleanup_on_exception(tmp_path) -> None:
-    """Test that restore_file temporary files are cleaned up on exception."""
+    """A precommit failure leaves the selected slot usable for the same retry."""
     real_path = tmp_path / "test_file.yaml"
+    real_path.write_text("current")
     bak_path = tmp_path / "test_file.yaml.bak.1"
     bak_path.write_text("backup_content")
+    real_link = os.link
 
-    # Patch _rotate_backups to fail during restoration
-    with patch(
-        "custom_components.blueprints_updater.file_store.BlueprintFileStore.rotate_backups",
-        side_effect=ValueError("Rotation failed during restore"),
-    ):
+    def fail_commit(source, destination, **kwargs):
+        """Allow the link probe and claim rollback, but reject the staged file."""
+        if destination == str(real_path) and source.endswith(".tmp"):
+            raise OSError("commit failed")
+        return real_link(source, destination, **kwargs)
+
+    with patch.object(os, "link", side_effect=fail_commit):
         success, msg, count = BlueprintUpdateCoordinator._execute_restore_file(
-            str(real_path), version=1, max_backups=3
+            str(real_path), version=1, max_backups=1
         )
 
     assert not success
@@ -849,3 +864,12 @@ async def test_execute_restore_file_temp_cleanup_on_exception(tmp_path) -> None:
     assert count == 0
     # Verify the temporary file is removed
     assert not list(tmp_path.glob(".*.tmp"))
+    assert real_path.read_text() == "current"
+    assert bak_path.read_text() == "backup_content"
+    assert BlueprintUpdateCoordinator._execute_restore_file(str(real_path), 1, 1) == (
+        True,
+        "success",
+        1,
+    )
+    assert real_path.read_text() == "backup_content"
+    assert bak_path.read_text() == "current"

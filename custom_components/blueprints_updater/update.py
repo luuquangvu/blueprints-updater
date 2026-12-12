@@ -27,7 +27,6 @@ from .const import (
 from .coordinator import BlueprintUpdateCoordinator
 from .providers import registry
 from .utils import (
-    get_blueprint_dashboard_url,
     normalize_domain,
     redact_url,
     split_error_message,
@@ -237,21 +236,6 @@ class BlueprintUpdateEntity(CoordinatorEntity[BlueprintUpdateCoordinator], Updat
         relative_path = self.relative_path
         return relative_path.split("/", 1)[-1] if "/" in relative_path else relative_path
 
-    @staticmethod
-    def _get_usage_url(domain: FunctionalDomain, blueprint_id: str) -> str:
-        """Get the URL to the dashboard for the given domain and blueprint.
-
-        Args:
-            domain: The domain of the blueprint (e.g., automation, script).
-            blueprint_id: The ID of the blueprint.
-
-        Returns:
-            The URL to the dashboard. Note that template blueprints don't
-            have a dedicated dashboard, so the main blueprint list is used.
-
-        """
-        return get_blueprint_dashboard_url(domain, blueprint_id)
-
     @cached_property
     def installed_version(self) -> str | None:
         """Version of the blueprint currently installed on the local system.
@@ -266,17 +250,6 @@ class BlueprintUpdateEntity(CoordinatorEntity[BlueprintUpdateCoordinator], Updat
         return None
 
     async def async_release_notes(self) -> str | None:
-        """Return full release notes for the update.
-
-        This calls the dynamic generator to ensure language-accurate notes.
-
-        Returns:
-            Release notes string or None.
-
-        """
-        return await self.async_generate_release_notes()
-
-    async def async_generate_release_notes(self) -> str | None:
         """Generate release notes dynamically based on current language.
 
         Returns:

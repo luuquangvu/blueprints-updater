@@ -2,15 +2,22 @@
 
 import asyncio
 import contextlib
+import copy
+import hashlib
 import logging
 import os
+import threading
+from datetime import timedelta
 from http import HTTPStatus
-from types import MappingProxyType
+from pathlib import Path
+from types import MappingProxyType, SimpleNamespace
 from typing import Any
-from unittest.mock import ANY, AsyncMock, MagicMock, mock_open, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
+from homeassistant.core import Context
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.entity_component import EntityComponent
 
 from custom_components.blueprints_updater.blueprint_validation import (
     ensure_source_url,
@@ -18,83 +25,90 @@ from custom_components.blueprints_updater.blueprint_validation import (
 )
 from custom_components.blueprints_updater.const import (
     ALLOWED_RELOAD_DOMAINS,
+    DOMAIN,
     ERROR_SEPARATOR,
     EVENT_BLUEPRINTS_UPDATER_UPDATED,
     MAX_CONCURRENT_REQUESTS,
     REQUEST_TIMEOUT,
     RISK_TYPE_TRANSLATIONS,
+    STORAGE_KEY_STAGED_METADATA,
     BlueprintBlockingReason,
     BlueprintRiskType,
     FilterMode,
     FunctionalDomain,
 )
 from custom_components.blueprints_updater.coordinator import (
+    BlueprintInstallProgress,
     BlueprintUpdateCoordinator,
     BlueprintUpdateEventPayload,
+    PreparedBlueprintInstall,
     RefreshWorkItem,
 )
-from custom_components.blueprints_updater.exceptions import BlueprintRefreshObsoleteError
-from custom_components.blueprints_updater.file_store import FileRevisionPrecondition
+from custom_components.blueprints_updater.exceptions import (
+    BlueprintRefreshObsoleteError,
+    FileRevisionMismatchError,
+)
+from custom_components.blueprints_updater.file_store import (
+    BlueprintFileStore,
+    FileRevisionPrecondition,
+)
 from custom_components.blueprints_updater.ha_compat import httpx
+
+from .utils import make_real_executor, merge_previous_rows
+
+
+def _confirm_reloads(hass) -> None:
+    """Make mocked reload service calls fire the Core confirmation event."""
+    listeners = {}
+
+    def _listen(event_type, listener):
+        """Capture the confirmation listener."""
+        listeners[event_type] = listener
+        return lambda: None
+
+    async def _call(domain, service, blocking=False, context=None):
+        """Fire the matching reloaded event for this call context."""
+        if service != "reload" or context is None:
+            return
+        event_type = (
+            "event_template_reloaded" if str(domain) == "template" else "automation_reloaded"
+        )
+        listener = listeners.get(event_type)
+        if listener is not None:
+            listener(SimpleNamespace(data={}, context=context))
+
+    hass.bus.async_listen = MagicMock(side_effect=_listen)
+    hass.services.async_call = AsyncMock(side_effect=_call)
 
 
 @pytest.mark.asyncio
-async def test_scan_blueprints(coordinator, mock_makedirs):
+async def test_scan_blueprints(coordinator, tmp_path):
     """Test scanning for blueprints across all valid domains and ignoring invalid ones."""
-    base_path = os.path.normpath("/config/blueprints")
+    base_path = str(tmp_path / "blueprints")
     auto_path = os.path.join(base_path, FunctionalDomain.AUTOMATION)
     script_path = os.path.join(base_path, FunctionalDomain.SCRIPT)
     temp_path = os.path.join(base_path, FunctionalDomain.TEMPLATE)
     invalid_path = os.path.join(base_path, "not_a_domain")
 
-    def mock_open_side_effect(path, *args, **kwargs):
-        """Mock open side effect helper."""
-        if "test.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Auto YAML\n  domain: automation\n  source_url: https://example.com/a.yaml\n"
-            ).return_value
-        if "test.yml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Auto YML\n  domain: automation\n  source_url: https://example.com/b.yml\n"
-            ).return_value
-        if "script1.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Script\n  domain: script\n  source_url: https://example.com/s.yaml\n"
-            ).return_value
-        if "temp.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Temp\n  domain: template\n  source_url: https://example.com/t.yaml\n"
-            ).return_value
-        return mock_open().return_value
-
-    with (
-        patch(
-            "custom_components.blueprints_updater.coordinator.BlueprintUpdateCoordinator._get_entities_using_blueprint",
-            return_value=[],
-        ),
-        patch(
-            "custom_components.blueprints_updater.coordinator.os.walk",
-            side_effect=lambda p: (
-                [(p, [], ["test.yaml", "test.yml"])]
-                if p.endswith(FunctionalDomain.AUTOMATION)
-                else [(p, [], ["script1.yaml"])]
-                if p.endswith(FunctionalDomain.SCRIPT)
-                else [(p, [], ["temp.yaml"])]
-                if p.endswith(FunctionalDomain.TEMPLATE)
-                else [(p, [], ["ignored.yaml"])]
-                if "not_a_domain" in p
-                else []
-            ),
-        ),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isdir", return_value=True),
-        patch("builtins.open", side_effect=mock_open_side_effect),
-        patch.object(coordinator.hass.config, "path", return_value=base_path),
+    for directory, filename, name in (
+        (auto_path, "test.YAML", "Auto YAML"),
+        (auto_path, "test.yml", "Auto YML"),
+        (script_path, "script1.yaml", "Script"),
+        (temp_path, "temp.yaml", "Temp"),
+        (invalid_path, "ignored.yaml", "Ignored"),
     ):
-        blueprints = BlueprintUpdateCoordinator.scan_blueprints(
-            coordinator.hass, FilterMode.ALL, []
+        path = Path(directory) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"blueprint:\n  name: {name}\n  domain: {path.parent.name}\n"
+            f"  source_url: https://example.com/{filename}\n",
+            encoding="utf-8",
         )
 
-    path_yaml = os.path.normpath(os.path.join(auto_path, "test.yaml"))
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    blueprints = BlueprintUpdateCoordinator.scan_blueprints(coordinator.hass, FilterMode.ALL, [])
+
+    path_yaml = os.path.normpath(os.path.join(auto_path, "test.YAML"))
     path_yml = os.path.normpath(os.path.join(auto_path, "test.yml"))
     path_script = os.path.normpath(os.path.join(script_path, "script1.yaml"))
     path_temp = os.path.normpath(os.path.join(temp_path, "temp.yaml"))
@@ -152,51 +166,73 @@ def test_scan_blueprints_rejects_in_root_symlink_alias(hass, tmp_path):
     assert list(blueprints) == [str(target)]
 
 
+def test_scans_accept_uppercase_regular_yaml_and_skip_pipes(hass, tmp_path, monkeypatch):
+    """Neither scanner blocks on a named pipe with a YAML extension."""
+    directory = tmp_path / "blueprints" / "automation"
+    directory.mkdir(parents=True)
+    regular = directory / "valid.YAML"
+    regular.write_text(
+        "blueprint:\n  name: Valid\n  domain: automation\n"
+        "  source_url: https://example.com/valid.yaml\n",
+        encoding="utf-8",
+    )
+    pipe = directory / "not-a-blueprint.YAML"
+    os.mkfifo(pipe)
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    real_open = os.open
+
+    def guarded_open(path, flags, *args, **kwargs):
+        """Fail promptly if a regression attempts a blocking descriptor open."""
+        if os.fsdecode(path) == str(pipe):
+            assert flags & os.O_NONBLOCK
+        return real_open(path, flags, *args, **kwargs)
+
+    def reject_legacy_open(path, *_args, **_kwargs):
+        """Reject the old blocking read before attempting to open the pipe."""
+        pytest.fail(f"Unexpected path-based open during scan: {path}")
+
+    with monkeypatch.context() as guards:
+        guards.setattr(os, "open", guarded_open)
+        guards.setattr(
+            "custom_components.blueprints_updater.coordinator.open",
+            reject_legacy_open,
+            raising=False,
+        )
+        guards.setattr(
+            "custom_components.blueprints_updater.file_store.open",
+            reject_legacy_open,
+            raising=False,
+        )
+        assert list(BlueprintUpdateCoordinator.scan_blueprints(hass, FilterMode.ALL, [])) == [
+            str(regular)
+        ]
+        assert list(BlueprintUpdateCoordinator._scan_all_local_blueprint_files_sync(hass)) == [
+            str(regular)
+        ]
+
+
 @pytest.mark.asyncio
-async def test_scan_blueprints_domain_extraction(coordinator, mock_makedirs):
+async def test_scan_blueprints_domain_extraction(coordinator, tmp_path):
     """Test that domain is extracted correctly from folder structure during scan."""
-    base_path = os.path.normpath("/config/blueprints")
+    base_path = str(tmp_path / "blueprints")
     auto_path = os.path.join(base_path, FunctionalDomain.AUTOMATION)
     script_path = os.path.join(base_path, FunctionalDomain.SCRIPT)
     sub_auto_path = os.path.join(base_path, FunctionalDomain.AUTOMATION, "luuquangvu")
 
-    def mock_open_side_effect_extraction(path, *args, **kwargs):
-        """Mock open side effect extraction helper."""
-        if "a.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Test\n  source_url: https://example.com/blueprint1.yaml\n"
-            ).return_value
-        if "s.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Test\n  source_url: https://example.com/blueprint2.yaml\n"
-            ).return_value
-        if "d.yaml" in path:
-            return mock_open(
-                read_data="blueprint:\n  name: Test\n  source_url: https://example.com/blueprint3.yaml\n"
-            ).return_value
-        return mock_open().return_value
-
-    with (
-        patch(
-            "custom_components.blueprints_updater.coordinator.os.walk",
-            side_effect=lambda p: (
-                [
-                    (p, ["luuquangvu"], ["a.yaml"]),
-                    (os.path.join(p, "luuquangvu"), [], ["d.yaml"]),
-                ]
-                if p.endswith(FunctionalDomain.AUTOMATION)
-                else [(p, [], ["s.yaml"])]
-                if p.endswith(FunctionalDomain.SCRIPT)
-                else []
-            ),
-        ),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isdir", return_value=True),
-        patch("builtins.open", side_effect=mock_open_side_effect_extraction),
-        patch.object(coordinator.hass.config, "path", return_value=base_path),
+    for directory, filename in (
+        (auto_path, "a.yaml"),
+        (script_path, "s.yaml"),
+        (sub_auto_path, "d.yaml"),
     ):
-        blueprints = BlueprintUpdateCoordinator.scan_blueprints(
-            coordinator.hass, FilterMode.ALL, []
+        path = Path(directory) / filename
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"blueprint:\n  name: Test\n  source_url: https://example.com/{filename}\n",
+            encoding="utf-8",
         )
+
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    blueprints = BlueprintUpdateCoordinator.scan_blueprints(coordinator.hass, FilterMode.ALL, [])
 
     path_a = os.path.normpath(os.path.join(auto_path, "a.yaml"))
     path_s = os.path.normpath(os.path.join(script_path, "s.yaml"))
@@ -369,6 +405,7 @@ async def test_async_update_data_auto_update(mock_translate, coordinator, mock_m
         source_url=url,
         file_precondition=FileRevisionPrecondition.existing("old"),
         refresh_work=ANY,
+        install_progress=ANY,
     )
 
 
@@ -1011,7 +1048,7 @@ async def test_detect_risks_uses_nested_consumer_inputs(coordinator):
     with (
         patch.object(
             coordinator,
-            "_get_entities_using_blueprint",
+            "_get_blueprint_consumers",
             return_value=["automation.consumer"],
         ),
         patch.object(coordinator, "_get_entities_configs", return_value=full_configs),
@@ -1041,28 +1078,25 @@ async def test_detect_risks_uses_nested_consumer_inputs(coordinator):
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint(hass, coordinator, mock_makedirs):
+async def test_async_install_blueprint(hass, coordinator, tmp_path):
     """Test installing a blueprint and reloading services."""
-    path = "/config/blueprints/automation/test.yaml"
-    remote_content = "blueprint:\n  name: Test"
+    path = str(tmp_path / "automation" / "test.yaml")
+    remote_content = "blueprint:\n  name: Test\n  domain: automation\n"
 
     hass.services.has_service = MagicMock(
         side_effect=lambda domain, service: (
             domain in ALLOWED_RELOAD_DOMAINS if service == "reload" else False
         )
     )
-    hass.services.async_call = AsyncMock()
+    _confirm_reloads(hass)
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-    ):
-        await coordinator.async_install_blueprint(path, remote_content)
+    await coordinator.async_install_blueprint(path, remote_content)
 
-    assert hass.services.async_call.call_count == 1
-    hass.services.async_call.assert_any_call(FunctionalDomain.AUTOMATION, "reload")
+    # The real worker committed bytes that verification and reload observe.
+    assert coordinator.data[path]["local_file_hash"] == BlueprintFileStore._hash_file(path)
+    hass.services.async_call.assert_awaited_once_with(
+        FunctionalDomain.AUTOMATION, "reload", blocking=True, context=ANY
+    )
 
 
 @pytest.mark.asyncio
@@ -1111,12 +1145,12 @@ async def test_committed_install_records_and_retries_pending_reload(hass, coordi
     assert path.read_text(encoding="utf-8") == replacement
     assert coordinator.data[str(path)]["updatable"] is False
     assert coordinator.data[str(path)]["reload_pending"] is True
-    assert coordinator._pending_reload_domains == {FunctionalDomain.AUTOMATION}
+    assert set(coordinator._pending_reloads) == {FunctionalDomain.AUTOMATION}
 
-    hass.services.async_call = AsyncMock()
+    coordinator._async_reload_with_confirmation = AsyncMock(return_value=True)
     await coordinator._async_retry_pending_reloads()
 
-    assert not coordinator._pending_reload_domains
+    assert not coordinator._pending_reloads
     assert coordinator.data[str(path)]["reload_pending"] is False
 
 
@@ -1131,8 +1165,8 @@ async def test_reconcile_keeps_unavailable_reload_service_pending(coordinator):
     unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
 
     assert unreloaded == {FunctionalDomain.AUTOMATION}
-    assert coordinator._pending_reload_domains == {FunctionalDomain.AUTOMATION}
-    assert coordinator._persisted_pending_reload_domains == {FunctionalDomain.AUTOMATION}
+    assert set(coordinator._pending_reloads) == {FunctionalDomain.AUTOMATION}
+    assert coordinator._durable_payload["pending_reload_domains"] == ["automation"]
     assert coordinator.data[path]["reload_pending"] is True
     coordinator.hass.services.async_call.assert_not_awaited()
     assert coordinator._store.async_save.await_count == 2
@@ -1158,7 +1192,7 @@ async def test_concurrent_reload_reconciliation_preserves_later_failure(coordina
         raise HomeAssistantError("later reload failed")
 
     coordinator.async_reload_services = AsyncMock(side_effect=reload_services)
-    coordinator._async_save_metadata = AsyncMock()
+    coordinator._async_save_metadata_locked = AsyncMock()
 
     first = asyncio.create_task(
         coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
@@ -1175,64 +1209,396 @@ async def test_concurrent_reload_reconciliation_preserves_later_failure(coordina
 
     assert first_result == set()
     assert second_result == {FunctionalDomain.AUTOMATION}
-    assert coordinator._pending_reload_domains == {FunctionalDomain.AUTOMATION}
+    assert set(coordinator._pending_reloads) == {FunctionalDomain.AUTOMATION}
     assert coordinator.data[path]["reload_pending"] is True
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_domain_normalization(hass, coordinator, mock_makedirs):
-    """Test that async_install_blueprint correctly normalizes the domain."""
-    path = "/config/blueprints/script/test.yaml"
+async def test_reconcile_retains_pending_reload_while_mutation_inflight(coordinator, tmp_path):
+    """Pre-worker pending reload survives until the mutation finalizes."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: T\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION, "automation/bp.yaml")
+    coordinator._mark_pending_reload_state()
+    coordinator.async_reload_services = AsyncMock(return_value={FunctionalDomain.AUTOMATION})
+    coordinator._inflight_counts[os.path.realpath(path)] = 1
 
-    hass.services.has_service = MagicMock(return_value=True)
-    hass.services.async_call = AsyncMock()
+    unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-    ):
-        content_domain = "blueprint:\n  name: Test\n  domain:  script  "
-        await coordinator.async_install_blueprint(path, content_domain)
-        hass.services.async_call.assert_called_once_with(FunctionalDomain.SCRIPT, "reload")
-        hass.services.async_call.reset_mock()
-        content_no_domain = "blueprint:\n  name: Test"
-        await coordinator.async_install_blueprint(path, content_no_domain)
-        hass.services.async_call.assert_called_once_with(FunctionalDomain.SCRIPT, "reload")
-        hass.services.async_call.reset_mock()
-        content_empty_domain = "blueprint:\n  name: Test\n  domain: ''"
-        await coordinator.async_install_blueprint(path, content_empty_domain)
-        hass.services.async_call.assert_called_once_with(FunctionalDomain.SCRIPT, "reload")
+    assert unreloaded == {FunctionalDomain.AUTOMATION}
+    coordinator.async_reload_services.assert_not_awaited()
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
 
-        hass.services.async_call.reset_mock()
-        with patch("custom_components.blueprints_updater.coordinator._LOGGER") as mock_logger:
-            content_invalid_domain = "blueprint:\n  name: Test\n  domain:  unknown_domain  "
-            await coordinator.async_install_blueprint(path, content_invalid_domain)
-            hass.services.async_call.assert_called_once_with(FunctionalDomain.SCRIPT, "reload")
-            mock_logger.warning.assert_called()
-            assert "unknown_domain" in mock_logger.warning.call_args[0][2]
+    coordinator._inflight_counts.clear()
+    unreloaded2 = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+
+    assert unreloaded2 == set()
+    coordinator.async_reload_services.assert_awaited_once()
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+
+
+@pytest.mark.parametrize("domain", [FunctionalDomain.AUTOMATION, FunctionalDomain.SCRIPT])
+async def test_install_waits_while_core_reads_during_reload(coordinator, tmp_path, domain):
+    """Neither install nor claim removal can cross Core's reload read window."""
+    relative = f"{domain}/bp.yaml"
+    bp = tmp_path / "blueprints" / relative
+    bp.parent.mkdir(parents=True)
+    original = f"blueprint:\n  name: Old\n  domain: {domain}\n"
+    bp.write_text(original, encoding="utf-8")
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.hass.services.has_service = MagicMock(return_value=True)
+    entered, release = asyncio.Event(), asyncio.Event()
+    core_finished, acquiring = asyncio.Event(), asyncio.Event()
+    _confirm_reloads(coordinator.hass)
+    confirm = coordinator.hass.services.async_call.side_effect
+
+    async def reload(*args, **kwargs):
+        """Pause the Core service before its read."""
+        entered.set()
+        await release.wait()
+        assert bp.read_text(encoding="utf-8") == original
+        await confirm(*args, **kwargs)
+        core_finished.set()
+
+    coordinator.hass.services.async_call.side_effect = reload
+    await coordinator.async_record_pending_reload(domain, relative, raise_errors=True)
+    pending = asyncio.create_task(coordinator.async_reconcile_reload_services([domain]))
+    install = None
+    dispatch_lock = coordinator._reload_dispatch_lock
+    acquire = dispatch_lock.acquire
+    real_install = BlueprintFileStore.install
+
+    async def observe_acquire():
+        """Signal when installation tries to acquire the actual dispatch lock."""
+        assert dispatch_lock.locked()
+        acquiring.set()
+        return await acquire()
+
+    def check_worker(*args, **kwargs):
+        """Check mutation ordering when the real file worker starts."""
+        assert core_finished.is_set()
+        assert not dispatch_lock.locked()
+        return real_install(*args, **kwargs)
+
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        path = str(bp)
+        expected = BlueprintFileStore.capture_precondition(path)
+        with (
+            patch.object(dispatch_lock, "acquire", side_effect=observe_acquire),
+            patch.object(BlueprintFileStore, "install", side_effect=check_worker) as worker,
+        ):
+            install = asyncio.create_task(
+                coordinator.async_install_blueprint(
+                    path,
+                    original.replace("Old", "New"),
+                    reload_services=False,
+                    backup=False,
+                    file_precondition=expected,
+                )
+            )
+            await asyncio.wait_for(acquiring.wait(), timeout=10)
+            assert path not in coordinator._inflight_counts
+            worker.assert_not_called()
+            release.set()
+            await asyncio.wait_for(install, timeout=10)
+            worker.assert_called_once()
+    finally:
+        release.set()
+        await asyncio.wait_for(pending, timeout=10)
+        if install is not None:
+            await asyncio.wait_for(install, timeout=10)
+    assert "name: New" in bp.read_text(encoding="utf-8")
+    assert domain in coordinator._pending_reloads
+
+
+async def test_path_scoped_reload_waits_for_sibling_mutation(coordinator, tmp_path):
+    """Core reloads the entire domain even when recovery confirms only one path."""
+    domain = FunctionalDomain.AUTOMATION
+    rel = "automation/a.yaml"
+    sibling = tmp_path / "blueprints" / "automation" / "b.yaml"
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.hass.services.has_service.return_value = True
+    _confirm_reloads(coordinator.hass)
+    await coordinator.async_record_pending_reload(domain, rel, raise_errors=True)
+
+    async with coordinator._async_inflight_registration(str(sibling)):
+        assert await coordinator.async_reload_services([domain]) == set()
+        coordinator.hass.services.async_call.assert_not_awaited()
+        assert coordinator._pending_reload_relative_paths(domain) == {rel}
+
+    assert await coordinator.async_reconcile_reload_services([domain]) == set()
+    coordinator.hass.services.async_call.assert_awaited_once()
+    assert domain not in coordinator._pending_reloads
+
+
+async def test_automation_reload_rejects_targeted_child_event(coordinator):
+    """Core's targeted reload event has no id in its data, only its call context."""
+    hass = coordinator.hass
+    hass.services.has_service.return_value = True
+    hass.bus.async_listen.return_value = lambda: None
+    delivered = False
+
+    async def targeted_completion(_domain, _service, *, blocking, context):
+        """Emit a child service's completion instead of the full reload's."""
+        nonlocal delivered
+        listener = hass.bus.async_listen.call_args.args[1]
+        listener(SimpleNamespace(data={}, context=Context(parent_id=context.id)))
+        delivered = True
+
+    hass.services.async_call = AsyncMock(side_effect=targeted_completion)
+    assert await coordinator.async_reconcile_reload_services(["automation"]) == {"automation"}
+    assert delivered
+    assert "automation" in coordinator._pending_reloads
+
+
+async def test_template_pending_intent_keeps_precommit_consumer_after_restart(
+    coordinator, tmp_path
+):
+    """A consumer that never instantiates after restart still blocks retirement."""
+    relative = "template/bp.yaml"
+    bp = tmp_path / "blueprints" / relative
+    bp.parent.mkdir(parents=True)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["sensor.consumer"])
+    coordinator._registered_consumer_snapshot = MagicMock(return_value=frozenset())
+    coordinator.hass.services.has_service = MagicMock(return_value=True)
+    await coordinator.async_install_blueprint(
+        str(bp),
+        "blueprint:\n  name: New\n  domain: template\n",
+        reload_services=False,
+        backup=False,
+    )
+    accepted = copy.deepcopy(coordinator._durable_payload)
+    fresh = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh._store.async_load = AsyncMock(return_value=accepted)
+    fresh._get_blueprint_consumers = MagicMock(return_value=[])
+    fresh._registered_consumer_snapshot = MagicMock(return_value=frozenset())
+    _confirm_reloads(fresh.hass)
+    await fresh.async_setup()
+    assert fresh._pending_reloads["template"].consumer_ids[relative] == {"sensor.consumer"}
+    await fresh._async_retry_pending_reloads()
+    assert "template" in fresh._pending_reloads
+    coordinator.hass.services.async_call.assert_awaited_once_with(
+        "template", "reload", blocking=True, context=ANY
+    )
+
+
+@pytest.mark.parametrize("unpin", [False, True])
+async def test_scan_uses_current_pin_after_waiting_for_publish_lock(coordinator, tmp_path, unpin):
+    """A detached row can't restore a pin cleared before the merge."""
+    relative = "automation/bp.yaml"
+    bp = tmp_path / "blueprints" / relative
+    bp.parent.mkdir(parents=True)
+    bp.write_text(
+        "blueprint:\n  name: T\n  domain: automation\n  source_url: https://example.com/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator.data = {path: {"relative_path": relative, "domain": "automation", "pinned": True}}
+    coordinator._persisted_metadata = {relative: {"pinned": True, "pinned_reason": "manual"}}
+    initialize = coordinator._async_initialize_results
+
+    async def snapshot_then_mutate(blueprints):
+        """Capture the old pin, then run the real unpin before reconciliation."""
+        detached = await initialize(blueprints)
+        assert detached[path]["pinned"] is True
+        if unpin:
+            await coordinator.async_unpin_blueprint(relative, path)
+        return detached
+
+    coordinator._async_initialize_results = AsyncMock(side_effect=snapshot_then_mutate)
+    rows = await coordinator._async_update_data()
+    assert bool(rows[path]["pinned"]) is not unpin
+    assert rows[path]["pinned_reason"] == (None if unpin else "manual")
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_domain_mismatch(hass, coordinator, caplog, mock_makedirs):
-    """Test that directory domain takes precedence and logs a warning."""
+async def test_reconcile_retirement_cancel_settles_save(coordinator):
+    """Cancellation settles the retirement save; only unconfirmed restores."""
     path = "/config/blueprints/automation/test.yaml"
-    remote_content = "blueprint:\n  name: Test automation as script\n  domain: script\n"
+    coordinator.data = {path: {"domain": FunctionalDomain.AUTOMATION}}
+    coordinator.async_reload_services = AsyncMock(return_value={FunctionalDomain.AUTOMATION})
+    real_locked_save = coordinator._async_save_metadata_locked
 
+    async def _run_scenario(*, fail_retirement: bool) -> None:
+        """Run one cancelled reconcile with a gated retirement save."""
+        async with coordinator._save_lock:
+            coordinator._record_pending_reload_locked(
+                FunctionalDomain.AUTOMATION, "automation/test.yaml"
+            )
+        coordinator._mark_pending_reload_state()
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        saves = {"count": 0}
+
+        async def gated_locked_save(*args, **kwargs):
+            """Gate only the retirement save (the second locked save)."""
+            saves["count"] += 1
+            if saves["count"] == 2:
+                entered.set()
+                await release.wait()
+                if fail_retirement:
+                    raise HomeAssistantError("retirement save failed")
+            return await real_locked_save(*args, **kwargs)
+
+        coordinator._async_save_metadata_locked = gated_locked_save
+        task = asyncio.create_task(
+            coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+        )
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=10)
+            task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(asyncio.shield(task), timeout=10)
+            assert task.cancelled()
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+            try:
+                await asyncio.gather(task, return_exceptions=True)
+            finally:
+                coordinator._async_save_metadata_locked = real_locked_save
+
+    await _run_scenario(fail_retirement=True)
+    # Unconfirmed: popped pendings restored, durable intent retained.
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    assert coordinator._durable_payload["pending_reload_domains"] == ["automation"]
+
+    await _run_scenario(fail_retirement=False)
+    # Confirmed: retirement stands despite the delivered cancellation.
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+    assert coordinator._durable_payload["pending_reload_domains"] == []
+
+
+@pytest.mark.asyncio
+async def test_reconcile_replacement_after_capture_reports_unreloaded(coordinator):
+    """A pending recorded after retirement capture stays reported unreloaded."""
+    coordinator.data = {
+        "/config/blueprints/automation/test.yaml": {"domain": FunctionalDomain.AUTOMATION},
+        "/config/blueprints/script/test.yaml": {"domain": FunctionalDomain.SCRIPT},
+    }
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(
+            FunctionalDomain.AUTOMATION, "automation/test.yaml"
+        )
+        coordinator._record_pending_reload_locked(FunctionalDomain.SCRIPT, "script/test.yaml")
+    coordinator._mark_pending_reload_state()
+    original_automation = coordinator._pending_reloads[FunctionalDomain.AUTOMATION]
+
+    async def reload_services(domains):
+        """Succeed; record a newer automation pending during script dispatch."""
+        if domains[0] == FunctionalDomain.SCRIPT:
+            async with coordinator._save_lock:
+                coordinator._record_pending_reload_locked(
+                    FunctionalDomain.AUTOMATION, "automation/newer.yaml"
+                )
+        return {domains[0]}
+
+    coordinator.async_reload_services = AsyncMock(side_effect=reload_services)
+
+    unreloaded = await coordinator.async_reconcile_reload_services(
+        [FunctionalDomain.AUTOMATION, FunctionalDomain.SCRIPT]
+    )
+
+    assert unreloaded == {FunctionalDomain.AUTOMATION}
+    assert coordinator._pending_reloads[FunctionalDomain.AUTOMATION] is not original_automation
+    assert FunctionalDomain.SCRIPT not in coordinator._pending_reloads
+    assert coordinator._durable_payload["pending_reload_domains"] == ["automation"]
+
+
+@pytest.mark.asyncio
+async def test_reconcile_removed_pending_after_capture_not_reported(coordinator):
+    """A pending removed under the save lock after capture is not unreloaded."""
+    coordinator.data = {
+        "/config/blueprints/automation/test.yaml": {"domain": FunctionalDomain.AUTOMATION},
+        "/config/blueprints/script/test.yaml": {"domain": FunctionalDomain.SCRIPT},
+    }
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(
+            FunctionalDomain.AUTOMATION, "automation/test.yaml"
+        )
+        coordinator._record_pending_reload_locked(FunctionalDomain.SCRIPT, "script/test.yaml")
+    coordinator._mark_pending_reload_state()
+
+    async def reload_services(domains):
+        """Succeed; remove the automation pending during script dispatch."""
+        if domains[0] == FunctionalDomain.SCRIPT:
+            async with coordinator._save_lock:
+                coordinator._pending_reloads.pop(FunctionalDomain.AUTOMATION, None)
+        return {domains[0]}
+
+    coordinator.async_reload_services = AsyncMock(side_effect=reload_services)
+
+    unreloaded = await coordinator.async_reconcile_reload_services(
+        [FunctionalDomain.AUTOMATION, FunctionalDomain.SCRIPT]
+    )
+
+    assert unreloaded == set()
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+    assert FunctionalDomain.SCRIPT not in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("relative_path", "domain_line"),
+    [
+        pytest.param("script/test.yaml", "  domain: script\n", id="declared"),
+        pytest.param("script/test.yaml", "", id="missing"),
+        pytest.param("script/test.yaml", "  domain: ''\n", id="empty"),
+        pytest.param("script/test.yaml", "  domain: unknown_domain\n", id="invalid"),
+        pytest.param("plain/test.yaml", "  domain: '  script  '\n", id="padded"),
+    ],
+)
+async def test_async_install_blueprint_domain_normalization(
+    hass, coordinator, tmp_path, caplog, relative_path, domain_line
+):
+    """Resolve the reload domain without cached metadata from a prior install."""
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    path = tmp_path / "blueprints" / relative_path
     hass.services.has_service = MagicMock(return_value=True)
     hass.services.async_call = AsyncMock()
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-        caplog.at_level(logging.WARNING),
-    ):
+    await coordinator.async_install_blueprint(str(path), f"blueprint:\n  name: Test\n{domain_line}")
+
+    assert path.is_file()
+    hass.services.async_call.assert_awaited_once_with(
+        FunctionalDomain.SCRIPT, "reload", blocking=True
+    )
+    if "unknown_domain" in domain_line:
+        assert "has declared domain 'unknown_domain'" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_async_install_blueprint_domain_mismatch(hass, coordinator, caplog, tmp_path):
+    """Test that directory domain takes precedence and logs a warning."""
+    path = str(tmp_path / "blueprints" / "automation" / "test.yaml")
+    remote_content = "blueprint:\n  name: Test automation as script\n  domain: script\n"
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+
+    hass.services.has_service = MagicMock(return_value=True)
+    _confirm_reloads(hass)
+
+    with caplog.at_level(logging.WARNING):
         await coordinator.async_install_blueprint(path, remote_content)
 
-    hass.services.async_call.assert_awaited_once_with(FunctionalDomain.AUTOMATION, "reload")
+    hass.services.async_call.assert_awaited_once_with(
+        FunctionalDomain.AUTOMATION, "reload", blocking=True, context=ANY
+    )
 
     assert any(
         FunctionalDomain.AUTOMATION in record.getMessage()
@@ -1242,63 +1608,52 @@ async def test_async_install_blueprint_domain_mismatch(hass, coordinator, caplog
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_error(hass, coordinator, mock_makedirs):
-    """Test exception during blueprint installation."""
+async def test_async_install_blueprint_error(hass, coordinator, tmp_path):
+    """A low-level write failure surfaces as HomeAssistantError with no event."""
     hass.bus.async_fire = MagicMock()
-    path = "/config/blueprints/automation/test.yaml"
+    path = str(tmp_path / "automation" / "test.yaml")
     with (
-        patch("builtins.open", side_effect=OSError("Write failed")),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        pytest.raises(OSError, match="Write failed"),
+        patch.object(BlueprintFileStore, "_write_temp", side_effect=OSError("Write failed")),
+        pytest.raises(HomeAssistantError, match="Write failed"),
     ):
-        await coordinator.async_install_blueprint(path, "content")
+        await coordinator.async_install_blueprint(
+            path, "blueprint:\n  name: Test\n  domain: automation\n"
+        )
 
     assert not hass.bus.async_fire.called
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_reload_fallback(hass, coordinator, mock_makedirs):
+async def test_async_install_blueprint_reload_fallback(hass, coordinator, tmp_path):
     """Test that reload fallback works when blueprint block is missing or malformed."""
-    path = "automation/test.yaml"
+    path = str(tmp_path / "automation" / "test.yaml")
     content = "invalid: yaml"
     hass.services.has_service = MagicMock(return_value=True)
-    hass.services.async_call = AsyncMock()
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-    ):
-        await coordinator.async_install_blueprint(path, content)
-        hass.services.async_call.assert_called_once_with(FunctionalDomain.AUTOMATION, "reload")
+    _confirm_reloads(hass)
+    await coordinator.async_install_blueprint(path, content)
+    hass.services.async_call.assert_awaited_once_with(
+        FunctionalDomain.AUTOMATION, "reload", blocking=True, context=ANY
+    )
 
-    coordinator.async_reload_services = AsyncMock()
-    coordinator._async_save_metadata = AsyncMock()
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-    ):
-        await coordinator.async_install_blueprint(path, content, reload_services=True)
-    coordinator.async_reload_services.assert_called_once_with([FunctionalDomain.AUTOMATION])
-    assert coordinator._async_save_metadata.await_count == 2
-    coordinator._async_save_metadata.assert_awaited_with(force=True)
+    coordinator.async_reload_services = AsyncMock(return_value={FunctionalDomain.AUTOMATION})
+    coordinator._async_save_metadata_locked = AsyncMock()
+    await coordinator.async_install_blueprint(path, content, reload_services=True)
+    coordinator.async_reload_services.assert_awaited_once_with([FunctionalDomain.AUTOMATION])
+    assert coordinator._async_save_metadata_locked.await_count >= 2
 
     coordinator.async_reload_services.reset_mock()
-    coordinator._async_save_metadata.reset_mock()
+    coordinator._async_save_metadata_locked.reset_mock()
     coordinator.data = {path: {"domain": FunctionalDomain.SCRIPT, "name": "Test"}}
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-    ):
-        await coordinator.async_install_blueprint(path, content, reload_services=True)
-    coordinator.async_reload_services.assert_called_once_with([FunctionalDomain.SCRIPT])
+    await coordinator.async_install_blueprint(path, content, reload_services=True)
+    coordinator.async_reload_services.assert_awaited_once_with([FunctionalDomain.SCRIPT])
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_missing_cache_fallback(hass, coordinator, mock_makedirs):
+async def test_async_install_blueprint_missing_cache_fallback(hass, coordinator, tmp_path):
     """Test fallback to blueprint defaults when path is missing from cache."""
-    path = "/config/blueprints/automation/new_bp.yaml"
+    path = str(tmp_path / "blueprints" / "automation" / "new_bp.yaml")
     content = "blueprint:\n  name: New BP\n  domain: automation\n  source_url: https://example.com/new.yaml\n"
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
 
     if coordinator.data:
         coordinator.data.pop(path, None)
@@ -1306,20 +1661,7 @@ async def test_async_install_blueprint_missing_cache_fallback(hass, coordinator,
     hass.services.has_service = MagicMock(return_value=True)
     hass.services.async_call = AsyncMock()
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch(
-            "custom_components.blueprints_updater.coordinator.os.path.isfile",
-            return_value=True,
-        ),
-        patch(
-            "custom_components.blueprints_updater.coordinator.get_blueprint_relative_path",
-            return_value="automation/new_bp.yaml",
-        ),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-        patch.object(hass.bus, "async_fire") as mock_fire,
-    ):
+    with patch.object(hass.bus, "async_fire") as mock_fire:
         await coordinator.async_install_blueprint(
             path, content, is_auto_update=True, source_url=None
         )
@@ -1339,14 +1681,13 @@ async def test_async_install_blueprint_missing_cache_fallback(hass, coordinator,
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_manual_install_preserves_url(
-    hass, coordinator, mock_makedirs
-):
+async def test_async_install_blueprint_manual_install_preserves_url(hass, coordinator, tmp_path):
     """Test that manual install preserves the cached source_url."""
-    path = "/config/blueprints/automation/override.yaml"
+    path = str(tmp_path / "blueprints" / "automation" / "override.yaml")
     content = "blueprint:\n  name: Manual Preserve\n  domain: automation\n"
     cached_url = "https://example.com/cached.yaml"
     explicit_url = "https://example.com/explicit.yaml"
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
 
     coordinator.data[path] = {
         "name": "Cached Name",
@@ -1357,16 +1698,7 @@ async def test_async_install_blueprint_manual_install_preserves_url(
     hass.services.has_service = MagicMock(return_value=True)
     hass.services.async_call = AsyncMock()
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch(
-            "custom_components.blueprints_updater.coordinator.os.path.isfile",
-            return_value=True,
-        ),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-        patch.object(hass.bus, "async_fire") as mock_fire,
-    ):
+    with patch.object(hass.bus, "async_fire") as mock_fire:
         await coordinator.async_install_blueprint(
             path, content, is_auto_update=False, source_url=explicit_url
         )
@@ -1384,9 +1716,10 @@ async def test_async_install_blueprint_manual_install_preserves_url(
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_state_sync_fix(coordinator, mock_makedirs):
+async def test_async_install_blueprint_state_sync_fix(coordinator, tmp_path):
     """Test that async_install_blueprint syncs hashes and triggers UI update."""
-    path = "/config/blueprints/automation/test.yaml"
+    bp_file = tmp_path / "automation" / "test.yaml"
+    path = str(bp_file)
     raw_remote = "blueprint:\r\n  name: New\r\n"
     coordinator.data = {
         path: {
@@ -1401,12 +1734,7 @@ async def test_async_install_blueprint_state_sync_fix(coordinator, mock_makedirs
         }
     }
 
-    mock_open_obj = mock_open()
-    with (
-        patch("builtins.open", mock_open_obj),
-        patch("custom_components.blueprints_updater.coordinator.os.replace") as mock_replace,
-        patch.object(coordinator, "async_reload_services"),
-    ):
+    with patch.object(coordinator, "async_reload_services", new_callable=AsyncMock):
         await coordinator.async_install_blueprint(path, raw_remote)
 
     # Both _hash_content and _ensure_source_url now normalize blob URLs to
@@ -1423,18 +1751,13 @@ async def test_async_install_blueprint_state_sync_fix(coordinator, mock_makedirs
     assert coordinator.data[path]["remote_content"] is None
     coordinator.async_set_updated_data.assert_called_with(coordinator.data)
 
-    mock_open_obj().write.assert_called()
-    written_data = "".join(call.args[0] for call in mock_open_obj().write.call_args_list)
-    assert "name: New" in written_data
-
-    assert mock_replace.called
-    assert os.path.normpath(mock_replace.call_args[0][1]).endswith(os.path.normpath(path))
+    assert "name: New" in bp_file.read_text(encoding="utf-8")
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_state_synchronization(coordinator, mock_makedirs):
+async def test_async_install_blueprint_state_synchronization(coordinator, tmp_path):
     """Test that self.data is updated immediately after async_install_blueprint."""
-    path = "/config/blueprints/automation/test.yaml"
+    path = str(tmp_path / "automation" / "test.yaml")
     url = "https://url"
     remote_content = f"blueprint:\n  name: New Version\n  source_url: {url}\n"
     new_hash = hash_content(remote_content, url)
@@ -1450,11 +1773,7 @@ async def test_async_install_blueprint_state_synchronization(coordinator, mock_m
         }
     }
 
-    with (
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("builtins.open", mock_open()),
-        patch.object(coordinator, "async_reload_services", new_callable=AsyncMock),
-    ):
+    with patch.object(coordinator, "async_reload_services", new_callable=AsyncMock):
         await coordinator.async_install_blueprint(
             path, remote_content, reload_services=False, backup=False
         )
@@ -1465,23 +1784,19 @@ async def test_async_install_blueprint_state_synchronization(coordinator, mock_m
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_targeted_reload(coordinator, mock_makedirs):
+async def test_async_install_blueprint_targeted_reload(coordinator, tmp_path):
     """Test that installing a blueprint with a specific domain only reloads that domain."""
-    path = "/config/blueprints/script/script.yaml"
+    path = str(tmp_path / "script" / "script.yaml")
     content = "blueprint:\n  name: Test Script\n  domain: script"
 
     coordinator.hass.services.has_service = MagicMock(return_value=True)
     coordinator.hass.services.async_call = AsyncMock()
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-    ):
-        await coordinator.async_install_blueprint(path, content)
+    await coordinator.async_install_blueprint(path, content)
 
-    coordinator.hass.services.async_call.assert_called_once_with(FunctionalDomain.SCRIPT, "reload")
+    coordinator.hass.services.async_call.assert_awaited_once_with(
+        FunctionalDomain.SCRIPT, "reload", blocking=True
+    )
 
 
 @pytest.mark.asyncio
@@ -1507,14 +1822,12 @@ async def test_async_install_blueprint_unsafe_path(coordinator, mock_makedirs):
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_yaml_error_logging(coordinator, mock_makedirs):
+async def test_async_install_blueprint_yaml_error_logging(coordinator, tmp_path):
     """Test that YAML errors during install reload are logged as warnings."""
-    path = "/config/blueprints/automation/test.yaml"
+    path = str(tmp_path / "automation" / "test.yaml")
     content = "invalid yaml"
 
     with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
         patch(
             "custom_components.blueprints_updater.coordinator.yaml_util.parse_yaml",
             side_effect=HomeAssistantError("Parsing failed"),
@@ -1917,7 +2230,7 @@ async def test_async_update_data_uses_current_options(coordinator, mock_makedirs
 async def test_async_handle_notifications_multiple_domains(coordinator, mock_makedirs):
     """Test that multiple domains are reloaded during auto-update notification."""
     coordinator.hass.services.has_service = MagicMock(return_value=True)
-    coordinator.hass.services.async_call = AsyncMock()
+    _confirm_reloads(coordinator.hass)
 
     with (
         patch.object(coordinator, "async_translate", side_effect=lambda x, **_kw: x),
@@ -1926,9 +2239,25 @@ async def test_async_handle_notifications_multiple_domains(coordinator, mock_mak
             ["BP1", "BP2"], domains=ALLOWED_RELOAD_DOMAINS
         )
 
-    assert coordinator.hass.services.async_call.call_count >= 2
-    coordinator.hass.services.async_call.assert_any_call(FunctionalDomain.AUTOMATION, "reload")
-    coordinator.hass.services.async_call.assert_any_call(FunctionalDomain.SCRIPT, "reload")
+    coordinator.hass.services.async_call.assert_any_await(
+        FunctionalDomain.AUTOMATION, "reload", blocking=True, context=ANY
+    )
+    coordinator.hass.services.async_call.assert_any_await(
+        FunctionalDomain.SCRIPT, "reload", blocking=True
+    )
+    coordinator.hass.services.async_call.assert_any_await(
+        FunctionalDomain.TEMPLATE, "reload", blocking=True, context=ANY
+    )
+    assert not coordinator._pending_reloads
+    coordinator.hass.services.async_call.assert_any_await(
+        "persistent_notification",
+        "create",
+        {
+            "title": "auto_update_title",
+            "message": "auto_update_message",
+            "notification_id": f"{DOMAIN}_auto_update",
+        },
+    )
 
 
 @pytest.mark.parametrize("domains", [[], set()], ids=["list", "set"])
@@ -1956,9 +2285,9 @@ async def test_reconcile_empty_domains_is_noop(coordinator, domains):
 
 
 @pytest.mark.asyncio
-async def test_async_install_blueprint_fires_event(hass, coordinator, mock_makedirs):
+async def test_async_install_blueprint_fires_event(hass, coordinator, tmp_path):
     """Test that async_install_blueprint fires the expected event."""
-    path = "/config/blueprints/automation/test.yaml"
+    path = str(tmp_path / "automation" / "test.yaml")
     remote_content = "blueprint:\n  name: Test\n  domain: automation\n"
 
     coordinator.data = {
@@ -1974,13 +2303,7 @@ async def test_async_install_blueprint_fires_event(hass, coordinator, mock_maked
 
     hass.bus.async_fire = MagicMock()
 
-    with (
-        patch("builtins.open", MagicMock()),
-        patch("custom_components.blueprints_updater.coordinator.os.replace"),
-        patch("custom_components.blueprints_updater.coordinator.os.path.isfile", return_value=True),
-        patch.object(coordinator, "_rotate_backups", MagicMock()),
-    ):
-        await coordinator.async_install_blueprint(path, remote_content, is_auto_update=True)
+    await coordinator.async_install_blueprint(path, remote_content, is_auto_update=True)
 
     assert hass.bus.async_fire.called
     args, _kwargs = hass.bus.async_fire.call_args
@@ -2285,3 +2608,5751 @@ async def test_handle_auto_update_step_ignores_obsolete_install(coordinator):
     assert coord.data[path] == existing_state
     assert not results_to_notify
     assert not updated_domains
+
+
+@pytest.mark.asyncio
+async def test_pending_reload_wide_scope_survives_path_addition(coordinator):
+    """Adding a known path never narrows domain-wide recovery."""
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION)
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION, "automation/b.yaml")
+    pending = coordinator._pending_reloads[FunctionalDomain.AUTOMATION]
+    assert pending.paths is None
+    assert pending.generation == 2
+
+    coordinator.data = {
+        "/config/blueprints/automation/a.yaml": {
+            "domain": FunctionalDomain.AUTOMATION,
+            "relative_path": "automation/a.yaml",
+        },
+        "/config/blueprints/automation/b.yaml": {
+            "domain": FunctionalDomain.AUTOMATION,
+            "relative_path": "automation/b.yaml",
+        },
+    }
+    coordinator._get_blueprint_consumers = MagicMock(
+        side_effect=lambda rel: ["automation.x"] if rel.endswith("a.yaml") else ["automation.y"]
+    )
+    coordinator.hass = SimpleNamespace(
+        config=SimpleNamespace(path=MagicMock(side_effect=Exception("no config"))),
+        states=SimpleNamespace(
+            get=lambda eid: (
+                SimpleNamespace(state="unavailable")
+                if eid == "automation.x"
+                else SimpleNamespace(state="on")
+            )
+        ),
+    )
+    assert await coordinator._has_unavailable_reload_consumers(FunctionalDomain.AUTOMATION) is True
+
+
+@pytest.mark.asyncio
+async def test_unknown_consumer_lookup_keeps_recovery_pending(coordinator):
+    """A None consumer lookup is unconfirmed, unlike a proven empty list."""
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION, "automation/a.yaml")
+    coordinator._get_blueprint_consumers = MagicMock(return_value=None)
+    assert await coordinator._has_unavailable_consumers_for_path("automation/a.yaml") is True
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    assert await coordinator._has_unavailable_consumers_for_path("automation/a.yaml") is False
+    # A consumer known before the reload that vanished from the lookup
+    # while the file remains keeps recovery pending.
+    assert (
+        await coordinator._has_unavailable_consumers_for_path(
+            "automation/a.yaml", previously_known_consumers=["automation.x"]
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_deferred_install_publish_and_discard(coordinator, tmp_path):
+    """Deferred publish promotes staged intent; discard retries keep markers."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: Old\n  source_url: https://old.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    progress = BlueprintInstallProgress()
+    new_content = "blueprint:\n  name: New\n  source_url: https://old.example/bp.yaml\n"
+    precondition = BlueprintFileStore.capture_precondition(path)
+    await coordinator.async_install_blueprint(
+        path,
+        new_content,
+        reload_services=False,
+        backup=False,
+        source_url="https://new.example/bp.yaml",
+        file_precondition=precondition,
+        defer_finalization=True,
+        prefer_source_url=True,
+        install_progress=progress,
+    )
+    assert progress.committed is True
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert "https://new.example/bp.yaml" in bp_file.read_text(encoding="utf-8")
+
+    assert progress.file_result is not None
+    expected_hash = progress.file_result.content_hash
+    # External edit to a different source after commit: publish must reject.
+    bp_file.write_text(
+        "blueprint:\n  name: Other\n  source_url: https://other.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(FileRevisionMismatchError):
+        await coordinator.async_publish_verified_blueprint_install(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", expected_hash
+        )
+    # Staged marker survives the failed publish; discard now confirms the
+    # file declares a different source, so the marker is retired.
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", progress.revision
+    )
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+    row = coordinator.data[path]
+    assert row["source_url"] == "https://other.example/bp.yaml"
+    assert row["local_file_hash"] == BlueprintFileStore._hash_file(path)
+    assert row["etag"] is row["remote_hash"] is None
+    assert not row["updatable"]
+
+
+@pytest.mark.asyncio
+async def test_install_save_failure_withholds_event_and_keeps_pending(coordinator, tmp_path):
+    """A failed metadata save after replace is committed-but-unfinalized."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    coordinator.hass.bus.async_fire = MagicMock()
+    save_calls = 0
+
+    async def _fail_after_intent_save(_payload):
+        """Confirm the intent save, then fail every later save."""
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            coordinator._store.last_write_succeeded = True
+            return
+        raise OSError("disk full")
+
+    coordinator._store.async_save = AsyncMock(side_effect=_fail_after_intent_save)
+
+    with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+        )
+
+    assert "name: New" in bp_file.read_text(encoding="utf-8")
+    coordinator.hass.bus.async_fire.assert_not_called()
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_install_rollback_incomplete_is_not_committed(coordinator, tmp_path):
+    """A failed rollback restores intent without marking the install committed."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileClaimRollbackIncompleteError,
+    )
+
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    old_hash = BlueprintFileStore._hash_file(path)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": old_hash,
+        }
+    }
+    previous_staged = {
+        "source_url": "https://old.example/bp.yaml",
+        "local_file_hash": old_hash,
+    }
+    coordinator._staged_sources = {"automation/bp.yaml": dict(previous_staged)}
+    coordinator.hass.bus.async_fire = MagicMock()
+    progress = BlueprintInstallProgress()
+
+    with (
+        patch.object(
+            BlueprintFileStore,
+            "install",
+            side_effect=FileClaimRollbackIncompleteError("rollback incomplete"),
+        ),
+        pytest.raises(HomeAssistantError, match="rollback was incomplete"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+            install_progress=progress,
+        )
+
+    # Nothing landed: no committed marking, prior staged intent restored,
+    # and a pending reload retained for the preserved claim's recovery.
+    assert progress.committed is False
+    assert coordinator._staged_sources["automation/bp.yaml"] == previous_staged
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    coordinator.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_install_cancel_settle_rollback_incomplete_not_committed(coordinator, tmp_path):
+    """Cancellation settling on a failed rollback restores intent, uncommitted."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileClaimRollbackIncompleteError,
+    )
+
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    old_hash = BlueprintFileStore._hash_file(path)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": old_hash,
+        }
+    }
+    previous_staged = {
+        "source_url": "https://old.example/bp.yaml",
+        "local_file_hash": old_hash,
+    }
+    coordinator._staged_sources = {"automation/bp.yaml": dict(previous_staged)}
+    coordinator.hass.bus.async_fire = MagicMock()
+    progress = BlueprintInstallProgress()
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_install(*_args, **_kwargs):
+        """Block, then report the claim rollback could not restore the target."""
+        entered.set()
+        release.wait(timeout=10)
+        raise FileClaimRollbackIncompleteError("rollback incomplete")
+
+    coordinator.hass.async_add_executor_job = make_real_executor(asyncio.get_running_loop())
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+                install_progress=progress,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert progress.committed is False
+    assert coordinator._staged_sources["automation/bp.yaml"] == previous_staged
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    coordinator.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_install_verification_error_marks_progress_committed(coordinator, tmp_path):
+    """A post-commit verification error marks progress committed with intent kept."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileReplacementVerificationError,
+    )
+
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    progress = BlueprintInstallProgress()
+
+    with (
+        patch.object(
+            BlueprintFileStore,
+            "install",
+            side_effect=FileReplacementVerificationError("committed but unverified"),
+        ),
+        pytest.raises(HomeAssistantError, match="committed but could not be verified"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+            install_progress=progress,
+        )
+
+    assert progress.committed is True
+    assert progress.revision is not None
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("unverified") is True
+
+    # Without install progress the same outcome is recorded on the marker.
+    coordinator._staged_sources = {}
+    with (
+        patch.object(
+            BlueprintFileStore,
+            "install",
+            side_effect=FileReplacementVerificationError("committed but unverified"),
+        ),
+        pytest.raises(HomeAssistantError, match="committed but could not be verified"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+        )
+    assert coordinator._staged_sources["automation/bp.yaml"].get("unverified") is True
+
+
+@pytest.mark.asyncio
+async def test_install_rollback_incomplete_without_staged_intent(coordinator, tmp_path):
+    """Without a recorded intent the rollback handler only records reload recovery."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileClaimRollbackIncompleteError,
+    )
+
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+
+    with (
+        patch(
+            "custom_components.blueprints_updater.coordinator.get_blueprint_relative_path",
+            return_value="",
+        ),
+        patch.object(
+            BlueprintFileStore,
+            "install",
+            side_effect=FileClaimRollbackIncompleteError("rollback incomplete"),
+        ),
+        pytest.raises(HomeAssistantError, match="rollback was incomplete"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+        )
+
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    assert coordinator._staged_sources == {}
+
+
+@pytest.mark.asyncio
+async def test_periodic_reload_recovers_failed_install_claim(coordinator, tmp_path, monkeypatch):
+    """Reload retry first relinks the previous revision after both links failed."""
+    relative = "automation/bp.yaml"
+    blueprint = tmp_path / "blueprints" / relative
+    blueprint.parent.mkdir(parents=True)
+    original = (
+        "blueprint:\n  name: Old\n  domain: automation\n  source_url: https://example.com/bp.yaml\n"
+    )
+    blueprint.write_text(original, encoding="utf-8")
+    path = str(blueprint)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data[path] = {
+        "relative_path": relative,
+        "domain": FunctionalDomain.AUTOMATION,
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+    }
+    original_link = os.link
+
+    def fail_active_links(source, destination, *args, **kwargs):
+        """Allow capability probes but fail the commit and its rollback."""
+        if destination == path:
+            raise OSError("transient link failure")
+        return original_link(source, destination, *args, **kwargs)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "link", fail_active_links)
+        with pytest.raises(HomeAssistantError, match="rollback was incomplete"):
+            await coordinator.async_install_blueprint(
+                path,
+                original.replace("Old", "New"),
+                reload_services=False,
+                backup=False,
+                file_precondition=BlueprintFileStore.capture_precondition(path),
+            )
+    assert not blueprint.exists()
+    assert BlueprintFileStore._find_orphaned_claims(path)
+
+    async def reload_services(domains):
+        """Core sees the recovered prior revision at dispatch."""
+        assert blueprint.read_text(encoding="utf-8") == original
+        return set(domains)
+
+    reload = AsyncMock(side_effect=reload_services)
+    monkeypatch.setattr(coordinator, "async_reload_services", reload)
+    assert await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION]) == {
+        FunctionalDomain.AUTOMATION
+    }
+    reload.assert_not_awaited()
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    initialize = coordinator._async_initialize_results
+
+    async def recover_after_listing(blueprints):
+        """Recover between the scan's directory listing and its publication."""
+        assert path not in blueprints
+        await coordinator._async_retry_pending_reloads()
+        return await initialize(blueprints)
+
+    coordinator._start_background_refresh = MagicMock()
+    with patch.object(coordinator, "_async_initialize_results", side_effect=recover_after_listing):
+        assert path in await coordinator._async_update_data()
+    assert (await coordinator._async_update_data())[path]["name"] == "Old"
+    reload.assert_awaited_once_with([FunctionalDomain.AUTOMATION])
+    assert BlueprintFileStore._find_orphaned_claims(path) == []
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_install_oserror_restores_previous_staged(coordinator, tmp_path):
+    """A plain filesystem failure mid-install restores the prior staged marker."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    old_hash = BlueprintFileStore._hash_file(path)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": old_hash,
+        }
+    }
+    previous_staged = {
+        "source_url": "https://old.example/bp.yaml",
+        "local_file_hash": old_hash,
+    }
+    coordinator._staged_sources = {"automation/bp.yaml": dict(previous_staged)}
+
+    with (
+        patch.object(BlueprintFileStore, "install", side_effect=OSError("io error")),
+        pytest.raises(HomeAssistantError, match="io error"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+        )
+
+    assert coordinator._staged_sources["automation/bp.yaml"] == previous_staged
+
+
+@pytest.mark.asyncio
+async def test_install_cancel_settle_generic_failure_restores_staged(coordinator, tmp_path):
+    """Cancellation settling on a plain worker failure restores prior intent."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    old_hash = BlueprintFileStore._hash_file(path)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": old_hash,
+        }
+    }
+    previous_staged = {
+        "source_url": "https://old.example/bp.yaml",
+        "local_file_hash": old_hash,
+    }
+    coordinator._staged_sources = {"automation/bp.yaml": dict(previous_staged)}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_install(*_args, **_kwargs):
+        """Block, then fail with a plain filesystem error."""
+        entered.set()
+        release.wait(timeout=10)
+        raise OSError("io error")
+
+    coordinator.hass.async_add_executor_job = make_real_executor(asyncio.get_running_loop())
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert coordinator._staged_sources["automation/bp.yaml"] == previous_staged
+
+
+@pytest.mark.asyncio
+async def test_restore_cancellation_settles_before_propagating(coordinator, tmp_path):
+    """Cancelling a restore settles the executor inside the transaction."""
+    bp_file = tmp_path / "bp.yaml"
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    backup = current.replace("Current", "Backup")
+    bp_file.write_text(current, encoding="utf-8")
+    (tmp_path / "bp.yaml.bak.1").write_text(backup, encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {path: {"source_url": source_url, "domain": FunctionalDomain.AUTOMATION}}
+    coordinator._persisted_metadata = {"automation/bp.yaml": {"source_url": source_url}}
+    real_execute = BlueprintUpdateCoordinator._execute_restore_file
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_execute(*args, **kwargs):
+        """Block inside the executor until the test releases it."""
+        entered.set()
+        release.wait(timeout=10)
+        return real_execute(*args, **kwargs)
+
+    loop = asyncio.get_running_loop()
+
+    _real_executor = make_real_executor(loop)
+
+    coordinator.hass.async_add_executor_job = _real_executor
+    with patch.object(
+        BlueprintUpdateCoordinator, "_execute_restore_file", staticmethod(blocking_execute)
+    ):
+        task = asyncio.create_task(coordinator.async_restore_blueprint(path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert bp_file.read_text(encoding="utf-8") == backup
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_restore_rollback_incomplete_keeps_intent(coordinator, tmp_path):
+    """Incomplete claim rollback keeps staged intent for claim recovery."""
+    bp_file = tmp_path / "blueprints" / "automation" / "bp.yaml"
+    bp_file.parent.mkdir(parents=True)
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    backup = current.replace("Current", "Backup")
+    bp_file.write_text(current, encoding="utf-8")
+    (bp_file.parent / "bp.yaml.bak.1").write_text(backup, encoding="utf-8")
+    path = str(bp_file)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {path: {"source_url": source_url, "domain": FunctionalDomain.AUTOMATION}}
+    coordinator._persisted_metadata = {"automation/bp.yaml": {"source_url": source_url}}
+
+    with patch.object(
+        BlueprintUpdateCoordinator,
+        "_execute_restore_file",
+        staticmethod(lambda *_a, **_k: (False, "rollback_incomplete", 0)),
+    ):
+        result = await coordinator.async_restore_blueprint(path)
+
+    assert result["success"] is False
+    assert "rollback was incomplete" in result["translation_kwargs"]["error"]
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("finalize_on_match") is True
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_restore_cancel_settle_rollback_incomplete_keeps_intent(coordinator, tmp_path):
+    """A cancelled settle on rollback-incomplete keeps the restore intent."""
+    bp_file = tmp_path / "blueprints" / "automation" / "bp.yaml"
+    bp_file.parent.mkdir(parents=True)
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    backup = current.replace("Current", "Backup")
+    bp_file.write_text(current, encoding="utf-8")
+    (bp_file.parent / "bp.yaml.bak.1").write_text(backup, encoding="utf-8")
+    path = str(bp_file)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {path: {"source_url": source_url, "domain": FunctionalDomain.AUTOMATION}}
+    coordinator._persisted_metadata = {"automation/bp.yaml": {"source_url": source_url}}
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_execute(*_args, **_kwargs):
+        """Block, then report an incomplete claim rollback."""
+        entered.set()
+        release.wait(timeout=10)
+        return False, "rollback_incomplete", 0
+
+    loop = asyncio.get_running_loop()
+
+    _real_executor = make_real_executor(loop)
+
+    coordinator.hass.async_add_executor_job = _real_executor
+    with patch.object(
+        BlueprintUpdateCoordinator, "_execute_restore_file", staticmethod(blocking_execute)
+    ):
+        task = asyncio.create_task(coordinator.async_restore_blueprint(path))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("finalize_on_match") is True
+
+
+@pytest.mark.asyncio
+async def test_merge_existing_row_hides_staged_source(coordinator):
+    """Existing-row merge honors the reconciled confirmed source, not declared B."""
+    rel = "automation/bp.yaml"
+    path = f"/config/blueprints/{rel}"
+    coordinator._persisted_metadata = {
+        rel: {
+            "source_url": "https://old.example/bp.yaml",
+            "local_file_hash": "h1",
+            "remote_hash": "remote-old",
+        }
+    }
+    coordinator._staged_sources = {
+        rel: {"source_url": "https://new.example/bp.yaml", "local_file_hash": "h2"}
+    }
+    coordinator.data = {
+        path: {
+            "relative_path": rel,
+            "source_url": "https://new.example/bp.yaml",
+            "remote_hash": "remote-old",
+            "local_hash": "h2",
+        }
+    }
+    info: dict[str, object] = {
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "h2",
+        "local_file_hash": "h2",
+        "remote_hash": None,
+        "etag": None,
+        "last_modified": None,
+    }
+    results = {path: info}
+    merge_previous_rows(coordinator, results)
+    assert info["source_url"] == "https://old.example/bp.yaml"
+    assert info["updatable"] is False
+
+
+@pytest.mark.asyncio
+async def test_restore_committed_unverified_records_pending_reload(coordinator, tmp_path):
+    """A committed-but-unverified restore records recovery without publishing."""
+    bp_file = tmp_path / "bp.yaml"
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    backup = current.replace("Current", "Backup")
+    bp_file.write_text(current, encoding="utf-8")
+    (tmp_path / "bp.yaml.bak.1").write_text(backup, encoding="utf-8")
+    path = str(bp_file)
+    current_hash = BlueprintFileStore._hash_file(path)
+    coordinator.data = {
+        path: {
+            "source_url": source_url,
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": current_hash,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": source_url, "local_file_hash": current_hash}
+    }
+    original_hash = BlueprintFileStore.hash_file_if_regular
+
+    def corrupt_after_commit(file_path):
+        """Return a wrong digest once backup content is in place."""
+        if file_path == path and bp_file.read_text(encoding="utf-8") == backup:
+            return "0" * 64
+        return original_hash(file_path)
+
+    with patch.object(
+        BlueprintFileStore, "hash_file_if_regular", staticmethod(corrupt_after_commit)
+    ):
+        result = await coordinator.async_restore_blueprint(path)
+
+    assert result["success"] is result["verification_pending"] is True
+    assert result["translation_key"] == "restore_verification_pending"
+    assert bp_file.read_text(encoding="utf-8") == backup
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == source_url
+    # Verification failure publishes nothing: the current file's hash stays.
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["local_file_hash"] == current_hash
+    assert coordinator.data[path]["local_file_hash"] == current_hash
+
+
+@pytest.mark.asyncio
+async def test_dismissal_clear_reverifies_file_hash(coordinator, tmp_path):
+    """Dismissal clear keeps the dismissal when the file hash moved."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: T\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {
+            "source_url": "https://example.com/bp.yaml",
+            "dismissed_warning": {"dismissed_at_hash": "h1"},
+        }
+    }
+    coordinator.data = {
+        path: {
+            "relative_path": "automation/bp.yaml",
+            "source_url": "https://example.com/bp.yaml",
+            "dismissed_warning": {"dismissed_at_hash": "h1"},
+        }
+    }
+    kept = await coordinator.async_set_dismissed_warning(
+        "automation/bp.yaml",
+        path,
+        expected_dismissal={"dismissed_at_hash": "h1"},
+        expected_file_hash="0" * 64,
+    )
+    assert kept == {"dismissed_at_hash": "h1"}
+    assert "dismissed_warning" in coordinator._persisted_metadata["automation/bp.yaml"]
+
+    current_hash = BlueprintFileStore._hash_file(path)
+    cleared = await coordinator.async_set_dismissed_warning(
+        "automation/bp.yaml",
+        path,
+        expected_dismissal={"dismissed_at_hash": "h1"},
+        expected_file_hash=current_hash,
+    )
+    assert cleared is None
+    assert "dismissed_warning" not in coordinator._persisted_metadata["automation/bp.yaml"]
+
+
+@pytest.mark.asyncio
+async def test_scan_checkpoint_drops_path_changed_during_scan(coordinator, tmp_path):
+    """A revision bump during scan prevents publishing the stale row."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: T\n", encoding="utf-8")
+    path = str(bp_file)
+    blueprints = {
+        path: {
+            "name": "T",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "source_url": "https://example.com/bp.yaml",
+            "local_hash": "h",
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+
+    def bump_during_scan(*_args, **_kwargs):
+        """Simulate a concurrent commit landing during the disk scan."""
+        coordinator._bump_file_revision(os.path.realpath(path))
+        return blueprints
+
+    with (
+        patch.object(coordinator, "scan_blueprints", side_effect=bump_during_scan),
+        patch.object(coordinator, "_start_background_refresh") as start_background,
+    ):
+        results = await coordinator._async_update_data()
+
+    assert path not in results
+    assert start_background.call_args.args[0] == {}
+
+
+@pytest.mark.asyncio
+async def test_handle_source_url_change_staged_and_hash_branches(coordinator, mock_makedirs):
+    """Staged markers hide until publish; hash drift clears validators."""
+    rel = "automation/test.yaml"
+    path = f"/config/blueprints/{rel}"
+    coordinator._persisted_metadata = {
+        rel: {
+            "source_url": "https://old.example/bp.yaml",
+            "local_file_hash": "h1",
+            "etag": "e1",
+            "remote_hash": "r1",
+        }
+    }
+    coordinator._staged_sources = {
+        rel: {"source_url": "https://new.example/bp.yaml", "local_file_hash": "h2"}
+    }
+    prev = {"relative_path": rel, "source_url": "https://old.example/bp.yaml", "etag": "e1"}
+
+    # Staged matches file: confirmed source stays published, marker kept.
+    info = {
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h2",
+    }
+    result = coordinator._handle_source_url_change(path, info, prev)
+    assert result["source_url"] == "https://old.example/bp.yaml"
+    assert result["updatable"] is False
+    assert rel in coordinator._staged_sources
+
+    # File declares a third source with a digest distinct from the staged
+    # digest (a real edit): marker retired and validators cleared.
+    info_other = {
+        "relative_path": rel,
+        "source_url": "https://other.example/bp.yaml",
+        "local_file_hash": "h3",
+    }
+    result = coordinator._handle_source_url_change(path, info_other, prev)
+    assert result["etag"] is None
+    assert rel not in coordinator._staged_sources
+
+    # Hash drift with same source clears validators, keeps confirmed source.
+    coordinator._persisted_metadata = {
+        rel: {
+            "source_url": "https://old.example/bp.yaml",
+            "local_file_hash": "h1",
+            "etag": "e1",
+            "remote_hash": "r1",
+        }
+    }
+    info_drift = {
+        "relative_path": rel,
+        "source_url": "https://old.example/bp.yaml",
+        "local_file_hash": "h9",
+    }
+    result = coordinator._handle_source_url_change(path, info_drift, prev)
+    assert result["source_url"] == "https://old.example/bp.yaml"
+    assert result["etag"] is None
+    entry = coordinator._persisted_metadata[rel]
+    assert "etag" not in entry
+    assert "local_file_hash" not in entry
+
+    # Source-less persisted row: hash drift still clears validators.
+    coordinator._persisted_metadata = {
+        rel: {"local_file_hash": "h1", "etag": "e1", "remote_hash": "r1"}
+    }
+    info_new = {
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h9",
+    }
+    result = coordinator._handle_source_url_change(path, info_new, {"relative_path": rel})
+    assert result["source_url"] == "https://new.example/bp.yaml"
+    assert "etag" not in coordinator._persisted_metadata[rel]
+
+
+@pytest.mark.asyncio
+async def test_install_verification_failure_records_pending(coordinator, tmp_path):
+    """Post-commit verification failure commits file but withholds metadata."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    coordinator.hass.bus.async_fire = MagicMock()
+    original_hash = BlueprintFileStore.hash_file_if_regular
+    new_content = "blueprint:\n  name: New\n  domain: automation\n"
+
+    def corrupt_after_commit(file_path):
+        """Return a wrong digest once new content is in place."""
+        if file_path == os.path.realpath(path) and "name: New" in bp_file.read_text(
+            encoding="utf-8"
+        ):
+            return "0" * 64
+        return original_hash(file_path)
+
+    with (
+        patch.object(
+            BlueprintFileStore, "hash_file_if_regular", staticmethod(corrupt_after_commit)
+        ),
+        pytest.raises(HomeAssistantError, match="committed but could not be verified"),
+    ):
+        await coordinator.async_install_blueprint(
+            path, new_content, reload_services=False, backup=False
+        )
+
+    assert "name: New" in bp_file.read_text(encoding="utf-8")
+    coordinator.hass.bus.async_fire.assert_not_called()
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://example.com/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_deferred_install_mismatch_cleans_staged(coordinator, tmp_path):
+    """A pre-commit mismatch removes the deferred staged intent."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    stale = FileRevisionPrecondition.existing("0" * 64)
+    with pytest.raises(HomeAssistantError, match="Local blueprint changed"):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+            source_url="https://new.example/bp.yaml",
+            file_precondition=stale,
+            defer_finalization=True,
+            prefer_source_url=True,
+        )
+    assert coordinator._staged_sources == {}
+    assert "name: Old" in bp_file.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+async def deferred_source_install(coordinator, tmp_path):
+    """Install a source change without publishing it."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: Old\n  source_url: https://old.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    progress = BlueprintInstallProgress()
+    await coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: New\n  source_url: https://old.example/bp.yaml\n",
+        reload_services=False,
+        backup=False,
+        source_url="https://new.example/bp.yaml",
+        file_precondition=BlueprintFileStore.capture_precondition(path),
+        defer_finalization=True,
+        prefer_source_url=True,
+        install_progress=progress,
+    )
+    assert progress.file_result is not None
+    return path, progress.file_result.content_hash
+
+
+@pytest.mark.asyncio
+async def test_publish_verify_after_save_rolls_back(coordinator, deferred_source_install):
+    """A change detected after the publish save restores entry and staged intent."""
+    path, file_hash = deferred_source_install
+    original_hash = BlueprintFileStore.hash_file_if_regular
+    calls = 0
+
+    def corrupt_third(file_path):
+        """Delegate the pre-publish hash, corrupt the post-save verify."""
+        nonlocal calls
+        if file_path == os.path.realpath(path):
+            calls += 1
+            if calls >= 2:
+                return "0" * 64
+        return original_hash(file_path)
+
+    saved_payloads: list[dict[str, object]] = []
+    real_save = coordinator._store.async_save
+
+    async def _capturing_save(payload):
+        """Record each durable payload in save order, then delegate."""
+        saved_payloads.append(copy.deepcopy(payload))
+        await real_save(payload)
+
+    coordinator._store.async_save = _capturing_save
+    with (
+        patch.object(BlueprintFileStore, "hash_file_if_regular", staticmethod(corrupt_third)),
+        pytest.raises(FileRevisionMismatchError),
+    ):
+        await coordinator.async_publish_verified_blueprint_install(
+            path,
+            "automation/bp.yaml",
+            "https://new.example/bp.yaml",
+            file_hash,
+        )
+    # The bad digest fires only after the Store accepted the new source;
+    # the subsequent save restores the old source and the staged marker.
+    publish_payloads = []
+    for payload in saved_payloads:
+        metadata = payload.get("metadata")
+        if isinstance(metadata, dict) and "automation/bp.yaml" in metadata:
+            publish_payloads.append(payload)
+    assert publish_payloads, "expected publish-phase saves"
+    first_metadata = publish_payloads[0].get("metadata")
+    assert isinstance(first_metadata, dict)
+    first_entry = first_metadata["automation/bp.yaml"]
+    assert isinstance(first_entry, dict)
+    assert first_entry["source_url"] == "https://new.example/bp.yaml"
+    rollback_metadata = publish_payloads[-1].get("metadata")
+    assert isinstance(rollback_metadata, dict)
+    rollback_entry = rollback_metadata["automation/bp.yaml"]
+    assert isinstance(rollback_entry, dict)
+    assert rollback_entry["source_url"] == "https://old.example/bp.yaml"
+    rollback_staged = publish_payloads[-1].get(STORAGE_KEY_STAGED_METADATA)
+    assert isinstance(rollback_staged, dict)
+    staged_entry = rollback_staged["automation/bp.yaml"]
+    assert isinstance(staged_entry, dict)
+    assert staged_entry["source_url"] == "https://new.example/bp.yaml"
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+
+
+@pytest.mark.asyncio
+async def test_discard_keeps_marker_when_file_declares_staged_source(coordinator, tmp_path):
+    """Discard is a no-op while the file still declares the staged source."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: T\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {"source_url": "https://new.example/bp.yaml"}
+    }
+    coordinator.data = {path: {"source_url": "https://old.example/bp.yaml"}}
+    revision = coordinator._bump_file_revision(os.path.realpath(path))
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+    )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    assert path in coordinator.data
+    # The file now declares a third source, so only the revision guards
+    # (not the declaration guard) can keep the staged marker.
+    bp_file.write_text(
+        "blueprint:\n  name: T\n  source_url: https://third.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    # Wrong revision: also a no-op.
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision + 99
+    )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", None
+    )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    snapshot = BlueprintFileStore.read_revision_snapshot
+
+    def revert_after_read(file_path):
+        """An editor restores the staged declaration without bumping the revision."""
+        content, revision = snapshot(file_path)
+        bp_file.write_text(content.replace("third.example", "new.example"), encoding="utf-8")
+        return content, revision
+
+    third = bp_file.read_bytes()
+    with patch.object(BlueprintFileStore, "read_revision_snapshot", side_effect=revert_after_read):
+        await coordinator.async_discard_rejected_staged_source(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+        )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    assert path in coordinator.data
+    bp_file.write_bytes(third)
+    # The current revision discards even though the declaration differs.
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+    )
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+
+
+@pytest.mark.asyncio
+async def test_install_rejects_serialized_source_mismatch(coordinator, tmp_path):
+    """Install aborts when serialization does not declare the resolved source."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    content = "blueprint:\n  name: New\n  source_url: https://old.example/bp.yaml\n"
+    with (
+        patch(
+            "custom_components.blueprints_updater.coordinator.ensure_source_url",
+            return_value=content,
+        ),
+        pytest.raises(HomeAssistantError, match="does not declare"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            content,
+            reload_services=False,
+            backup=False,
+            source_url="https://new.example/bp.yaml",
+            prefer_source_url=True,
+        )
+    assert "name: Old" in bp_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_pin_with_runtime_row_and_upstream_hash(coordinator, tmp_path):
+    """Pinning updates both persisted and runtime rows under the save lock."""
+    bp_file = tmp_path / "bp.yaml"
+    path = str(bp_file)
+    coordinator.data = {path: {"relative_path": "automation/bp.yaml"}}
+    await coordinator.async_pin_blueprint(
+        "automation/bp.yaml", path, "incompatibility", upstream_incompatible_hash="bad1"
+    )
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["pinned"] is True
+    assert entry["upstream_incompatible_hash"] == "bad1"
+    assert coordinator.data[path]["pinned"] is True
+    assert coordinator.data[path]["upstream_incompatible_hash"] == "bad1"
+    # Re-pin without upstream hash keeps the recorded hash on the row.
+    await coordinator.async_pin_blueprint("automation/bp.yaml", path, "manual")
+    assert coordinator.data[path]["upstream_incompatible_hash"] == "bad1"
+
+
+@pytest.mark.asyncio
+async def test_validate_metadata_entry_variants(coordinator):
+    """Metadata validation accepts legacy rows and rejects malformed fields."""
+    validate = BlueprintUpdateCoordinator._validate_metadata_entry
+    assert validate("not-a-dict") is None
+    assert validate({}) == {}
+    assert validate({"etag": "e"}) == {"etag": "e"}
+    assert validate({"local_file_hash": "h"}) == {"local_file_hash": "h"}
+    assert validate({"pinned": "yes"}) is None
+    assert validate({"pinned_at": ["bad"]}) is None
+    assert validate({"dismissed_warning": "bad"}) is None
+    assert validate({"etag": 123}) is None
+
+
+@pytest.mark.asyncio
+async def test_async_setup_tolerates_malformed_storage(coordinator):
+    """Malformed stored shapes fall back to empty state without raising."""
+    coordinator._store.async_load = AsyncMock(
+        return_value={
+            "metadata": "not-a-dict",
+            "pending_reload_domains": "not-a-list",
+            "last_ha_version": 123,
+            "last_integration_version": 456,
+        }
+    )
+    await coordinator.async_setup()
+    assert coordinator._persisted_metadata == {}
+    assert coordinator._last_ha_version == "123"
+    assert coordinator._last_integration_version == "456"
+
+
+def test_build_staged_entry_minimal(coordinator):
+    """A staged entry without source or validators carries only the hash."""
+    prepared = PreparedBlueprintInstall(
+        real_path="/tmp/bp.yaml",
+        parsed=None,
+        blueprint_block=None,
+        functional_domain=FunctionalDomain.AUTOMATION,
+        current=None,
+        name="T",
+        source_url=None,
+        relative_path="automation/bp.yaml",
+        content="blueprint:\n  name: T\n",
+    )
+    entry = coordinator._build_staged_source_entry(prepared, None, None)
+    assert set(entry) == {"local_file_hash"}
+
+
+def test_build_installed_metadata_drops_validators_on_source_change(coordinator):
+    """Old-source ETag/Last-Modified never carry onto a different source."""
+    from custom_components.blueprints_updater.file_store import FileTransactionResult
+
+    def _prepared(source_url, current):
+        """Build a minimal prepared install for metadata assertions."""
+        return PreparedBlueprintInstall(
+            real_path="/tmp/bp.yaml",
+            parsed=None,
+            blueprint_block=None,
+            functional_domain=FunctionalDomain.AUTOMATION,
+            current=current,
+            name="T",
+            source_url=source_url,
+            relative_path="automation/bp.yaml",
+            content="blueprint:\n  name: T\n",
+        )
+
+    result = FileTransactionResult(content_hash="h2", backups_count=0)
+    current = {
+        "source_url": "https://old.example/bp.yaml",
+        "etag": "old-etag",
+        "last_modified": "old-lm",
+    }
+    changed = coordinator._build_installed_blueprint_metadata(
+        _prepared("https://new.example/bp.yaml", current), result, None, None
+    )
+    assert changed["etag"] is None
+    assert changed["last_modified"] is None
+
+    same = coordinator._build_installed_blueprint_metadata(
+        _prepared("https://old.example/bp.yaml", current), result, None, None
+    )
+    assert same["etag"] == "old-etag"
+    assert same["last_modified"] == "old-lm"
+
+    fresh = coordinator._build_installed_blueprint_metadata(
+        _prepared("https://new.example/bp.yaml", current), result, "new-etag", None
+    )
+    assert fresh["etag"] == "new-etag"
+    assert fresh["last_modified"] is None
+
+
+def test_execute_restore_file_claim_rollback_is_distinct_outcome() -> None:
+    """An incomplete claim rollback is not flattened into a generic error."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileClaimRollbackIncompleteError,
+    )
+
+    with patch.object(
+        BlueprintFileStore,
+        "install",
+        side_effect=FileClaimRollbackIncompleteError("rollback incomplete"),
+    ):
+        result = BlueprintUpdateCoordinator._execute_restore_file(
+            "/tmp/bp.yaml", 1, 5, "blueprint:\n  name: T\n"
+        )
+    assert result == (False, "rollback_incomplete", 0)
+
+
+@pytest.mark.asyncio
+async def test_missing_backup_restore_invalidates_overlapping_scan(coordinator, tmp_path):
+    """Claim recovery changes the scan even if restore stops before installation."""
+    relative = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / relative
+    target.parent.mkdir(parents=True)
+    path = str(target)
+    claim = target.with_name(".bp.yaml.Ab3dEf7H.delete")
+    claim.write_text(
+        "blueprint:\n  name: Recovered\n  domain: automation\n"
+        "  source_url: https://example.com/bp.yaml\n",
+        encoding="utf-8",
+    )
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {path: {"relative_path": relative, "name": "Previous"}}
+    coordinator._start_background_refresh = MagicMock()
+    initialize = coordinator._async_initialize_results
+
+    async def restore_after_listing(blueprints):
+        """Attempt restore after the scan missed the claimed path."""
+        assert path not in blueprints
+        result = await coordinator.async_restore_blueprint(path)
+        assert result["translation_key"] == "missing_backup"
+        assert target.exists()
+        return await initialize(blueprints)
+
+    with patch.object(coordinator, "_async_initialize_results", side_effect=restore_after_listing):
+        assert (await coordinator._async_update_data())[path]["name"] == "Previous"
+    assert (await coordinator._async_update_data())[path]["name"] == "Recovered"
+
+
+@pytest.mark.asyncio
+async def test_restore_retry_recovers_claim_before_precondition(coordinator, tmp_path):
+    """A retry lands the preserved claim before capturing its precondition."""
+    bp_file = tmp_path / "bp.yaml"
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    backup = current.replace("Current", "Backup")
+    (tmp_path / "bp.yaml.bak.1").write_text(backup, encoding="utf-8")
+    # Active file absent; the only copy of the current revision is a claim.
+    claim = tmp_path / ".bp.yaml.Ab3dEf7H.delete"
+    claim.write_text(current, encoding="utf-8")
+    path = str(bp_file)
+    current_hash = BlueprintFileStore._hash_file(str(claim))
+    coordinator.data = {
+        path: {
+            "source_url": source_url,
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": current_hash,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": source_url, "local_file_hash": current_hash}
+    }
+
+    result = await coordinator.async_restore_blueprint(path)
+
+    assert result["success"] is True
+    assert bp_file.read_text(encoding="utf-8") == backup
+    assert not claim.exists()
+
+
+@pytest.mark.asyncio
+async def test_record_pending_reload_raise_errors_propagates(coordinator):
+    """Strict pending-reload recording raises on save failure but keeps state."""
+    coordinator._store.async_save = AsyncMock(side_effect=OSError("disk full"))
+    with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+        await coordinator.async_record_pending_reload(
+            FunctionalDomain.AUTOMATION, "automation/bp.yaml", raise_errors=True
+        )
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_discard_save_failure_still_pops_marker(coordinator, tmp_path):
+    """Discard pops the marker in memory even when its save fails."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: T\n  source_url: https://other.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {"source_url": "https://new.example/bp.yaml"}
+    }
+    coordinator.data = {path: {"source_url": "https://old.example/bp.yaml"}}
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml", "etag": "e"}
+    }
+    revision = coordinator._bump_file_revision(os.path.realpath(path))
+    coordinator._async_save_metadata_locked = AsyncMock(side_effect=OSError("disk full"))
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+    )
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+    assert coordinator.data[path]["source_url"] == "https://other.example/bp.yaml"
+    assert "source_url" not in coordinator._persisted_metadata.get("automation/bp.yaml", {})
+
+
+@pytest.mark.asyncio
+async def test_publish_uses_staged_validators_and_remote_hash(coordinator, tmp_path):
+    """Publish applies staged etag/last_modified plus the supplied remote hash."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: Old\n  source_url: https://old.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    progress = BlueprintInstallProgress()
+    await coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: New\n  source_url: https://old.example/bp.yaml\n",
+        reload_services=False,
+        backup=False,
+        source_url="https://new.example/bp.yaml",
+        etag="etag-1",
+        last_modified="lm-1",
+        file_precondition=BlueprintFileStore.capture_precondition(path),
+        defer_finalization=True,
+        prefer_source_url=True,
+        install_progress=progress,
+    )
+    assert progress.file_result is not None
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        domain = await coordinator._async_publish_source_locked(
+            path,
+            "automation/bp.yaml",
+            "https://new.example/bp.yaml",
+            progress.file_result.content_hash,
+            remote_hash="remote-1",
+        )
+    assert domain == FunctionalDomain.AUTOMATION
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["etag"] == "etag-1"
+    assert entry["last_modified"] == "lm-1"
+    assert entry["remote_hash"] == "remote-1"
+
+
+@pytest.mark.asyncio
+async def test_record_committed_unverified_raises_when_not_best_effort(coordinator, tmp_path):
+    """Non-best-effort recovery recording propagates save failures."""
+    prepared = PreparedBlueprintInstall(
+        real_path=str(tmp_path / "bp.yaml"),
+        parsed=None,
+        blueprint_block=None,
+        functional_domain=FunctionalDomain.AUTOMATION,
+        current=None,
+        name="T",
+        source_url="https://example.com/bp.yaml",
+        relative_path="automation/bp.yaml",
+        content="blueprint:\n  name: T\n",
+    )
+    coordinator._store.async_save = AsyncMock(side_effect=OSError("disk full"))
+    with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+        await coordinator._async_record_committed_unverified(prepared, best_effort=False)
+    # Best-effort recording swallows the same failure after logging.
+    await coordinator._async_record_committed_unverified(prepared, best_effort=True)
+
+
+@pytest.mark.asyncio
+async def test_reconcile_keeps_pending_when_new_commit_lands_during_reload(coordinator):
+    """A generation bump during reload prevents clearing the new pending state."""
+    coordinator.data = {}
+    coordinator._async_save_metadata_locked = AsyncMock()
+
+    async def reload_and_record(domains):
+        """Record a newer commit during reload, then report success."""
+        coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION)
+        return {FunctionalDomain.AUTOMATION}
+
+    coordinator.async_reload_services = AsyncMock(side_effect=reload_and_record)
+    unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+    assert unreloaded == {FunctionalDomain.AUTOMATION}
+    assert coordinator._pending_reloads[FunctionalDomain.AUTOMATION].generation == 2
+
+
+@pytest.mark.asyncio
+async def test_is_blueprint_pinned_sources(coordinator):
+    """Pin checks consult persisted state and runtime rows independently."""
+    assert await coordinator._async_is_blueprint_pinned("automation/a.yaml") is False
+    coordinator._persisted_metadata = {"automation/a.yaml": {"pinned": True}}
+    assert await coordinator._async_is_blueprint_pinned("automation/a.yaml") is True
+    coordinator._persisted_metadata = {}
+    coordinator.data = {
+        "/config/blueprints/automation/b.yaml": {
+            "relative_path": "automation/b.yaml",
+            "pinned": True,
+        }
+    }
+    assert await coordinator._async_is_blueprint_pinned("automation/b.yaml") is True
+
+
+@pytest.mark.asyncio
+async def test_publish_indeterminate_file_keeps_staged(coordinator, tmp_path):
+    """A missing file at publish is indeterminate: staged intent is kept."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    progress = BlueprintInstallProgress()
+    await coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: New\n",
+        reload_services=False,
+        backup=False,
+        source_url="https://new.example/bp.yaml",
+        file_precondition=BlueprintFileStore.capture_precondition(path),
+        defer_finalization=True,
+        prefer_source_url=True,
+        install_progress=progress,
+    )
+    assert progress.file_result is not None
+    bp_file.unlink()
+    with pytest.raises(HomeAssistantError, match="could not be verified"):
+        await coordinator.async_publish_verified_blueprint_install(
+            path,
+            "automation/bp.yaml",
+            "https://new.example/bp.yaml",
+            progress.file_result.content_hash,
+        )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+
+
+@pytest.mark.asyncio
+async def test_discard_keeps_marker_when_file_unreadable(coordinator, tmp_path):
+    """Discard without a readable declared source never drops the marker."""
+    bp_file = tmp_path / "bp.yaml"
+    path = str(bp_file)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {"source_url": "https://new.example/bp.yaml"}
+    }
+    coordinator.data = {path: {"source_url": "https://old.example/bp.yaml"}}
+    revision = coordinator._bump_file_revision(os.path.realpath(path))
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+    )
+    assert "automation/bp.yaml" in coordinator._staged_sources
+    assert path in coordinator.data
+
+
+@pytest.fixture
+def cancellable_install(coordinator, tmp_path):
+    """Set up an existing blueprint and gate the real install worker."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    real_install = BlueprintFileStore.install
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_install(*args, **kwargs):
+        """Block inside the executor until the test releases it."""
+        entered.set()
+        release.wait(timeout=10)
+        return real_install(*args, **kwargs)
+
+    return bp_file, entered, release, blocking_install
+
+
+@pytest.mark.asyncio
+async def test_install_cancellation_settles_and_records_recovery(coordinator, cancellable_install):
+    """Cancelling during the executor install records committed recovery."""
+    bp_file, entered, release, blocking_install = cancellable_install
+    path = str(bp_file)
+    progress = BlueprintInstallProgress()
+    coordinator.hass.async_add_executor_job = make_real_executor(asyncio.get_running_loop())
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+                install_progress=progress,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(20):
+                await asyncio.sleep(0)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert progress.committed is True
+    assert "name: New" in bp_file.read_text(encoding="utf-8")
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    # A verified settle keeps the promotable pre-worker intent, not unverified.
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("finalize_on_match") is True
+    assert staged.get("unverified") is not True
+    durable_staged = coordinator._durable_payload[STORAGE_KEY_STAGED_METADATA]["automation/bp.yaml"]
+    assert durable_staged.get("finalize_on_match") is True
+    assert durable_staged.get("unverified") is not True
+
+
+@pytest.mark.asyncio
+async def test_install_double_cancellation_still_settles_in_transaction(
+    coordinator, cancellable_install
+):
+    """Repeated cancellation cannot release the lock before the executor settles."""
+    bp_file, entered, release, blocking_install = cancellable_install
+    path = str(bp_file)
+    progress = BlueprintInstallProgress()
+    coordinator.hass.async_add_executor_job = make_real_executor(asyncio.get_running_loop())
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+                install_progress=progress,
+            )
+        )
+        acquired_second = asyncio.Event()
+        attempting_second = asyncio.Event()
+
+        async def _second_acquisition() -> None:
+            """Try to take the same path transaction after the worker."""
+            attempting_second.set()
+            async with coordinator._file_store.transaction(os.path.realpath(path)):
+                acquired_second.set()
+
+        second_task: asyncio.Task[None] | None = None
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+            # The transaction must stay locked while the cancelled worker
+            # settles, not merely look unfinished from the outside.
+            second_task = asyncio.create_task(_second_acquisition())
+            await asyncio.wait_for(attempting_second.wait(), timeout=10)
+            assert not acquired_second.is_set()
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+            assert not acquired_second.is_set()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert second_task is not None
+        await asyncio.wait_for(second_task, timeout=10)
+        assert acquired_second.is_set()
+
+    assert progress.committed is True
+    assert "name: New" in bp_file.read_text(encoding="utf-8")
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_pending_reload_pathless_request_widens_scope(coordinator):
+    """A path-less pending-reload request widens to domain-wide scope."""
+    rel = "automation/bp.yaml"
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION, rel)
+    pending = coordinator._pending_reloads[FunctionalDomain.AUTOMATION]
+    assert pending.paths == frozenset({rel})
+
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION)
+    pending = coordinator._pending_reloads[FunctionalDomain.AUTOMATION]
+    assert pending.paths is None
+
+    # Later path-specific requests keep the widened scope.
+    coordinator._record_pending_reload_locked(FunctionalDomain.AUTOMATION, "automation/other.yaml")
+    assert coordinator._pending_reloads[FunctionalDomain.AUTOMATION].paths is None
+
+
+@pytest.mark.asyncio
+async def test_publish_clears_old_remote_hash_on_source_change(coordinator, tmp_path):
+    """Staged-source publish without a new remote hash drops the old one."""
+    bp_file = tmp_path / "bp.yaml"
+    content = "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n"
+    bp_file.write_text(content, encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "remote_hash": "old-remote",
+            "etag": "old-etag",
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {
+            "source_url": "https://old.example/bp.yaml",
+            "remote_hash": "old-remote",
+            "etag": "old-etag",
+        }
+    }
+    file_hash = BlueprintFileStore._hash_file(path)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {
+            "source_url": "https://new.example/bp.yaml",
+            "etag": "new-etag",
+            "local_file_hash": file_hash,
+        }
+    }
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        await coordinator._async_publish_source_locked(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+        )
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["source_url"] == "https://new.example/bp.yaml"
+    assert entry["etag"] == "new-etag"
+    assert entry.get("remote_hash") is None
+    assert coordinator.data[path].get("remote_hash") is None
+
+
+@pytest.fixture
+def gated_source_publication(coordinator, tmp_path):
+    """Stage a source change and pause its second verification."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {"source_url": "https://new.example/bp.yaml"}
+    }
+    file_hash = BlueprintFileStore._hash_file(path)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def _executor(target, *args, **kwargs):
+        """First hash runs for real; the second blocks until released."""
+        nonlocal calls
+        loop = asyncio.get_running_loop()
+        calls += 1
+        if calls == 1:
+            return await loop.run_in_executor(None, lambda: target(*args, **kwargs))
+        entered.set()
+        await release.wait()
+        return await loop.run_in_executor(None, lambda: target(*args, **kwargs))
+
+    coordinator.hass.async_add_executor_job = _executor
+
+    async def _publish() -> None:
+        """Publish the staged source under the per-path transaction."""
+        async with coordinator._file_store.transaction(os.path.realpath(path)):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    return path, entered, release, _publish
+
+
+@pytest.mark.asyncio
+async def test_publish_cancellation_during_second_hash_rolls_back(
+    coordinator, gated_source_publication
+):
+    """Cancelling the second verification rolls back the candidate, then propagates."""
+    _path, entered, release, publish = gated_source_publication
+    task = asyncio.create_task(publish())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+    finally:
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_rollback_preserves_dismissal_made_during_verification(coordinator, tmp_path):
+    """A dismissal written through the save lock during verification survives rollback."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: Old\n  source_url: https://old.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    relative = "automation/bp.yaml"
+    old_source = "https://old.example/bp.yaml"
+    new_source = "https://new.example/bp.yaml"
+    coordinator.data = {
+        path: {
+            "source_url": old_source,
+            "relative_path": relative,
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {relative: {"source_url": old_source}}
+    progress = BlueprintInstallProgress()
+    await coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: New\n  source_url: https://old.example/bp.yaml\n",
+        reload_services=False,
+        backup=False,
+        source_url=new_source,
+        file_precondition=BlueprintFileStore.capture_precondition(path),
+        defer_finalization=True,
+        prefer_source_url=True,
+        install_progress=progress,
+    )
+    assert progress.file_result is not None
+    dismissal = {
+        "dismissed_at_hash": progress.file_result.content_hash,
+        "dismissed_at_ha_version": "2026.12.0",
+        "issue_id": "issue-1",
+    }
+    real_executor = coordinator.hass.async_add_executor_job
+    verifying, release = asyncio.Event(), asyncio.Event()
+    hash_calls = 0
+
+    async def gated_verify(fn, *args, **kwargs):
+        """Return a mismatch from the post-save hash only after dismissal completes."""
+        nonlocal hash_calls
+        if fn is BlueprintFileStore.hash_file_if_regular:
+            hash_calls += 1
+            if hash_calls == 2:
+                verifying.set()
+                await release.wait()
+                return "0" * 64
+        return await real_executor(fn, *args, **kwargs)
+
+    coordinator.hass.async_add_executor_job = gated_verify
+    publication = asyncio.create_task(
+        coordinator.async_publish_verified_blueprint_install(
+            path, relative, new_source, progress.file_result.content_hash
+        )
+    )
+    try:
+        await asyncio.wait_for(verifying.wait(), timeout=10)
+        assert coordinator._durable_payload["metadata"][relative]["source_url"] == new_source
+        result = await asyncio.wait_for(
+            coordinator.async_set_dismissed_warning(relative, path, dismissal), timeout=10
+        )
+        assert result == dismissal
+        assert coordinator._durable_payload["metadata"][relative]["dismissed_warning"] == dismissal
+    finally:
+        release.set()
+        with pytest.raises(FileRevisionMismatchError, match="changed while its source"):
+            await asyncio.wait_for(publication, timeout=10)
+
+    entry = coordinator._persisted_metadata[relative]
+    assert entry["source_url"] == old_source
+    assert entry["dismissed_warning"] == dismissal
+    assert coordinator.data[path]["dismissed_warning"] == dismissal
+    assert coordinator._staged_sources[relative]["source_url"] == new_source
+    durable_entry = coordinator._durable_payload["metadata"][relative]
+    assert durable_entry["source_url"] == old_source
+    assert durable_entry["dismissed_warning"] == dismissal
+
+
+@pytest.mark.asyncio
+async def test_pin_serializes_behind_publication(
+    coordinator, gated_source_publication, monkeypatch
+):
+    """The real pin API waits for the publication transaction, then applies."""
+    path, entered, release, publish = gated_source_publication
+    publish_task = asyncio.create_task(publish())
+    pin_task: asyncio.Task[None] | None = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        acquiring = asyncio.Event()
+        lock = BlueprintFileStore._path_locks[os.path.realpath(path)]
+        acquire = lock.acquire
+
+        async def observe_acquire():
+            """Signal when pinning reaches the publication's path lock."""
+            acquiring.set()
+            return await acquire()
+
+        monkeypatch.setattr(lock, "acquire", observe_acquire)
+        pin_task = asyncio.create_task(
+            coordinator.async_pin_blueprint("automation/bp.yaml", path, "manual")
+        )
+        await asyncio.wait_for(acquiring.wait(), timeout=5)
+        assert not pin_task.done()
+        assert "pinned" not in coordinator._persisted_metadata["automation/bp.yaml"]
+        release.set()
+        assert pin_task is not None
+        await asyncio.wait_for(asyncio.gather(publish_task, pin_task), timeout=10)
+    finally:
+        release.set()
+        pending = {
+            task for task in (publish_task, pin_task) if task is not None and not task.done()
+        }
+        for pending_task in pending:
+            pending_task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["source_url"] == "https://new.example/bp.yaml"
+    assert entry["pinned"] is True
+    assert entry["pinned_reason"] == "manual"
+
+
+@pytest.mark.asyncio
+async def test_publish_hash_read_error_triggers_rollback(coordinator, deferred_source_install):
+    """A hash-read exception during verification rolls back like a mismatch."""
+    path, file_hash = deferred_source_install
+    original_hash = BlueprintFileStore.hash_file_if_regular
+    calls = 0
+
+    def raising_hash(file_path):
+        """Raise a revision mismatch on the post-save verification read."""
+        nonlocal calls
+        if file_path == os.path.realpath(path):
+            calls += 1
+            if calls >= 2:
+                raise FileRevisionMismatchError("changed while hashing")
+        return original_hash(file_path)
+
+    with (
+        patch.object(BlueprintFileStore, "hash_file_if_regular", staticmethod(raising_hash)),
+        pytest.raises(FileRevisionMismatchError),
+    ):
+        await coordinator.async_publish_verified_blueprint_install(
+            path,
+            "automation/bp.yaml",
+            "https://new.example/bp.yaml",
+            file_hash,
+        )
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_update_install_rechecks_manual_pin_inside_transaction(coordinator, tmp_path):
+    """A manual pin recorded before commit blocks the auto-update install."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"pinned": True, "pinned_reason": "manual"}
+    }
+    with pytest.raises(BlueprintRefreshObsoleteError):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n",
+            reload_services=False,
+            backup=False,
+            is_auto_update=True,
+            source_url="https://example.com/bp.yaml",
+        )
+    assert "name: Old" in bp_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_scan_checkpoint_preserves_path_changed_during_scan(coordinator, tmp_path):
+    """A row installed during the scan survives the wholesale publish."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: New\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "source_url": "https://new.example/bp.yaml",
+        }
+    }
+
+    def _scan_with_concurrent_install(_hass, *_args):
+        """Simulate an install landing while the executor scan runs."""
+        coordinator._bump_file_revision(os.path.realpath(path))
+        return {}
+
+    coordinator._start_background_refresh = MagicMock()
+    with patch.object(coordinator, "scan_blueprints", side_effect=_scan_with_concurrent_install):
+        results = await coordinator._async_update_data()
+    assert results[path]["source_url"] == "https://new.example/bp.yaml"
+    coordinator._start_background_refresh.assert_called_with(
+        {}, coordinator._refresh_generation, file_revisions_snapshot=ANY
+    )
+
+
+@pytest.mark.asyncio
+async def test_scan_preserves_row_after_overlapping_install_rolls_back(coordinator, tmp_path):
+    """An absence observed mid-install must not prune a restored file."""
+    bp_file = tmp_path / "bp.yaml"
+    original = "blueprint:\n  name: Old\n  domain: automation\n"
+    bp_file.write_text(original, encoding="utf-8")
+    path = str(bp_file)
+    row = {
+        "relative_path": "automation/bp.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+    }
+    coordinator.data = {path: row}
+    scan_started = asyncio.Event()
+    worker_finished = asyncio.Event()
+    coordinator._start_background_refresh = MagicMock()
+
+    async def scan_executor(target, *args):
+        """Hold the scan result until the failed write transaction has exited."""
+        if target == coordinator.scan_blueprints:
+            scan_started.set()
+            await worker_finished.wait()
+            return {}
+        return target(*args)
+
+    coordinator.hass.async_add_executor_job = scan_executor
+    scan = asyncio.create_task(coordinator._async_update_data())
+    try:
+        await asyncio.wait_for(scan_started.wait(), 5)
+        with (
+            patch.object(BlueprintFileStore, "install", side_effect=OSError("rolled back")),
+            pytest.raises(HomeAssistantError, match="rolled back"),
+        ):
+            await coordinator.async_install_blueprint(
+                path, original.replace("Old", "New"), reload_services=False, backup=False
+            )
+    finally:
+        worker_finished.set()
+        results = await asyncio.wait_for(scan, 5)
+    assert not coordinator._inflight_counts
+    assert not coordinator._file_revisions
+    assert bp_file.read_text(encoding="utf-8") == original
+    assert results[path] is row
+
+
+@pytest.mark.asyncio
+async def test_options_enable_transition_uses_cached_previous_setting(coordinator):
+    """HA mutates options before listeners: the cached value drives force."""
+    from datetime import timedelta
+
+    from custom_components.blueprints_updater import async_update_options
+    from custom_components.blueprints_updater.const import (
+        CONF_CHECK_COMPATIBILITY,
+        DOMAIN,
+    )
+
+    # A real coordinator loaded with checks disabled seeds the cache False.
+    entry = MagicMock()
+    entry.options = {CONF_CHECK_COMPATIBILITY: False}
+    entry.data = {}
+    coordinator = BlueprintUpdateCoordinator(coordinator.hass, entry, timedelta(hours=24))
+    assert coordinator._check_compatibility_cached is False
+    coordinator.hass.data[DOMAIN] = {"coordinators": {entry.entry_id: coordinator}}
+    coordinator.async_request_refresh = AsyncMock()
+    coordinator.async_schedule_post_update_compatibility_guard = MagicMock()
+    coordinator.async_cancel_post_update_compatibility_guard = AsyncMock()
+
+    # Simulate Core: mutate the shared entry's options, then fire listener.
+    entry.options[CONF_CHECK_COMPATIBILITY] = True
+    await async_update_options(coordinator.hass, entry)
+
+    coordinator.async_schedule_post_update_compatibility_guard.assert_called_once_with(force=True)
+    assert coordinator._check_compatibility_cached is True
+    coordinator.async_cancel_post_update_compatibility_guard.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_options_superseded_enable_does_not_schedule_forced_guard(coordinator):
+    """Only the latest enable transition schedules the forced pass."""
+    from custom_components.blueprints_updater import async_update_options
+    from custom_components.blueprints_updater.const import (
+        CONF_CHECK_COMPATIBILITY,
+        DOMAIN,
+    )
+
+    entry = coordinator.config_entry
+    entry.options = {CONF_CHECK_COMPATIBILITY: False}
+    entry.data = {}
+    coordinator._check_compatibility_cached = coordinator.check_compatibility
+    coordinator.hass.data[DOMAIN] = {"coordinators": {entry.entry_id: coordinator}}
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    refresh_calls = 0
+
+    async def _gated_refresh():
+        """Block only the first (superseded enable) refresh until released."""
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if refresh_calls == 1:
+            refresh_started.set()
+            await release_refresh.wait()
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=_gated_refresh)
+    coordinator.async_schedule_post_update_compatibility_guard = MagicMock()
+    coordinator.async_cancel_post_update_compatibility_guard = AsyncMock()
+    coordinator.async_clear_incompatibility_issues = MagicMock()
+
+    entry.options[CONF_CHECK_COMPATIBILITY] = True
+    superseded = asyncio.create_task(async_update_options(coordinator.hass, entry))
+    try:
+        await asyncio.wait_for(refresh_started.wait(), timeout=10)
+        # Disable, then a fresh enable whose own transition must schedule.
+        entry.options[CONF_CHECK_COMPATIBILITY] = False
+        await async_update_options(coordinator.hass, entry)
+        entry.options[CONF_CHECK_COMPATIBILITY] = True
+        await async_update_options(coordinator.hass, entry)
+        coordinator.async_schedule_post_update_compatibility_guard.assert_called_once_with(
+            force=True
+        )
+    finally:
+        release_refresh.set()
+        try:
+            await asyncio.wait_for(superseded, timeout=10)
+        except TimeoutError:
+            superseded.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await superseded
+            raise
+    assert coordinator.async_schedule_post_update_compatibility_guard.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_publish_cancellation_during_candidate_save_rolls_back(coordinator, tmp_path):
+    """Cancelling the candidate save settles it, rolls back, then propagates."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    file_hash = BlueprintFileStore._hash_file(path)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": file_hash,
+        }
+    }
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    payloads: list[dict] = []
+
+    async def _gated_save(payload):
+        """Block the candidate save until released; later saves pass."""
+        if not payloads:
+            entered.set()
+            await release.wait()
+        payloads.append(copy.deepcopy(payload))
+
+    coordinator._store.async_save = AsyncMock(side_effect=_gated_save)
+    task = asyncio.create_task(
+        coordinator.async_publish_verified_blueprint_install(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    rel = "automation/bp.yaml"
+    assert payloads[0]["metadata"][rel]["source_url"] == "https://new.example/bp.yaml"
+    assert payloads[-1]["metadata"][rel]["source_url"] == "https://old.example/bp.yaml"
+    assert payloads[-1][STORAGE_KEY_STAGED_METADATA][rel] == {
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": file_hash,
+    }
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_defer_install_cancellation_during_precommit_save_restores_state(
+    coordinator, tmp_path
+):
+    """Cancelling the pre-commit save restores prior staged/pending state."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    save_calls = 0
+
+    async def _gated_save(_payload):
+        """Block the pre-commit save until released; later saves pass."""
+        nonlocal save_calls
+        save_calls += 1
+        if save_calls == 1:
+            entered.set()
+            await release.wait()
+
+    coordinator._store.async_save = AsyncMock(side_effect=_gated_save)
+    task = asyncio.create_task(
+        coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+            source_url="https://new.example/bp.yaml",
+            file_precondition=BlueprintFileStore.capture_precondition(path),
+            defer_finalization=True,
+            prefer_source_url=True,
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        task.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+        assert not task.done()
+    finally:
+        release.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert bp_file.read_text(encoding="utf-8") == "blueprint:\n  name: Old\n  domain: automation\n"
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_install_cancellation_with_verification_error_records_recovery(coordinator, tmp_path):
+    """A verification error during caller cancellation records recovery, then cancels."""
+    from custom_components.blueprints_updater.exceptions import (
+        FileReplacementVerificationError,
+    )
+
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://example.com/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    entered = threading.Event()
+    release = threading.Event()
+
+    def blocking_install(*_args, **_kwargs):
+        """Block, then report a committed-but-unverified replacement."""
+        entered.set()
+        release.wait(timeout=10)
+        raise FileReplacementVerificationError("committed but unverified")
+
+    progress = BlueprintInstallProgress()
+    loop = asyncio.get_running_loop()
+
+    _real_executor = make_real_executor(loop)
+
+    coordinator.hass.async_add_executor_job = _real_executor
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+                install_progress=progress,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert progress.committed is True
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    # A verification failure keeps the explicit unverified marker.
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("unverified") is True
+    assert staged.get("finalize_on_match") is not True
+
+
+@pytest.mark.asyncio
+async def test_deferred_install_cancellation_verified_preserves_deferred_marker(
+    coordinator, cancellable_install
+):
+    """A verified cancelled deferred install keeps an intent recovery can finalize."""
+    bp_file, entered, release, blocking_install = cancellable_install
+    path = str(bp_file)
+    progress = BlueprintInstallProgress()
+    coordinator.hass.async_add_executor_job = make_real_executor(asyncio.get_running_loop())
+    with patch.object(BlueprintFileStore, "install", staticmethod(blocking_install)):
+        task = asyncio.create_task(
+            coordinator.async_install_blueprint(
+                path,
+                "blueprint:\n  name: New\n  domain: automation\n",
+                reload_services=False,
+                backup=False,
+                source_url="https://new.example/bp.yaml",
+                file_precondition=BlueprintFileStore.capture_precondition(path),
+                defer_finalization=True,
+                prefer_source_url=True,
+                install_progress=progress,
+            )
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert not task.done()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    assert progress.committed is True
+    assert FunctionalDomain.AUTOMATION in coordinator._pending_reloads
+    staged = coordinator._staged_sources["automation/bp.yaml"]
+    assert staged.get("finalize_on_match") is True
+    assert staged.get("unverified") is not True
+    assert staged.get("source_url") == "https://new.example/bp.yaml"
+
+
+@pytest.mark.asyncio
+async def test_finalize_on_match_intent_promotes_and_discards(coordinator):
+    """Pre-worker intent promotes on exact match and discards when unchanged."""
+    rel = "automation/bp.yaml"
+    path = f"/config/blueprints/{rel}"
+    coordinator._persisted_metadata = {
+        rel: {"source_url": "https://old.example/bp.yaml", "local_file_hash": "h1", "etag": "e1"}
+    }
+    coordinator._staged_sources = {
+        rel: {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": "h2",
+            "finalize_on_match": True,
+        }
+    }
+    info = {
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh2",
+        "local_file_hash": "h2",
+    }
+    blocked = coordinator._handle_source_url_change(path, info, info)
+    assert blocked["source_url"] == "https://old.example/bp.yaml"
+    assert rel in coordinator._staged_sources
+    result = coordinator._handle_source_url_change(path, info, info, staged_verified=True)
+    assert result["source_url"] == "https://new.example/bp.yaml"
+    assert coordinator._persisted_metadata[rel]["source_url"] == "https://new.example/bp.yaml"
+    assert coordinator._persisted_metadata[rel]["local_file_hash"] == "h2"
+    assert "etag" not in coordinator._persisted_metadata[rel]
+    assert rel not in coordinator._staged_sources
+
+    # Worker never changed the file: the intent is discarded, not retained.
+    coordinator._persisted_metadata = {
+        rel: {"source_url": "https://old.example/bp.yaml", "local_file_hash": "h1"}
+    }
+    coordinator._staged_sources = {
+        rel: {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": "h2",
+            "finalize_on_match": True,
+        }
+    }
+    info2 = {
+        "relative_path": rel,
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh1",
+        "local_file_hash": "h1",
+    }
+    result2 = coordinator._handle_source_url_change(path, info2, info2)
+    assert result2["source_url"] == "https://old.example/bp.yaml"
+    assert rel not in coordinator._staged_sources
+    assert coordinator._persisted_metadata[rel]["source_url"] == "https://old.example/bp.yaml"
+
+
+async def test_scan_rechecks_staged_commits_before_publication(coordinator, tmp_path):
+    """An edit during staged verification keeps the earlier path out of the queue."""
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    directory = tmp_path / "blueprints" / "automation"
+    directory.mkdir(parents=True)
+    old_url = "https://old.example/bp.yaml"
+    new_url = "https://new.example/bp.yaml"
+    for name in ("a", "b"):
+        full_path = directory / f"{name}.yaml"
+        full_path.write_text(
+            f"blueprint:\n  name: {name}\n  domain: automation\n  source_url: {new_url}\n",
+            encoding="utf-8",
+        )
+        relative = f"automation/{name}.yaml"
+        coordinator._persisted_metadata[relative] = {"source_url": old_url}
+        coordinator._staged_sources[relative] = {
+            "source_url": new_url,
+            "local_file_hash": BlueprintFileStore._hash_file(str(full_path)),
+            "finalize_on_match": True,
+        }
+
+    confirmed = []
+    real_confirm = BlueprintFileStore.confirm_file_commit
+
+    async def executor(target, *args, **kwargs):
+        """Simulate an edit to the first path during the second check."""
+        if target is real_confirm:
+            if confirmed:
+                first_path = Path(confirmed[0])
+                first_relative = f"automation/{first_path.name}"
+                assert first_relative in coordinator._staged_sources
+                assert coordinator._persisted_metadata[first_relative]["source_url"] == old_url
+                first_path.write_text(
+                    first_path.read_text(encoding="utf-8").replace(new_url, old_url),
+                    encoding="utf-8",
+                )
+            confirmed.append(args[0])
+        return target(*args, **kwargs)
+
+    coordinator.hass.async_add_executor_job = executor
+    rows = await coordinator._async_update_data()
+    assert len(confirmed) == 2
+    assert confirmed[0] not in rows
+    assert set(coordinator._start_background_refresh.call_args.args[0]) == {confirmed[1]}
+    assert set(coordinator._staged_sources) == {f"automation/{Path(confirmed[0]).name}"}
+    rescan = await coordinator._async_update_data()
+    assert rescan[confirmed[0]]["source_url"] == old_url
+
+
+async def test_scan_revision_conflict_keeps_row_without_refreshing_it(coordinator, tmp_path):
+    """An unstable read is not a deletion and a later stable scan queues it."""
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    directory = tmp_path / "blueprints" / "automation"
+    directory.mkdir(parents=True)
+    path = directory / "bp.yaml"
+    path.write_text(
+        "blueprint:\n  name: Test\n  domain: automation\n  source_url: https://example.com/bp.yaml\n",
+        encoding="utf-8",
+    )
+    previous = (await coordinator._async_update_data())[str(path)]
+    with patch.object(
+        BlueprintFileStore,
+        "read_revision_snapshot",
+        side_effect=FileRevisionMismatchError("changed during read"),
+    ):
+        rows = await coordinator._async_update_data()
+    assert rows[str(path)] is previous
+    assert coordinator._start_background_refresh.call_args.args[0] == {}
+    await coordinator._async_update_data()
+    assert str(path) in coordinator._start_background_refresh.call_args.args[0]
+
+    def swap_for_pipe(_path):
+        """Simulate a regular file becoming a pipe after the scan precheck."""
+        path.unlink()
+        os.mkfifo(path)
+        raise FileRevisionMismatchError("replaced during read")
+
+    with patch.object(BlueprintFileStore, "read_revision_snapshot", side_effect=swap_for_pipe):
+        assert str(path) in await coordinator._async_update_data()
+        assert coordinator._start_background_refresh.call_args.args[0] == {}
+        assert str(path) not in await coordinator._async_update_data()
+    path.unlink()
+    assert str(path) not in await coordinator._async_update_data()
+
+
+@pytest.mark.asyncio
+async def test_detect_risks_without_live_row_uses_snapshot(coordinator):
+    """Snapshot-bound risk detection runs even with no live data row."""
+    coordinator.data = {}
+    old_content = "blueprint:\n  name: Old\n"
+    remote_content = "blueprint:\n  name: New\n  input:\n    mode:\n      name: Mode\n"
+    risks = await coordinator._detect_risks_for_update(
+        "/config/blueprints/automation/bp.yaml",
+        {"relative_path": "automation/bp.yaml", "domain": "automation", "name": "Old"},
+        remote_content,
+        local_content=old_content,
+    )
+    assert any(
+        risk.get("type") == "new_mandatory" and risk.get("args", {}).get("input") == "mode"
+        for risk in risks
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_staged_validators_require_matching_hash(coordinator, tmp_path):
+    """Staged validators from a different hash are cleared, never reused."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://new.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "etag": "old-etag",
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {
+            "source_url": "https://new.example/bp.yaml",
+            "etag": "old-etag",
+            "remote_hash": "old-remote",
+        }
+    }
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {
+            "source_url": "https://new.example/bp.yaml",
+            "etag": "stale-etag",
+            "local_file_hash": "stale-hash-not-expected",
+        }
+    }
+    file_hash = BlueprintFileStore._hash_file(path)
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        await coordinator._async_publish_source_locked(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+        )
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry.get("etag") is None
+    assert entry.get("remote_hash") is None
+
+
+def test_recover_startup_claims_skips_paths_outside_root(tmp_path):
+    """Startup recovery never links claims into paths outside the root."""
+    root = tmp_path / "blueprints"
+    domain_dir = root / "automation"
+    domain_dir.mkdir(parents=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    claim = outside_dir / ".evil.yaml.deadbeef.delete"
+    claim.write_text("evil\n", encoding="utf-8")
+    inside_claim = domain_dir / ".bp.yaml.deadbeef.delete"
+    inside_claim.write_text("inside\n", encoding="utf-8")
+
+    BlueprintUpdateCoordinator._recover_startup_claims(
+        [str(outside_dir / "evil.yaml"), str(domain_dir / "bp.yaml")],
+        str(root),
+    )
+
+    assert not (outside_dir / "evil.yaml").exists()
+    assert (domain_dir / "bp.yaml").read_text(encoding="utf-8") == "inside\n"
+
+
+@pytest.mark.parametrize("new_request", [None, "automation/a.yaml", "automation/c.yaml"])
+async def test_overlapping_reload_rollbacks(coordinator, new_request):
+    """Rolling back B must not resurrect failed A or erase independent requests."""
+    domain = "automation"
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(domain, "automation/a.yaml", provisional=True)
+        first = coordinator._pending_reloads[domain].generation
+        coordinator._record_pending_reload_locked(domain, "automation/b.yaml", provisional=True)
+        second = coordinator._pending_reloads[domain].generation
+        if new_request:
+            coordinator._record_pending_reload_locked(domain, new_request)
+        coordinator._discard_reload_attempt_locked(domain, "automation/a.yaml", first)
+        coordinator._discard_reload_attempt_locked(domain, "automation/b.yaml", second)
+    if new_request:
+        assert coordinator._pending_reloads[domain].paths == {new_request}
+    else:
+        assert domain not in coordinator._pending_reloads
+
+
+@pytest.mark.parametrize("sync_failure", ["before_rotation", "after_retirement", None])
+async def test_restore_committed_before_confirmation_failure(coordinator, tmp_path, sync_failure):
+    """Retry publication from the committed file without rotating the backup again."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    backup = target.with_suffix(".yaml.bak.1")
+    source = "https://example.com/bp.yaml"
+    original = f"blueprint:\n  name: Original\n  domain: automation\n  source_url: {source}\n"
+    restored = original.replace("Original", "Restored")
+    target.write_text(original, encoding="utf-8")
+    backup.write_text(restored, encoding="utf-8")
+    path = str(target)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {path: {"relative_path": rel, "domain": "automation", "source_url": source}}
+    coordinator._start_background_refresh = MagicMock()
+    coordinator.async_reconcile_reload_services = AsyncMock()
+    coordinator.async_request_refresh = AsyncMock()
+    if sync_failure:
+        from custom_components.blueprints_updater import file_store
+
+        sync = file_store._fsync_dir
+
+        def fail_restore_sync(directory):
+            """Interrupt either before rotation or after retiring the claim."""
+            if (
+                target.exists()
+                and target.read_text(encoding="utf-8") == restored
+                and (
+                    sync_failure == "before_rotation"
+                    or not BlueprintFileStore._find_orphaned_claims(path)
+                )
+            ):
+                raise OSError("sync failed")
+            return sync(directory)
+
+        with patch.object(file_store, "_fsync_dir", side_effect=fail_restore_sync):
+            result = await coordinator.async_restore_blueprint(path)
+        assert result["success"] is result["verification_pending"] is True
+        assert result["translation_key"] == "restore_verification_pending"
+        coordinator.async_reconcile_reload_services.assert_not_awaited()
+        if sync_failure == "before_rotation":
+            await coordinator._async_update_data()
+            assert coordinator._start_background_refresh.call_args.args[0] == {}
+            assert rel in coordinator._staged_sources
+            assert backup.read_text(encoding="utf-8") == restored
+            await coordinator._async_retry_pending_reloads()
+        assert not BlueprintFileStore._find_orphaned_claims(path)
+        assert await coordinator._async_pending_reload_has_claims("automation")
+    else:
+        coordinator._store.async_save = AsyncMock(side_effect=[None, OSError("disk full"), None])
+        result = await coordinator.async_restore_blueprint(path)
+        assert result["success"] is result["finalization_pending"] is True
+        assert result["translation_key"] == "restore_finalization_pending"
+    assert coordinator._staged_sources[rel]["local_file_hash"] == BlueprintFileStore._hash_file(
+        path
+    )
+    coordinator._store.async_save = AsyncMock()
+    await coordinator._async_update_data()
+    assert rel not in coordinator._staged_sources
+    assert not await coordinator._async_pending_reload_has_claims("automation")
+    assert target.read_text(encoding="utf-8") == restored
+    assert backup.read_text(encoding="utf-8") == original
+
+
+@pytest.mark.asyncio
+async def test_restore_worker_failure_discards_intent(coordinator, tmp_path, monkeypatch):
+    """A failed restore worker discards its pre-worker intent and pending state."""
+    bp_dir = tmp_path / "blueprints" / "automation"
+    bp_dir.mkdir(parents=True)
+    bp_file = bp_dir / "bp.yaml"
+    source_url = "https://example.com/bp.yaml"
+    current = f"blueprint:\n  name: Current\n  domain: automation\n  source_url: {source_url}\n"
+    bp_file.write_text(current, encoding="utf-8")
+    (bp_dir / "bp.yaml.bak.1").write_text(current.replace("Current", "Backup"), encoding="utf-8")
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": source_url,
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": BlueprintFileStore._hash_file(path),
+        }
+    }
+    monkeypatch.setattr(
+        coordinator.hass.config,
+        "path",
+        lambda *parts: os.path.join(str(tmp_path), *parts),
+    )
+
+    seen_at_worker: dict[str, object] = {}
+
+    def failing_execute(*_args, **_kwargs):
+        """Simulate a pre-commit restore worker failure."""
+        seen_at_worker["staged"] = copy.deepcopy(coordinator._staged_sources)
+        seen_at_worker["pending"] = dict(coordinator._pending_reloads)
+        seen_at_worker["durable"] = copy.deepcopy(coordinator._durable_payload)
+        return (False, "system_error", 0)
+
+    with patch.object(
+        BlueprintUpdateCoordinator, "_execute_restore_file", staticmethod(failing_execute)
+    ):
+        result = await coordinator.async_restore_blueprint(path)
+
+    # The intent (and its pending reload) existed before the worker ran.
+    staged_seen = seen_at_worker.get("staged")
+    assert isinstance(staged_seen, dict)
+    assert staged_seen["automation/bp.yaml"]["finalize_on_match"] is True
+    assert seen_at_worker.get("pending")
+    durable = seen_at_worker["durable"]
+    assert isinstance(durable, dict)
+    assert durable[STORAGE_KEY_STAGED_METADATA] == staged_seen
+    assert durable["pending_reload_domains"] == ["automation"]
+    assert result["success"] is False
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+    assert FunctionalDomain.AUTOMATION not in coordinator._pending_reloads
+    assert "automation/bp.yaml" not in coordinator._durable_payload.get(
+        STORAGE_KEY_STAGED_METADATA, {}
+    )
+    assert coordinator._durable_payload["pending_reload_domains"] == []
+    assert "automation" not in coordinator._durable_payload.get("pending_reload_details", {})
+    assert bp_file.read_text(encoding="utf-8") == current
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "save_failed", "superseded"])
+async def test_auto_update_committed_failure_retries_finalization(coordinator, tmp_path, outcome):
+    """Retry the actual committed revision and notify only after a confirmed write."""
+    rel = "automation/bp.yaml"
+    bp_file = tmp_path / "blueprints" / rel
+    bp_file.parent.mkdir(parents=True)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._fire_update_event = MagicMock()
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    original = BlueprintFileStore._hash_file(path)
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": rel,
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": original,
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+    attempts = 0
+
+    async def save(payload):
+        """Reject the first publishing write after the worker has committed."""
+        nonlocal attempts
+        if payload.get(STORAGE_KEY_STAGED_METADATA, {}).get(rel, {}).get("publishing"):
+            attempts += 1
+            if attempts == 1 or outcome == "save_failed":
+                raise OSError("disk full")
+
+    executor = coordinator.hass.async_add_executor_job
+    overlapped = False
+
+    async def overlap_retry(target, *args, **kwargs):
+        """Run competing work at the retry's active-file verification boundary."""
+        nonlocal overlapped
+        if attempts and not overlapped and target is BlueprintFileStore.hash_file_if_regular:
+            overlapped = True
+            if outcome == "superseded":
+                coordinator._bump_file_revision(os.path.realpath(path))
+                info["local_file_hash"] = "newest-hash"
+                info["remote_hash"] = "newest-remote-hash"
+            else:
+                await coordinator._async_update_data()
+                assert rel in coordinator._staged_sources
+                assert path not in coordinator._start_background_refresh.call_args.args[0]
+        return await executor(target, *args, **kwargs)
+
+    coordinator.hass.async_add_executor_job = overlap_retry
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    results_to_notify: list[str] = []
+    updated_domains: set[str] = set()
+    content = "blueprint:\n  name: New\n  domain: automation\n"
+    remote_hash = hash_content(content, "https://example.com/bp.yaml")
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        content,
+        [],
+        results_to_notify,
+        updated_domains,
+        remote_hash=remote_hash,
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    assert overlapped
+    assert attempts == (1 if outcome == "superseded" else 2)
+    if outcome == "success":
+        coordinator._fire_update_event.assert_called_once()
+        assert info["updatable"] is False
+        assert info["local_file_hash"] == BlueprintFileStore._hash_file(path)
+        assert info["remote_hash"] == remote_hash
+        assert info["remote_content"] is None
+        assert results_to_notify == ["New"]
+        assert FunctionalDomain.AUTOMATION in updated_domains
+        return
+    coordinator._fire_update_event.assert_not_called()
+    if outcome == "superseded":
+        assert info["local_file_hash"] == "newest-hash"
+        assert info["remote_hash"] == "newest-remote-hash"
+    else:
+        assert info["updatable"] is True
+        assert info["update_blocking_reason"] == BlueprintBlockingReason.SYSTEM_ERROR
+        assert info["local_file_hash"] == original
+    assert results_to_notify == []
+    assert updated_domains == set()
+
+
+@pytest.mark.asyncio
+async def test_auto_update_committed_unverified_is_not_success(coordinator, tmp_path):
+    """Committed without a verified result keeps recovery, stamps nothing."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": "automation/bp.yaml",
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+
+    def committed_unverified(*_args, **kwargs):
+        """Mark commit without verification, then fail like the worker."""
+        progress = kwargs["install_progress"]
+        progress.committed = True
+        progress.file_result = None
+        raise HomeAssistantError("Blueprint replacement committed but could not be verified")
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=committed_unverified)
+    coordinator.async_reconcile_reload_services = AsyncMock(return_value=set())
+    results_to_notify: list[str] = []
+    updated_domains: set[str] = set()
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        results_to_notify,
+        updated_domains,
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    coordinator.async_reconcile_reload_services.assert_awaited_once()
+    assert info["remote_hash"] == "original-remote-hash"
+    assert info["local_file_hash"] == "old-hash"
+    assert results_to_notify == []
+    assert updated_domains == set()
+
+
+@pytest.mark.asyncio
+async def test_pending_reload_generation_not_reused_after_rollback(coordinator):
+    """Rollback cannot make a later request reuse a captured generation."""
+    domain = str(FunctionalDomain.AUTOMATION)
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(domain, "automation/a.yaml")
+        first_generation = coordinator._pending_reloads[domain].generation
+    # Rollback removes the entry while a dispatch captured its generation.
+    coordinator._pending_reloads.pop(domain)
+    async with coordinator._save_lock:
+        coordinator._record_pending_reload_locked(domain, "automation/b.yaml")
+        second_generation = coordinator._pending_reloads[domain].generation
+    assert second_generation != first_generation
+    assert second_generation > first_generation
+
+
+@pytest.mark.asyncio
+async def test_pending_consumer_baseline_survives_empty_resnapshot(coordinator):
+    """A stored consumer baseline keeps recovery pending while lookup is empty."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"automation/a.yaml"}),
+        3,
+        frozenset({"automation/a.yaml"}),
+        {"automation/a.yaml": frozenset({"template.x"})},
+    )
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    assert await coordinator._has_unavailable_reload_consumers(FunctionalDomain.AUTOMATION) is True
+    # An explicit empty snapshot (script path) must not clear the baseline.
+    assert (
+        await coordinator._has_unavailable_reload_consumers(
+            FunctionalDomain.AUTOMATION, {"automation/a.yaml": ()}
+        )
+        is True
+    )
+    from types import SimpleNamespace
+
+    coordinator.hass.states = MagicMock(get=MagicMock(return_value=SimpleNamespace(state="on")))
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["template.x"])
+    assert await coordinator._has_unavailable_reload_consumers(FunctionalDomain.AUTOMATION) is False
+    # A different consumer set that drops the baseline consumer still counts.
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["template.y"])
+    assert await coordinator._has_unavailable_reload_consumers(FunctionalDomain.AUTOMATION) is True
+
+
+@pytest.mark.asyncio
+async def test_promotion_clears_stale_remote_fields_from_row(coordinator):
+    """Promoted rows drop old-source validators and keep scanned local hashes."""
+    rel = "automation/bp.yaml"
+    path = f"/config/blueprints/{rel}"
+    coordinator._persisted_metadata = {
+        rel: {"source_url": "https://old.example/bp.yaml", "local_file_hash": "h1", "etag": "e1"}
+    }
+    coordinator._staged_sources = {
+        rel: {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": "h2",
+            "etag": "staged-etag",
+            "finalize_on_match": True,
+        }
+    }
+    prev = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh1",
+        "local_file_hash": "h1",
+        "etag": "old-etag",
+        "remote_hash": "old-remote",
+        "remote_content": "cached-old",
+        "invalid_remote_hash": "bad",
+    }
+    info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh2",
+        "local_file_hash": "h2",
+    }
+    result = coordinator._handle_source_url_change(path, info, prev, staged_verified=True)
+    assert result["source_url"] == "https://new.example/bp.yaml"
+    for field_name in (
+        "remote_hash",
+        "etag",
+        "last_modified",
+        "remote_content",
+        "invalid_remote_hash",
+        "last_error",
+    ):
+        assert result[field_name] is None
+    assert result["local_hash"] == "lh2"
+    assert result["local_file_hash"] == "h2"
+    assert coordinator._pending_reloads["automation"].paths is not None
+
+
+def _scan_reconcile_setup(coordinator, scans):
+    """Reset persisted/staged state for one scan-reconciliation case."""
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml", "local_file_hash": "h1"}
+    }
+    coordinator._staged_sources = scans
+
+
+@pytest.mark.asyncio
+async def test_staged_drift_declaring_staged_source_reconciles(coordinator):
+    """A drifted revision declaring the staged source is not held forever."""
+    rel = "automation/bp.yaml"
+    _scan_reconcile_setup(
+        coordinator,
+        {rel: {"source_url": "https://new.example/bp.yaml", "local_file_hash": "h2"}},
+    )
+    prev = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh1",
+        "local_file_hash": "h1",
+    }
+    info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh3",
+        "local_file_hash": "h3",
+    }
+    result = coordinator._handle_source_url_change(f"/config/blueprints/{rel}", info, prev)
+    assert rel not in coordinator._staged_sources
+    assert result["source_url"] == "https://new.example/bp.yaml"
+    assert result["updatable"] is False
+    # Validators from the confirmed entry are cleared by the drift path.
+    assert coordinator._persisted_metadata.get(rel, {}).get("local_file_hash") != "h1"
+
+
+@pytest.mark.parametrize("publishing", [True, False])
+async def test_scan_waits_for_recovery_save(coordinator, tmp_path, publishing):
+    """A verified file alone cannot release the staged source for refresh."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    old = "https://old.example/bp.yaml"
+    new = "https://new.example/bp.yaml"
+    target.write_text(
+        f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {new}\n",
+        encoding="utf-8",
+    )
+    path = str(target)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    persisted = {"source_url": new if publishing else old, "etag": "stale", "remote_hash": "stale"}
+    marker = {
+        "source_url": new,
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+        "finalize_on_match": True,
+        "publishing": publishing,
+        "previous_source_url": old,
+    }
+    coordinator._persisted_metadata[rel] = dict(persisted)
+    coordinator._staged_sources[rel] = dict(marker)
+    with patch.object(BlueprintFileStore, "confirm_file_commit", return_value=False):
+        rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == old
+    assert rows[path]["etag"] is rows[path]["remote_hash"] is None
+    coordinator._store.async_save = AsyncMock(side_effect=OSError("disk full"))
+    rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == old
+    assert coordinator._persisted_metadata[rel] == persisted
+    assert coordinator._staged_sources[rel] == marker
+    assert not coordinator._pending_reloads
+    assert path not in coordinator._start_background_refresh.call_args.args[0]
+
+    coordinator._store.async_save = AsyncMock(side_effect=[None, OSError("seal failed")])
+    rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == old
+    assert coordinator._durable_payload[STORAGE_KEY_STAGED_METADATA][rel]["publishing"]
+    assert path not in coordinator._start_background_refresh.call_args.args[0]
+
+    coordinator._store.async_save = AsyncMock()
+    rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == new
+    assert coordinator._store.async_save.call_args.args[0]["metadata"][rel]["source_url"] == new
+    assert rel not in coordinator._durable_payload.get(STORAGE_KEY_STAGED_METADATA, {})
+    assert rel not in coordinator._staged_sources
+    assert rel in coordinator._pending_reloads["automation"].paths
+    assert path in coordinator._start_background_refresh.call_args.args[0]
+
+
+async def test_recovery_save_drift_rejects_unchanged_declaration(coordinator, tmp_path):
+    """An edit during recovery must not become an ordinary source switch next scan."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    path = str(target)
+    old = "https://old.example/bp.yaml"
+    new = "https://new.example/bp.yaml"
+    content = f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {new}\n"
+    target.write_text(content, encoding="utf-8")
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._persisted_metadata[rel] = {"source_url": old}
+    coordinator._staged_sources[rel] = {
+        "source_url": new,
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+        "finalize_on_match": True,
+    }
+
+    async def edit_during_save(payload):
+        """Keep the candidate declaration but change the reviewed bytes."""
+        if payload["metadata"][rel]["source_url"] == new:
+            target.write_text(content.replace("Test", "Edited"), encoding="utf-8")
+
+    coordinator._store.async_save = AsyncMock(side_effect=edit_during_save)
+    await coordinator._async_update_data()
+    marker = coordinator._staged_sources[rel]
+    assert marker["rejected_local_file_hash"] == BlueprintFileStore._hash_file(path)
+    assert coordinator._durable_payload[STORAGE_KEY_STAGED_METADATA][rel] == marker
+    assert coordinator._durable_payload["metadata"][rel]["source_url"] == old
+    assert (await coordinator._async_update_data())[path]["source_url"] == old
+    assert coordinator._start_background_refresh.call_args.args[0][path]["source_url"] == old
+
+
+@pytest.mark.parametrize("marker_kind", ["unverified", "finalize_on_match"])
+async def test_staged_marker_promotes_on_durable_match(
+    coordinator, tmp_path, monkeypatch, marker_kind
+):
+    """A later scan promotes a committed revision only after syncing its directory."""
+    from custom_components.blueprints_updater import file_store
+    from custom_components.blueprints_updater.exceptions import FileReplacementVerificationError
+
+    rel = "automation/bp.yaml"
+    source = "https://new.example/bp.yaml"
+    bp_file = tmp_path / "blueprints" / rel
+    bp_file.parent.mkdir(parents=True)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    prev = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh1",
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+    }
+    coordinator.data[path] = prev
+    real_install = BlueprintFileStore.install
+
+    def _install_and_fail_verification(*args, **kwargs):
+        """Commit real bytes before reporting a verification failure."""
+        real_install(*args, **kwargs)
+        raise FileReplacementVerificationError("committed but unverified")
+
+    with (
+        patch.object(BlueprintFileStore, "install", side_effect=_install_and_fail_verification),
+        pytest.raises(HomeAssistantError, match="committed but could not be verified"),
+    ):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: New\n  domain: automation\n",
+            source_url=source,
+            prefer_source_url=True,
+            reload_services=False,
+            backup=False,
+        )
+    marker = coordinator._staged_sources[rel]
+    assert marker["unverified"] is True
+    assert "finalize_on_match" not in marker
+    if marker_kind == "finalize_on_match":
+        marker.pop("unverified")
+        marker["finalize_on_match"] = True
+    with monkeypatch.context() as fault:
+        fail_sync = MagicMock(side_effect=OSError("sync still failing"))
+        fault.setattr(file_store, "_fsync_dir", fail_sync)
+        result = await coordinator._async_update_data()
+        fail_sync.assert_called_once_with(str(bp_file.parent))
+    assert result[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources[rel] == marker
+
+    committed = bp_file.read_bytes()
+    sync_dir = file_store._fsync_dir
+
+    def edit_during_sync(directory):
+        """Change the active hash after the scan but before recovery verifies it."""
+        synced = sync_dir(directory)
+        bp_file.write_bytes(committed.replace(b"name: New", b"name: Edited"))
+        return synced
+
+    with monkeypatch.context() as fault:
+        fault.setattr(file_store, "_fsync_dir", edit_during_sync)
+        assert not BlueprintFileStore.confirm_file_commit(path, marker["local_file_hash"])
+        assert b"name: Edited" in bp_file.read_bytes()
+        bp_file.write_bytes(committed)
+        result = await coordinator._async_update_data()
+    assert result[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources[rel] == marker
+    bp_file.write_bytes(committed)
+
+    result = await coordinator._async_update_data()
+    assert result[path]["source_url"] == "https://new.example/bp.yaml"
+    assert rel not in coordinator._staged_sources
+    assert coordinator._persisted_metadata[rel]["source_url"] == "https://new.example/bp.yaml"
+
+    # Readable non-matching bytes supersede the unverified candidate:
+    # the marker drops and the confirmed source resumes.
+    _scan_reconcile_setup(
+        coordinator,
+        {
+            rel: {
+                "source_url": "https://new.example/bp.yaml",
+                "local_file_hash": "h2",
+                "unverified": True,
+            }
+        },
+    )
+    drifted = {
+        **result[path],
+        "local_file_hash": "h3",
+        "source_url": "https://old.example/bp.yaml",
+    }
+    result2 = coordinator._handle_source_url_change(f"/config/blueprints/{rel}", drifted, prev)
+    assert result2["source_url"] == "https://old.example/bp.yaml"
+    assert rel not in coordinator._staged_sources
+
+    # An unreadable file (no hash) keeps the unverified marker.
+    _scan_reconcile_setup(
+        coordinator,
+        {
+            rel: {
+                "source_url": "https://new.example/bp.yaml",
+                "local_file_hash": "h2",
+                "unverified": True,
+            }
+        },
+    )
+    unreadable = {**drifted, "local_file_hash": None}
+    coordinator._handle_source_url_change(f"/config/blueprints/{rel}", unreadable, prev)
+    assert rel in coordinator._staged_sources
+
+
+@pytest.mark.asyncio
+async def test_publishing_marker_scan_restores_previous_on_drift(coordinator):
+    """Crash-before-reverify restores the old association when bytes drifted."""
+    rel = "automation/bp.yaml"
+    # Durable crash state: candidate persisted, publishing marker retained.
+    coordinator._persisted_metadata = {
+        rel: {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": "h2",
+            "etag": "candidate-etag",
+        }
+    }
+    coordinator._staged_sources = {
+        rel: {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": "h2",
+            "publishing": True,
+            "previous_source_url": "https://old.example/bp.yaml",
+            "previous_local_file_hash": "h1",
+        }
+    }
+    prev = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh2",
+        "local_file_hash": "h2",
+    }
+    info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh3",
+        "local_file_hash": "h3",
+    }
+    result = coordinator._handle_source_url_change(f"/config/blueprints/{rel}", info, prev)
+    # The rejection stays bound to the observed revision and candidate
+    # source so the next scan cannot re-accept the unchanged declaration.
+    assert coordinator._staged_sources[rel]["rejected_source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert coordinator._staged_sources[rel]["rejected_local_file_hash"] == "h3"
+    assert coordinator._persisted_metadata[rel]["source_url"] == ("https://old.example/bp.yaml")
+    assert coordinator._persisted_metadata[rel].get("local_file_hash") != "h2"
+    assert "etag" not in coordinator._persisted_metadata[rel]
+    assert result["source_url"] == "https://old.example/bp.yaml"
+
+    # Exact staged bytes on scan prove the candidate: it is adopted.
+    coordinator._persisted_metadata[rel] = {
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h2",
+    }
+    coordinator._staged_sources[rel] = {
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h2",
+        "publishing": True,
+        "previous_source_url": "https://old.example/bp.yaml",
+        "previous_local_file_hash": "h1",
+    }
+    exact_info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh2",
+        "local_file_hash": "h2",
+    }
+    exact_result = coordinator._handle_source_url_change(
+        f"/config/blueprints/{rel}", exact_info, prev
+    )
+    assert exact_result["source_url"] == "https://new.example/bp.yaml"
+    assert rel not in coordinator._staged_sources
+    assert coordinator._persisted_metadata[rel]["source_url"] == ("https://new.example/bp.yaml")
+
+    # Drifted candidate declaring the new source still rolls back: ordinary
+    # source-change handling must not re-publish the rejected candidate.
+    coordinator._persisted_metadata[rel] = {
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h2",
+        "etag": "candidate-etag",
+    }
+    coordinator._staged_sources[rel] = {
+        "source_url": "https://new.example/bp.yaml",
+        "local_file_hash": "h2",
+        "publishing": True,
+        "previous_source_url": "https://old.example/bp.yaml",
+        "previous_local_file_hash": "h1",
+    }
+    drifted_declared_info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh3",
+        "local_file_hash": "h3",
+    }
+    drifted_result = coordinator._handle_source_url_change(
+        f"/config/blueprints/{rel}", drifted_declared_info, prev
+    )
+    assert drifted_result["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources[rel]["rejected_source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert coordinator._persisted_metadata[rel]["source_url"] == ("https://old.example/bp.yaml")
+    assert coordinator._persisted_metadata[rel]["local_file_hash"] == "h1"
+
+    # The next ordinary scan of the same unchanged file keeps the
+    # confirmed source instead of re-accepting the rejected declaration.
+    second_result = coordinator._handle_source_url_change(
+        f"/config/blueprints/{rel}", drifted_declared_info, drifted_result
+    )
+    assert second_result["source_url"] == "https://old.example/bp.yaml"
+    assert second_result["updatable"] is False
+    assert coordinator._staged_sources[rel]["rejected_local_file_hash"] == "h3"
+    assert coordinator._persisted_metadata[rel]["local_file_hash"] == "h1"
+
+    # A deliberate edit to a new revision supersedes the rejection and
+    # resumes ordinary source-change handling.
+    edited_info = {**drifted_declared_info, "local_hash": "lh4", "local_file_hash": "h4"}
+    edited_result = coordinator._handle_source_url_change(
+        f"/config/blueprints/{rel}", edited_info, second_result
+    )
+    assert rel not in coordinator._staged_sources
+    assert edited_result["source_url"] == "https://new.example/bp.yaml"
+
+
+async def test_source_rejection_allows_refresh_and_is_pruned_on_deletion(coordinator, tmp_path):
+    """A durable source verdict neither blocks confirmed updates nor protects absent files."""
+    rel = "automation/bp.yaml"
+    bp_file = tmp_path / "blueprints" / rel
+    bp_file.parent.mkdir(parents=True)
+    bp_file.write_text(
+        "blueprint:\n  name: Test\n  domain: automation\n"
+        "  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    _scan_reconcile_setup(
+        coordinator,
+        {
+            rel: {
+                "rejected_source_url": "https://new.example/bp.yaml",
+                "rejected_local_file_hash": BlueprintFileStore._hash_file(str(bp_file)),
+                "previous_source_url": "https://old.example/bp.yaml",
+            }
+        },
+    )
+    coordinator._start_background_refresh = MagicMock()
+
+    await coordinator._async_update_data()
+
+    queue = coordinator._start_background_refresh.call_args.args[0]
+    assert queue[str(bp_file)]["source_url"] == "https://old.example/bp.yaml"
+    assert rel in coordinator._staged_sources
+
+    bp_file.unlink()
+    with patch.object(
+        coordinator, "_async_delete_withdrawn_issue_by_relative_path"
+    ) as delete_issue:
+        await coordinator._async_prune_stale_metadata(set())
+    delete_issue.assert_called_once()
+    await coordinator._async_save_metadata(force=True)
+    assert rel not in coordinator._persisted_metadata
+    assert rel not in coordinator._staged_sources
+    assert STORAGE_KEY_STAGED_METADATA not in coordinator._durable_payload
+
+
+async def test_unconfirmed_deletion_survives_reload(coordinator, tmp_path):
+    """A completed reload cannot retire an unconfirmed directory unlink."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    await coordinator.async_record_pending_reload("automation", rel, deleting=True)
+    coordinator.hass.services.has_service.return_value = True
+    _confirm_reloads(coordinator.hass)
+    assert await coordinator.async_reconcile_reload_services(["automation"]) == set()
+    coordinator.hass.services.async_call.assert_awaited_once()
+    assert coordinator._durable_payload["pending_reload_domains"] == []
+    assert not coordinator._durable_payload.get("pending_reload_details")
+    assert coordinator._durable_payload["pending_deletions"] == [rel]
+    with patch.object(coordinator, "_async_delete_withdrawn_issue_by_relative_path") as delete:
+        with patch("custom_components.blueprints_updater.file_store._fsync_dir", return_value=None):
+            await coordinator._async_prune_stale_metadata(set())
+        delete.assert_not_called()
+        assert rel in coordinator._pending_deletions
+        backup = target.with_name("bp.yaml.bak.1")
+        backup.write_bytes(b"backup")
+        await coordinator._async_prune_stale_metadata(set())
+        delete.assert_not_called()
+        assert rel in coordinator._pending_deletions
+        backup.unlink()
+        target.parent.rmdir()
+        await coordinator._async_prune_stale_metadata(set())
+        delete.assert_called_once()
+    assert rel not in coordinator._pending_deletions
+
+
+@pytest.mark.asyncio
+async def test_backup_claim_preserves_withdrawn_repair_after_reload(coordinator, tmp_path):
+    """An absent file with no reload pending can still need backup cleanup."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    claim = target.with_name(".bp.yaml.bak.1.abcdefgh.delete")
+    claim.write_bytes(b"backup")
+    assert not BlueprintFileStore.confirm_deletion(str(target))
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._persisted_metadata = {rel: {"source_url": "https://example.com/bp.yaml"}}
+    with patch.object(coordinator, "_async_delete_withdrawn_issue_by_relative_path") as delete:
+        await coordinator._async_prune_stale_metadata(set())
+        await coordinator._async_save_metadata(force=True)
+        delete.assert_not_called()
+        assert rel in coordinator._durable_payload["metadata"]
+        claim.unlink()
+        await coordinator._async_prune_stale_metadata(set())
+        delete.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_normal_install_finalize_failure_keeps_recovery_state(
+    coordinator, tmp_path, monkeypatch
+):
+    """A committed install whose finalize fails keeps intent and pending reload."""
+    path = tmp_path / "test.yaml"
+    original = "blueprint:\n  name: Original\n  domain: automation\n"
+    replacement = "blueprint:\n  name: Replacement\n  domain: automation\n"
+    path.write_text(original, encoding="utf-8")
+    coordinator.data[str(path)] = {
+        "name": "Original",
+        "relative_path": "automation/test.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "source_url": None,
+        "local_hash": hash_content(original),
+        "local_file_hash": hash_content(original),
+    }
+    seen: dict[str, object] = {}
+    real_install = BlueprintFileStore.install
+    real_save = coordinator._store.async_save
+    persisted_payloads: list[object] = []
+
+    async def _capturing_save(payload):
+        """Record each persisted Store payload, then delegate."""
+        persisted_payloads.append(copy.deepcopy(payload))
+        await real_save(payload)
+
+    coordinator._store.async_save = _capturing_save
+
+    def capturing_install(*args, **kwargs):
+        """Record coordinator state at worker start, then delegate."""
+        seen["inflight"] = dict(coordinator._inflight_counts)
+        seen["staged"] = copy.deepcopy(coordinator._staged_sources)
+        seen["pending"] = dict(coordinator._pending_reloads)
+        seen["payload"] = persisted_payloads[-1] if persisted_payloads else None
+        return real_install(*args, **kwargs)
+
+    monkeypatch.setattr(BlueprintFileStore, "install", staticmethod(capturing_install))
+    coordinator._async_finalize_blueprint_install = AsyncMock(
+        side_effect=HomeAssistantError("Failed to save blueprint metadata: disk full")
+    )
+
+    with pytest.raises(HomeAssistantError, match="disk full"):
+        await coordinator.async_install_blueprint(
+            str(path), replacement, reload_services=False, backup=False
+        )
+
+    assert path.read_text(encoding="utf-8") == replacement
+    # Intent and pending reload were durable before the worker ran.
+    staged_seen = seen["staged"]
+    assert isinstance(staged_seen, dict)
+    assert staged_seen["automation/test.yaml"]["finalize_on_match"] is True
+    assert seen["pending"]
+    # The last persisted payload already carried intent + pending reload.
+    seen_payload = seen["payload"]
+    assert isinstance(seen_payload, dict)
+    payload_staged = seen_payload["staged_metadata"]
+    assert payload_staged["automation/test.yaml"]["finalize_on_match"] is True
+    payload_pending = seen_payload["pending_reload_details"]
+    assert "automation/test.yaml" in payload_pending["automation"]["paths"]
+    inflight_seen = seen["inflight"]
+    assert isinstance(inflight_seen, dict)
+    assert os.path.realpath(str(path)) in inflight_seen
+    # Committed locally (no install_progress passed): recovery retained.
+    assert coordinator._staged_sources["automation/test.yaml"]["finalize_on_match"] is True
+    assert coordinator._pending_reloads
+    assert coordinator._inflight_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_install_finalize_revision_mismatch_keeps_recovery_state(
+    coordinator, tmp_path, monkeypatch
+):
+    """A mismatch raised after commit must not roll back reload recovery.
+
+    The finalize hash read can itself raise ``FileRevisionMismatchError``
+    when the file changes during the read. The worker already committed,
+    so the pre-worker staged intent and pending reload stay durable and
+    the failure surfaces as a finalization ``HomeAssistantError``.
+    """
+    path = tmp_path / "test.yaml"
+    original = "blueprint:\n  name: Original\n  domain: automation\n"
+    replacement = "blueprint:\n  name: Replacement\n  domain: automation\n"
+    path.write_text(original, encoding="utf-8")
+    coordinator.data[str(path)] = {
+        "name": "Original",
+        "relative_path": "automation/test.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "source_url": None,
+        "local_hash": hash_content(original),
+        "local_file_hash": hash_content(original),
+    }
+    coordinator._async_finalize_blueprint_install = AsyncMock(
+        side_effect=FileRevisionMismatchError("changed while hashing")
+    )
+
+    with pytest.raises(HomeAssistantError, match="committed but install finalization failed"):
+        await coordinator.async_install_blueprint(
+            str(path), replacement, reload_services=False, backup=False
+        )
+
+    assert path.read_text(encoding="utf-8") == replacement
+    assert coordinator._staged_sources["automation/test.yaml"]["finalize_on_match"] is True
+    assert coordinator._pending_reloads
+    assert coordinator._inflight_counts == {}
+
+
+@pytest.mark.asyncio
+async def test_publish_live_row_unchanged_during_candidate_save(coordinator, tmp_path):
+    """Readers see the confirmed source until the second hash verifies."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    observed: list[tuple[object, object]] = []
+    real_save = coordinator._store.async_save
+
+    async def _capturing_save(payload):
+        """Record live row source at save time, then delegate."""
+        metadata = payload.get("metadata") if isinstance(payload, dict) else None
+        entry = metadata.get("automation/bp.yaml") if isinstance(metadata, dict) else None
+        observed.append(
+            (
+                entry.get("source_url") if isinstance(entry, dict) else None,
+                coordinator.data[path].get("source_url"),
+            )
+        )
+        await real_save(payload)
+
+    coordinator._store.async_save = _capturing_save
+    file_hash = BlueprintFileStore._hash_file(path)
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        await coordinator._async_publish_source_locked(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+        )
+
+    assert observed[0] == ("https://new.example/bp.yaml", "https://old.example/bp.yaml")
+    assert coordinator.data[path]["source_url"] == "https://new.example/bp.yaml"
+
+
+@pytest.mark.asyncio
+async def test_publish_success_preserves_dismissal_changed_during_verify(coordinator, tmp_path):
+    """A dismissal landed during re-verification survives publication."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    old_dismissal = {
+        "dismissed_at_hash": "old-hash",
+        "dismissed_at_ha_version": "2024.12.0",
+        "issue_id": "issue-1",
+    }
+    new_dismissal = {
+        "dismissed_at_hash": file_hash,
+        "dismissed_at_ha_version": "2026.12.0",
+        "issue_id": "issue-1",
+    }
+    coordinator.data[path]["dismissed_warning"] = old_dismissal
+    coordinator._persisted_metadata["automation/bp.yaml"]["dismissed_warning"] = old_dismissal
+    real_executor = coordinator.hass.async_add_executor_job
+    started = asyncio.Event()
+    release = asyncio.Event()
+    hash_calls = {"count": 0}
+
+    async def _gated_executor(fn, *args):
+        """Pause only the second (post-publish) hash verification."""
+        if getattr(fn, "__name__", "") == "hash_file_if_regular":
+            hash_calls["count"] += 1
+            if hash_calls["count"] == 2:
+                started.set()
+                await release.wait()
+        return await real_executor(fn, *args)
+
+    coordinator.hass.async_add_executor_job = _gated_executor
+
+    async def _publish() -> None:
+        """Publish under the per-path transaction."""
+        async with coordinator._file_store.transaction(os.path.realpath(path)):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    task = asyncio.create_task(_publish())
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await coordinator.async_set_dismissed_warning("automation/bp.yaml", path, new_dismissal)
+    finally:
+        release.set()
+    await asyncio.wait_for(task, timeout=10)
+
+    assert coordinator.data[path]["source_url"] == "https://new.example/bp.yaml"
+    assert coordinator.data[path]["dismissed_warning"] == new_dismissal
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["dismissed_warning"] == (
+        new_dismissal
+    )
+
+
+@pytest.mark.asyncio
+async def test_options_disable_during_enable_refresh_skips_forced_guard(coordinator):
+    """A stale enable task must not schedule a forced pass after disable."""
+    from custom_components.blueprints_updater import async_update_options
+    from custom_components.blueprints_updater.const import (
+        CONF_CHECK_COMPATIBILITY,
+        DOMAIN,
+    )
+
+    entry = coordinator.config_entry
+    entry.options = {CONF_CHECK_COMPATIBILITY: False}
+    entry.data = {}
+    coordinator._check_compatibility_cached = coordinator.check_compatibility
+    coordinator.hass.data[DOMAIN] = {"coordinators": {entry.entry_id: coordinator}}
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+    refresh_calls = 0
+
+    async def _gated_refresh():
+        """Block only the first (enable) refresh until released."""
+        nonlocal refresh_calls
+        refresh_calls += 1
+        if refresh_calls == 1:
+            refresh_started.set()
+            await release_refresh.wait()
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=_gated_refresh)
+    coordinator.async_schedule_post_update_compatibility_guard = MagicMock()
+    coordinator.async_cancel_post_update_compatibility_guard = AsyncMock()
+    coordinator.async_clear_incompatibility_issues = MagicMock()
+
+    entry.options[CONF_CHECK_COMPATIBILITY] = True
+    enable_task = asyncio.create_task(async_update_options(coordinator.hass, entry))
+    try:
+        await asyncio.wait_for(refresh_started.wait(), timeout=10)
+        entry.options[CONF_CHECK_COMPATIBILITY] = False
+        await async_update_options(coordinator.hass, entry)
+        coordinator.async_clear_incompatibility_issues.assert_called_once()
+    finally:
+        release_refresh.set()
+        try:
+            await asyncio.wait_for(enable_task, timeout=10)
+        except TimeoutError:
+            enable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await enable_task
+            raise
+
+    coordinator.async_schedule_post_update_compatibility_guard.assert_not_called()
+    assert coordinator._check_compatibility_cached is False
+
+
+@pytest.mark.asyncio
+async def test_options_reenable_during_disable_cancel_keeps_issues(coordinator):
+    """A stale disable must not clear issues after checks are re-enabled."""
+    from custom_components.blueprints_updater import async_update_options
+    from custom_components.blueprints_updater.const import (
+        CONF_CHECK_COMPATIBILITY,
+        DOMAIN,
+    )
+
+    entry = coordinator.config_entry
+    entry.options = {CONF_CHECK_COMPATIBILITY: True}
+    entry.data = {}
+    coordinator._check_compatibility_cached = coordinator.check_compatibility
+    coordinator.hass.data[DOMAIN] = {"coordinators": {entry.entry_id: coordinator}}
+    cancel_started = asyncio.Event()
+    release_cancel = asyncio.Event()
+
+    async def _gated_cancel():
+        """Pause the disable callback inside guard cancellation."""
+        cancel_started.set()
+        await release_cancel.wait()
+
+    coordinator.async_cancel_post_update_compatibility_guard = AsyncMock(side_effect=_gated_cancel)
+    coordinator.async_clear_incompatibility_issues = MagicMock()
+    coordinator.async_request_refresh = AsyncMock()
+    coordinator.async_schedule_post_update_compatibility_guard = MagicMock()
+
+    entry.options[CONF_CHECK_COMPATIBILITY] = False
+    disable_task = asyncio.create_task(async_update_options(coordinator.hass, entry))
+    try:
+        await asyncio.wait_for(cancel_started.wait(), timeout=10)
+        entry.options[CONF_CHECK_COMPATIBILITY] = True
+    finally:
+        release_cancel.set()
+        try:
+            await asyncio.wait_for(asyncio.shield(disable_task), timeout=10)
+        except TimeoutError:
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await disable_task
+            raise
+    assert coordinator.async_clear_incompatibility_issues.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_reload_confirmation_merges_consumer_baseline(coordinator):
+    """The pre-dispatch snapshot is folded into the durable baseline."""
+    from types import SimpleNamespace
+
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    _confirm_reloads(coordinator.hass)
+    coordinator._pending_reloads[str(FunctionalDomain.AUTOMATION)] = _PendingReload(
+        frozenset({"automation/a.yaml"}),
+        1,
+        frozenset({"automation/a.yaml"}),
+    )
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["template.x"])
+    coordinator.hass.states = MagicMock(get=MagicMock(return_value=SimpleNamespace(state="on")))
+
+    confirmed = await coordinator._async_reload_with_confirmation(
+        str(FunctionalDomain.AUTOMATION), "automation_reloaded"
+    )
+
+    assert confirmed is True
+    pending = coordinator._pending_reloads[str(FunctionalDomain.AUTOMATION)]
+    assert pending.consumer_ids == {"automation/a.yaml": frozenset({"template.x"})}
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_baseline_save_skips_reload_dispatch(coordinator):
+    """An unconfirmed baseline save keeps pending and never dispatches."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    _confirm_reloads(coordinator.hass)
+    coordinator._pending_reloads[str(FunctionalDomain.AUTOMATION)] = _PendingReload(
+        frozenset({"automation/a.yaml"}),
+        1,
+        frozenset({"automation/a.yaml"}),
+    )
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["template.x"])
+    coordinator._store.async_save = AsyncMock()
+    coordinator._store.last_write_succeeded = False
+
+    confirmed = await coordinator._async_reload_with_confirmation(
+        str(FunctionalDomain.AUTOMATION), "automation_reloaded"
+    )
+
+    assert confirmed is False
+    coordinator.hass.services.async_call.assert_not_called()
+    assert str(FunctionalDomain.AUTOMATION) in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("domain", ["automation", "script"])
+@pytest.mark.parametrize("change", ["claim", "generation"])
+async def test_reload_rechecks_ownership_under_dispatch_lock(coordinator, domain, change):
+    """A retained claim or new recovery intent defers the service call."""
+    _confirm_reloads(coordinator.hass)
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    await coordinator.async_record_pending_reload(domain, f"{domain}/a.yaml")
+
+    async def check_claims(_domain):
+        """Model a claim or generation change before the final dispatch."""
+        assert coordinator._reload_dispatch_lock.locked()
+        if change == "generation":
+            await coordinator.async_record_pending_reload(domain, f"{domain}/b.yaml")
+        return change == "claim"
+
+    coordinator._async_pending_reload_has_claims = AsyncMock(side_effect=check_claims)
+    assert await coordinator.async_reload_services([domain]) == set()
+    coordinator._async_pending_reload_has_claims.assert_awaited_once_with(domain)
+    coordinator.hass.services.async_call.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_baseline_retries_strict_save_before_dispatch(coordinator):
+    """An in-memory baseline missing from the durable payload is re-saved."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"automation/a.yaml"}),
+        1,
+        frozenset({"automation/a.yaml"}),
+        {"automation/a.yaml": frozenset({"template.x"})},
+    )
+    # The last confirmed payload has no consumer baseline for this path.
+    coordinator._durable_payload = {
+        "metadata": {},
+        "pending_reload_domains": ["automation"],
+        "pending_reload_details": {"automation": {"paths": ["automation/a.yaml"], "generation": 1}},
+    }
+    coordinator._store.async_save = AsyncMock()
+
+    effective = await coordinator._async_merge_reload_consumer_baseline(
+        domain, {"automation/a.yaml": ["template.x"]}
+    )
+
+    # Unchanged in memory, but unconfirmed durably: the strict save retries.
+    coordinator._store.async_save.assert_awaited_once()
+    assert effective["automation/a.yaml"] == frozenset({"template.x"})
+    durable_details = coordinator._durable_payload["pending_reload_details"]["automation"]
+    assert durable_details["consumers"] == {"automation/a.yaml": ["template.x"]}
+
+
+@pytest.mark.asyncio
+async def test_script_reload_merges_consumer_baseline(coordinator):
+    """The script path persists the snapshot baseline before dispatching."""
+    from types import SimpleNamespace
+
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.SCRIPT)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"script/a.yaml"}),
+        1,
+        frozenset({"script/a.yaml"}),
+    )
+    coordinator.hass.services.has_service = MagicMock(return_value=True)
+    baselines_at_dispatch: list[object] = []
+
+    async def _capture_baseline(*_args, **_kwargs):
+        """Record the persisted baseline at dispatch time."""
+        pending_now = coordinator._pending_reloads.get(domain)
+        baselines_at_dispatch.append(
+            dict(pending_now.consumer_ids) if pending_now is not None else None
+        )
+
+    durable_baselines_at_dispatch: list[object] = []
+    original_capture = _capture_baseline
+
+    async def _capture_both_baselines(*_args, **_kwargs):
+        """Record live and durable baselines at dispatch time."""
+        await original_capture(*_args, **_kwargs)
+        durable = coordinator._durable_payload
+        details = (
+            durable.get("pending_reload_details", {}).get(domain, {})
+            if isinstance(durable, dict)
+            else {}
+        )
+        durable_baselines_at_dispatch.append(details.get("consumers") if details else None)
+
+    coordinator.hass.services.async_call = AsyncMock(side_effect=_capture_both_baselines)
+    coordinator.hass.states = MagicMock(get=MagicMock(return_value=SimpleNamespace(state="on")))
+    coordinator._get_blueprint_consumers = MagicMock(
+        side_effect=[["script.x"], ["script.x"], ["script.x"], [], [], []]
+    )
+
+    reloaded = await coordinator.async_reload_services({domain})
+    assert reloaded == {domain}
+    # script.x was already in the durable baseline when reload dispatched.
+    assert baselines_at_dispatch[0] == {"script/a.yaml": frozenset({"script.x"})}
+    assert durable_baselines_at_dispatch[0] == {"script/a.yaml": ["script.x"]}
+    pending = coordinator._pending_reloads[domain]
+    assert pending.consumer_ids == {"script/a.yaml": frozenset({"script.x"})}
+
+    # A retry whose fresh lookup is empty still honors the stored baseline.
+    reloaded_retry = await coordinator.async_reload_services({domain})
+    assert reloaded_retry == set()
+    assert baselines_at_dispatch[1] == {"script/a.yaml": frozenset({"script.x"})}
+
+
+@pytest.mark.asyncio
+async def test_setup_loads_pending_consumer_baseline(coordinator):
+    """Persisted consumer baselines load with pending reload details."""
+    payload = {
+        "metadata": {},
+        "pending_reload_domains": ["automation"],
+        "pending_reload_details": {
+            "automation": {
+                "paths": ["automation/a.yaml"],
+                "generation": 4,
+                "consumers": {"automation/a.yaml": ["template.x", 5, "template.y"]},
+            },
+            "template": {
+                "paths": None,
+                "generation": 2,
+                "consumers": "not-a-dict",
+            },
+        },
+    }
+    coordinator._store.async_load = AsyncMock(return_value=payload)
+
+    await coordinator.async_setup()
+
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    pending = coordinator._pending_reloads.get("automation")
+    assert isinstance(pending, _PendingReload)
+    assert pending.generation == 4
+    assert pending.consumer_ids == {"automation/a.yaml": frozenset({"template.x", "template.y"})}
+    assert coordinator._pending_reload_generations["automation"] == 4
+    template_pending = coordinator._pending_reloads.get("template")
+    assert isinstance(template_pending, _PendingReload)
+    assert template_pending.consumer_ids == {}
+
+
+@pytest.mark.asyncio
+async def test_auto_update_committed_unverified_reconcile_failure_still_handled(
+    coordinator, tmp_path
+):
+    """A failing reload reconcile does not unhandle a committed install."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": "automation/bp.yaml",
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+
+    def committed_unverified(*_args, **kwargs):
+        """Mark commit without verification, then fail like the worker."""
+        progress = kwargs["install_progress"]
+        progress.committed = True
+        progress.file_result = None
+        raise HomeAssistantError("Blueprint replacement committed but could not be verified")
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=committed_unverified)
+    coordinator.async_reconcile_reload_services = AsyncMock(side_effect=RuntimeError("boom"))
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        [],
+        set(),
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    assert info["remote_hash"] == "original-remote-hash"
+    assert info["update_blocking_reason"] == BlueprintBlockingReason.SYSTEM_ERROR
+
+
+@pytest.mark.asyncio
+async def test_auto_update_unverified_error_skips_row_owned_by_newer_install(coordinator, tmp_path):
+    """A newer commit during reconcile owns the row; no stale error stamp."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": "automation/bp.yaml",
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+
+    def committed_unverified(*_args, **kwargs):
+        """Mark commit without verification, then fail like the worker."""
+        progress = kwargs["install_progress"]
+        progress.committed = True
+        progress.file_result = None
+        progress.revision = coordinator._bump_file_revision(os.path.realpath(path))
+        raise HomeAssistantError("Blueprint replacement committed but could not be verified")
+
+    async def reconcile_and_supersede(_domains):
+        """Simulate a newer install owning the row during reconcile."""
+        coordinator._bump_file_revision(os.path.realpath(path))
+        info["local_file_hash"] = "newer-hash"
+        info["updatable"] = False
+        return set()
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=committed_unverified)
+    coordinator.async_reconcile_reload_services = AsyncMock(side_effect=reconcile_and_supersede)
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        [],
+        set(),
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    assert info["local_file_hash"] == "newer-hash"
+    assert info["updatable"] is False
+    assert "update_blocking_reason" not in info
+    assert "auto_update_last_error" not in info
+
+
+def _publish_setup(coordinator, tmp_path):
+    """Set up a publish scenario; return (path, file_hash)."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text(
+        "blueprint:\n  name: New\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "source_url": "https://old.example/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        }
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    return path, BlueprintFileStore._hash_file(path)
+
+
+async def test_reinstall_preserves_pin_and_dismissal(coordinator, tmp_path):
+    """Reinstalling identical bytes preserves independent persisted decisions."""
+    path, _ = _publish_setup(coordinator, tmp_path)
+    rel = "automation/bp.yaml"
+    content = "blueprint:\n  name: Installed\n  domain: automation\n"
+    await coordinator.async_install_blueprint(path, content, reload_services=False, backup=False)
+    decisions = {
+        "pinned": True,
+        "upstream_incompatible_hash": "incompatible",
+        "dismissed_warning": {"hash": coordinator.data[path]["local_file_hash"]},
+    }
+    coordinator.data[path].update(copy.deepcopy(decisions))
+    coordinator._persisted_metadata[rel].update(copy.deepcopy(decisions))
+    await coordinator.async_install_blueprint(path, content, reload_services=False, backup=False)
+    for row in (
+        coordinator.data[path],
+        coordinator._persisted_metadata[rel],
+        coordinator._store.async_save.call_args.args[0]["metadata"][rel],
+    ):
+        assert decisions.items() <= row.items()
+
+
+@pytest.mark.parametrize("fail_completion", [False, True])
+async def test_publication_retirement_failure_keeps_recovery(
+    coordinator, tmp_path, fail_completion
+):
+    """No success or notification before the backend accepts marker retirement."""
+    path, _digest = _publish_setup(coordinator, tmp_path)
+    relative = "automation/bp.yaml"
+    url = "https://new.example/bp.yaml"
+    accepted = []
+
+    async def save(payload):
+        """Accept the publishing marker but fail to confirm its retirement."""
+        if (
+            accepted
+            and STORAGE_KEY_STAGED_METADATA not in payload
+            and ("source_retirement_evidence" not in payload) == fail_completion
+        ):
+            raise OSError("could not retire marker")
+        accepted.append(copy.deepcopy(payload))
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    publication = coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: Installed\n  domain: automation\n",
+        reload_services=False,
+        backup=False,
+        source_url=url,
+        prefer_source_url=True,
+    )
+    with patch.object(coordinator, "async_set_updated_data") as notify:
+        with pytest.raises(HomeAssistantError, match="could not retire marker"):
+            await publication
+        notify.assert_not_called()
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._staged_sources[relative]["publishing"] is True
+    assert accepted[-1][STORAGE_KEY_STAGED_METADATA][relative]["publishing"] is True
+
+
+@pytest.mark.parametrize("during_seal", [False, True])
+async def test_restart_keeps_published_source_after_later_edit(coordinator, tmp_path, during_seal):
+    """The publication itself must seal the new source before returning."""
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    directory = tmp_path / "blueprints" / "automation"
+    directory.mkdir(parents=True)
+    path, _ = _publish_setup(coordinator, directory)
+    url = "https://new.example/bp.yaml"
+    target = Path(path)
+
+    def edit():
+        """Change only the body, retaining the installed source declaration."""
+        target.write_text(
+            target.read_text(encoding="utf-8").replace("Installed", "Edited"), encoding="utf-8"
+        )
+
+    accepted = None
+
+    async def save(payload):
+        """Accept the seal but reject any attempt to compensate it."""
+        nonlocal accepted
+        if accepted is not None:
+            raise OSError("compensation failed")
+        if (
+            STORAGE_KEY_STAGED_METADATA not in payload
+            and "source_retirement_evidence" not in payload
+        ):
+            accepted = copy.deepcopy(payload)
+            if during_seal:
+                edit()
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    install = coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: Installed\n  domain: automation\n",
+        reload_services=False,
+        backup=False,
+        source_url=url,
+        prefer_source_url=True,
+    )
+    with patch.object(coordinator, "_fire_update_event") as announce:
+        if during_seal:
+            with pytest.raises(HomeAssistantError, match="file changed"):
+                await install
+            announce.assert_not_called()
+            coordinator.async_update_listeners.assert_called_once()
+            assert coordinator.data[path]["source_url"] == url
+            assert not coordinator.data[path].get("local_file_hash")
+        else:
+            await install
+            announce.assert_called_once()
+    assert accepted is not None
+    assert accepted["metadata"]["automation/bp.yaml"]["source_url"] == url
+    assert "source_retirement_evidence" not in accepted
+    if not during_seal:
+        edit()
+    assert "Edited" in target.read_text(encoding="utf-8")
+    coordinator._store.async_save = AsyncMock()
+    coordinator._store.async_load = AsyncMock(return_value=accepted)
+    coordinator._start_background_refresh = MagicMock()
+    coordinator.data = {}
+    await coordinator.async_setup()
+    assert (await coordinator._async_update_data())[path]["source_url"] == url
+    assert coordinator._start_background_refresh.call_args.args[0][path]["source_url"] == url
+
+
+async def test_restart_rejects_retirement_when_file_changed_and_rollback_failed(
+    coordinator, tmp_path
+):
+    """The last accepted write can recover without the tracked scanner."""
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    directory = tmp_path / "blueprints" / "automation"
+    directory.mkdir(parents=True)
+    path, _digest = _publish_setup(coordinator, directory)
+    relative = "automation/bp.yaml"
+    accepted = None
+
+    async def save(payload):
+        """Accept retirement, then edit the file and reject compensation."""
+        nonlocal accepted
+        if accepted is not None:
+            raise OSError("compensation failed")
+        if STORAGE_KEY_STAGED_METADATA not in payload:
+            accepted = copy.deepcopy(payload)
+            Path(path).write_text(
+                "blueprint:\n  name: Edited\n  domain: automation\n"
+                "  source_url: https://new.example/bp.yaml\n",
+                encoding="utf-8",
+            )
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    with pytest.raises(HomeAssistantError, match="file changed"):
+        await coordinator.async_install_blueprint(
+            path,
+            "blueprint:\n  name: Installed\n  domain: automation\n",
+            reload_services=False,
+            backup=False,
+            source_url="https://new.example/bp.yaml",
+            prefer_source_url=True,
+        )
+    assert accepted is not None
+    assert accepted["metadata"][relative]["source_url"] == "https://new.example/bp.yaml"
+    coordinator._store.async_load = AsyncMock(return_value=accepted)
+    coordinator._start_background_refresh = MagicMock()
+    coordinator.data = {}
+    coordinator._staged_sources.clear()
+    await coordinator.async_setup()
+    assert coordinator._persisted_metadata[relative]["source_url"] == "https://old.example/bp.yaml"
+    rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == "https://old.example/bp.yaml"
+    Path(path).write_text(
+        Path(path).read_text(encoding="utf-8").replace("Edited", "Deliberate"), encoding="utf-8"
+    )
+    rows = await coordinator._async_update_data()
+    assert rows[path]["source_url"] == "https://new.example/bp.yaml"
+
+
+@pytest.mark.parametrize("outcome", ["drift", "cancel_committed", "cancel_failed"])
+async def test_publication_settles_marker_retirement(coordinator, tmp_path, outcome):
+    """A gated marker retirement settles the write and verifies before publishing."""
+    drift = outcome == "drift"
+    path, _digest = _publish_setup(coordinator, tmp_path)
+    relative = "automation/bp.yaml"
+    new_url = "https://new.example/bp.yaml"
+    old_url = "https://old.example/bp.yaml"
+    entered, release = asyncio.Event(), asyncio.Event()
+    real_save = coordinator._store.async_save
+    coordinator.hass.bus.async_fire = MagicMock()
+
+    async def save(payload):
+        """Pause only the marker-free write; allow compensation afterward."""
+        if not entered.is_set() and STORAGE_KEY_STAGED_METADATA not in payload:
+            entered.set()
+            await release.wait()
+            if outcome == "cancel_failed":
+                raise OSError("retirement failed")
+        await real_save(payload)
+
+    coordinator._store.async_save = save
+    publication = coordinator.async_install_blueprint(
+        path,
+        "blueprint:\n  name: Installed\n  domain: automation\n",
+        reload_services=False,
+        backup=False,
+        source_url=new_url,
+        prefer_source_url=True,
+    )
+    task = asyncio.create_task(publication)
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        assert coordinator.data[path]["source_url"] == old_url
+        assert relative in coordinator._staged_sources
+        if drift:
+            Path(path).write_text("blueprint:\n  name: Edited\n", encoding="utf-8")
+        else:
+            task.cancel()
+    finally:
+        release.set()
+        error = HomeAssistantError if drift else asyncio.CancelledError
+        with pytest.raises(error):
+            await asyncio.wait_for(task, timeout=10)
+
+    committed = outcome == "cancel_committed"
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert coordinator.data[path]["source_url"] == (new_url if committed else old_url)
+    assert durable["metadata"][relative]["source_url"] == (new_url if committed else old_url)
+    assert (relative in coordinator._staged_sources) is not committed
+    assert (relative in durable.get(STORAGE_KEY_STAGED_METADATA, {})) is not committed
+    if committed:
+        coordinator.hass.bus.async_fire.assert_called_once_with(
+            EVENT_BLUEPRINTS_UPDATER_UPDATED, ANY
+        )
+    else:
+        coordinator.hass.bus.async_fire.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_publish_confirming_save_failure_rolls_back(coordinator, tmp_path):
+    """A failed confirming save after verification restores the old source."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+
+    async def _flaky_save(payload):
+        """Fail only the confirming (second) save."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            raise RuntimeError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = _flaky_save
+
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_cancel_during_confirming_save_rolls_back(coordinator, tmp_path):
+    """Cancellation during the confirming save rolls back before propagating."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    real_save = coordinator._store.async_save
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    saves = {"count": 0}
+
+    accepted_payloads: list[object] = []
+
+    async def _gated_save(payload):
+        """Block only the confirming (second) save until released."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            entered.set()
+            await release.wait()
+        await real_save(payload)
+        accepted_payloads.append(copy.deepcopy(payload))
+
+    coordinator._store.async_save = _gated_save
+
+    async def _publish() -> None:
+        """Publish under the per-path transaction."""
+        async with coordinator._file_store.transaction(os.path.realpath(path)):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    task = asyncio.create_task(_publish())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        # The owned confirming write must settle before rollback begins:
+        # while it stays blocked, no rollback save has been entered.
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=0.2)
+        assert not task.done()
+        assert saves["count"] == 2
+        assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    finally:
+        release.set()
+    done, _pending = await asyncio.wait({task}, timeout=10)
+    assert task in done
+    assert task.cancelled()
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+    # The last accepted Store payload also carries the old source.
+    last_payload = accepted_payloads[-1]
+    assert isinstance(last_payload, dict)
+    last_metadata = last_payload["metadata"]
+    assert last_metadata["automation/bp.yaml"]["source_url"] == ("https://old.example/bp.yaml")
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert durable["metadata"]["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_finalizer_cancellation_keeps_unverified_marker(coordinator, tmp_path):
+    """A landed save still needs recovery if cancellation prevents verification."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    coordinator.data = {path: {"relative_path": rel, "domain": FunctionalDomain.AUTOMATION}}
+    coordinator._staged_sources = {rel: {"source_url": "https://new.example/bp.yaml"}}
+    metadata = {
+        "name": "New",
+        "domain": str(FunctionalDomain.AUTOMATION),
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh",
+        "local_file_hash": "fh",
+    }
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_save(_payload):
+        """Block the finalizer save until released, then succeed."""
+        entered.set()
+        await release.wait()
+
+    coordinator._store.async_save = AsyncMock(side_effect=_gated_save)
+    task = asyncio.create_task(
+        coordinator._async_store_installed_blueprint_metadata(path, {"name": "New"}, metadata)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert rel in coordinator._staged_sources
+    assert "source_url" not in coordinator.data[path]
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert durable[STORAGE_KEY_STAGED_METADATA][rel]["local_file_hash"] == "fh"
+    assert durable["metadata"].get(rel, {}).get("source_url") is None
+
+    coordinator._staged_sources[rel] = {"source_url": "https://new.example/bp.yaml"}
+    coordinator._persisted_metadata = {}
+    coordinator.data[path] = {"relative_path": rel, "domain": FunctionalDomain.AUTOMATION}
+    entered2 = asyncio.Event()
+    release2 = asyncio.Event()
+
+    async def _gated_failing_save(_payload):
+        """Block, then fail unconfirmed, so cancellation settles unconfirmed."""
+        entered2.set()
+        await release2.wait()
+        raise RuntimeError("disk full")
+
+    coordinator._store.async_save = AsyncMock(side_effect=_gated_failing_save)
+    task2 = asyncio.create_task(
+        coordinator._async_store_installed_blueprint_metadata(path, {"name": "New"}, metadata)
+    )
+    try:
+        await asyncio.wait_for(entered2.wait(), timeout=10)
+        task2.cancel()
+    finally:
+        release2.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task2
+    # Unconfirmed cancellation restores the marker, and the detached
+    # candidate never reached the live or persisted rows.
+    assert rel in coordinator._staged_sources
+    assert "source_url" not in coordinator.data[path]
+    assert coordinator._persisted_metadata.get(rel, {}).get("source_url") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("retry_outcome", ["success", "save_failed", "file_changed", "superseded"])
+async def test_auto_update_verified_retry_refinalizes_same_revision(
+    coordinator, tmp_path, retry_outcome
+):
+    """The verified retry reruns owned finalization instead of a bare save."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": rel,
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+    prepared = PreparedBlueprintInstall(
+        real_path=os.path.realpath(path),
+        parsed=None,
+        blueprint_block={"name": "Old"},
+        functional_domain=str(FunctionalDomain.AUTOMATION),
+        current=dict(info),
+        name="Old",
+        source_url="https://example.com/bp.yaml",
+        relative_path=rel,
+        content="blueprint:\n  name: New\n  domain: automation\n",
+    )
+
+    # The retry re-verifies the active file and marker identity under the
+    # path lock, so the committed hash must be the file's real hash.
+    bp_file.write_text(prepared.content, encoding="utf-8")
+    committed_hash = BlueprintFileStore._hash_file(path)
+
+    def committed_verified(*_args, **kwargs):
+        """Mark a verified commit, then fail finalization like the worker."""
+        progress = kwargs["install_progress"]
+        progress.committed = True
+        progress.file_result = SimpleNamespace(content_hash=committed_hash)
+        progress.prepared = prepared
+        progress.revision = coordinator._bump_file_revision(os.path.realpath(path))
+        if retry_outcome == "file_changed":
+            bp_file.write_text(prepared.content.replace("New", "Edited"), encoding="utf-8")
+        raise HomeAssistantError("Failed to save blueprint metadata: disk full")
+
+    async def finalize(*_args, **_kwargs):
+        """Simulate outcomes after the real retry's file and marker checks."""
+        if retry_outcome == "save_failed":
+            raise HomeAssistantError("disk still full")
+        if retry_outcome == "superseded":
+            coordinator._bump_file_revision(os.path.realpath(path))
+            info["local_file_hash"] = "newest-hash"
+            info["remote_hash"] = "newest-remote-hash"
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=committed_verified)
+    coordinator._async_finalize_blueprint_install = AsyncMock(side_effect=finalize)
+    coordinator._staged_sources = {
+        rel: {"finalize_on_match": True, "local_file_hash": committed_hash}
+    }
+    results_to_notify: list[str] = []
+    updated_domains: set[str] = set()
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        results_to_notify,
+        updated_domains,
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    if retry_outcome == "file_changed":
+        coordinator._async_finalize_blueprint_install.assert_not_awaited()
+    else:
+        coordinator._async_finalize_blueprint_install.assert_awaited_once()
+        finalize_call = coordinator._async_finalize_blueprint_install.await_args
+        assert finalize_call is not None
+        assert finalize_call.args[2].content_hash == committed_hash
+    if retry_outcome == "success":
+        assert results_to_notify == ["Old"]
+        assert updated_domains == {str(FunctionalDomain.AUTOMATION)}
+    elif retry_outcome == "superseded":
+        assert info["local_file_hash"] == "newest-hash"
+        assert info["remote_hash"] == "newest-remote-hash"
+        assert results_to_notify == []
+        assert updated_domains == set()
+    else:
+        assert coordinator._staged_sources[rel]["local_file_hash"] == committed_hash
+        assert info["local_file_hash"] == "old-hash"
+        assert info["update_blocking_reason"] == BlueprintBlockingReason.SYSTEM_ERROR
+        assert results_to_notify == []
+        assert updated_domains == set()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_save_failure_skips_dispatch(coordinator):
+    """An unconfirmed pre-dispatch record keeps domains pending, no reload."""
+    coordinator._store.async_save = AsyncMock(side_effect=RuntimeError("disk full"))
+    coordinator.async_reload_services = AsyncMock(return_value={str(FunctionalDomain.AUTOMATION)})
+
+    unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+
+    assert unreloaded == {FunctionalDomain.AUTOMATION}
+    coordinator.async_reload_services.assert_not_awaited()
+    assert str(FunctionalDomain.AUTOMATION) in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_pending_reload_inflight_covers_paths_without_rows(coordinator):
+    """Covered paths resolve against inflight counts even without a data row."""
+    from custom_components.blueprints_updater.const import BLUEPRINTS_DATA_DIR
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    rel = "automation/bp.yaml"
+    coordinator._pending_reloads[domain] = _PendingReload(frozenset({rel}), 1, frozenset({rel}))
+    coordinator.data = {}
+    root = coordinator.hass.config.path(BLUEPRINTS_DATA_DIR)
+    coordinator._inflight_counts[os.path.realpath(os.path.join(root, rel))] = 1
+
+    assert coordinator._pending_reload_mutation_inflight(domain) is True
+
+
+@pytest.mark.asyncio
+async def test_prune_confirmed_removed_consumers_requires_registry_absence(coordinator):
+    """Only baseline-registered, registry-absent consumers leave the baseline."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    rel = "automation/a.yaml"
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({rel}),
+        1,
+        frozenset({rel}),
+        {rel: frozenset({"automation.x", "automation.y", "automation.z"})},
+        {rel: frozenset({"automation.x", "automation.y"})},
+    )
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["automation.x"])
+    coordinator.hass.states = MagicMock(
+        get=MagicMock(
+            side_effect=lambda eid: SimpleNamespace(state="on") if eid == "automation.x" else None
+        )
+    )
+    registry = SimpleNamespace(
+        async_get=lambda eid: SimpleNamespace() if eid == "automation.x" else None
+    )
+    with patch(
+        "custom_components.blueprints_updater.coordinator.er.async_get", return_value=registry
+    ):
+        previous = coordinator._pending_reloads[domain]
+        with (
+            patch.object(coordinator._store, "async_save", side_effect=OSError("disk full")),
+            pytest.raises(HomeAssistantError, match="disk full"),
+        ):
+            await coordinator._async_prune_confirmed_removed_consumers(domain)
+        assert coordinator._pending_reloads[domain] is previous
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain) is True
+    # automation.y was registered at baseline and is now confirmed gone;
+    # automation.z was never registered, so absence alone cannot prune it.
+    assert coordinator._pending_reloads[domain].consumer_ids == {
+        rel: frozenset({"automation.x", "automation.z"})
+    }
+    assert coordinator._pending_reloads[domain].registered_consumer_ids == {
+        rel: frozenset({"automation.x"})
+    }
+
+    # A registry entry for the missing id means it may still be expected.
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    registry = SimpleNamespace(async_get=lambda _eid: SimpleNamespace())
+    with patch(
+        "custom_components.blueprints_updater.coordinator.er.async_get", return_value=registry
+    ):
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain) is False
+    assert coordinator._pending_reloads[domain].consumer_ids == {
+        rel: frozenset({"automation.x", "automation.z"})
+    }
+
+    # A disabled registry-backed consumer is omitted from usage and has no
+    # state, but no longer blocks pruning of the confirmed reload baseline.
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({rel}),
+        1,
+        frozenset({rel}),
+        {rel: frozenset({"automation.x", "automation.off"})},
+        {rel: frozenset({"automation.x", "automation.off"})},
+    )
+    coordinator._get_blueprint_consumers = MagicMock(return_value=["automation.x"])
+    registry = SimpleNamespace(
+        async_get=lambda eid: (
+            SimpleNamespace(disabled=True)
+            if eid == "automation.off"
+            else SimpleNamespace(disabled=False)
+        )
+    )
+    with patch(
+        "custom_components.blueprints_updater.coordinator.er.async_get", return_value=registry
+    ):
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain) is True
+    assert coordinator._pending_reloads[domain].consumer_ids == {rel: frozenset({"automation.x"})}
+
+    # A live consumer now confirmed on another blueprint no longer blocks
+    # reload of this baseline. A live consumer with unknown usage still would.
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    with (
+        patch(
+            "custom_components.blueprints_updater.coordinator.er.async_get", return_value=registry
+        ),
+        patch(
+            "custom_components.blueprints_updater.coordinator.blueprint_in_automation",
+            side_effect=[None, "other.yaml"],
+        ),
+    ):
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain) is False
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain) is True
+    assert coordinator._pending_reloads[domain].consumer_ids[rel] == frozenset()
+
+
+@pytest.mark.asyncio
+async def test_prune_inline_script_requires_a_loaded_entity(coordinator):
+    """Only a loaded, available inline script leaves the blueprint baseline."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.SCRIPT)
+    rel = "script/a.yaml"
+    baseline = frozenset({"script.inline", "script.missing", "script.unavailable"})
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({rel}), 1, frozenset({rel}), {rel: baseline}
+    )
+    component = MagicMock(spec=EntityComponent)
+    inline = SimpleNamespace(referenced_blueprint=None)
+    component.get_entity.side_effect = {
+        "script.inline": inline,
+        "script.missing": None,
+        "script.unavailable": inline,
+    }.get
+    coordinator.hass.data[domain] = component
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+    coordinator.hass.states = MagicMock(
+        get=MagicMock(
+            side_effect=lambda entity_id: SimpleNamespace(
+                state="unavailable" if entity_id == "script.unavailable" else "off"
+            )
+        )
+    )
+
+    with patch("custom_components.blueprints_updater.coordinator.er.async_get"):
+        assert await coordinator._async_prune_confirmed_removed_consumers(domain)
+    assert coordinator._pending_reloads[domain].consumer_ids[rel] == {
+        "script.missing",
+        "script.unavailable",
+    }
+
+
+@pytest.mark.asyncio
+async def test_staged_drift_under_confirmed_declaration_retains_marker(coordinator):
+    """Body drift under the confirmed source keeps intent, clears validators."""
+    rel = "automation/bp.yaml"
+    _scan_reconcile_setup(
+        coordinator,
+        {rel: {"source_url": "https://new.example/bp.yaml", "local_file_hash": "h2"}},
+    )
+    coordinator._persisted_metadata[rel]["etag"] = "e1"
+    prev = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh1",
+        "local_file_hash": "h1",
+    }
+    info = {
+        "relative_path": rel,
+        "domain": "automation",
+        "source_url": "https://old.example/bp.yaml",
+        "local_hash": "lh9",
+        "local_file_hash": "h9",
+    }
+    result = coordinator._handle_source_url_change(f"/config/blueprints/{rel}", info, prev)
+    assert result["source_url"] == "https://old.example/bp.yaml"
+    assert rel in coordinator._staged_sources
+    assert coordinator._persisted_metadata[rel].get("etag") is None
+
+    # A transient unreadable hash also retains the marker.
+    info_transient = {**info, "local_file_hash": None}
+    coordinator._handle_source_url_change(f"/config/blueprints/{rel}", info_transient, prev)
+    assert rel in coordinator._staged_sources
+
+
+@pytest.mark.asyncio
+async def test_publish_confirm_recheck_tamper_rolls_back(coordinator, tmp_path):
+    """An edit landing before the confirming recheck rolls back publication."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    coordinator._staged_sources = {
+        "automation/bp.yaml": {
+            "source_url": "https://new.example/bp.yaml",
+            "local_file_hash": file_hash,
+        }
+    }
+    loop = asyncio.get_running_loop()
+    calls = 0
+    entered_confirm = asyncio.Event()
+    release_confirm = asyncio.Event()
+
+    async def _executor(target, *args, **kwargs):
+        """Run hashes for real; pause the confirming (third) hash."""
+        nonlocal calls
+        calls += 1
+        if calls == 3:
+            entered_confirm.set()
+            await release_confirm.wait()
+        return await loop.run_in_executor(None, lambda: target(*args, **kwargs))
+
+    coordinator.hass.async_add_executor_job = _executor
+
+    async def _publish() -> None:
+        """Publish under the per-path transaction."""
+        async with coordinator._file_store.transaction(os.path.realpath(path)):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    task = asyncio.create_task(_publish())
+    try:
+        await asyncio.wait_for(entered_confirm.wait(), timeout=10)
+        Path(path).write_text("tampered\n", encoding="utf-8")
+    finally:
+        release_confirm.set()
+    with pytest.raises(FileRevisionMismatchError):
+        await asyncio.wait_for(task, timeout=10)
+    # The recovery marker and confirmed association survive the rollback.
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_auto_update_precommit_error_skips_superseded_row(coordinator, tmp_path):
+    """A superseded pre-commit failure never stamps the newer row."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": "automation/bp.yaml",
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+    work = RefreshWorkItem.capture(
+        coordinator._refresh_generation,
+        path,
+        info,
+        real_path=os.path.realpath(path),
+        file_revision=coordinator._file_revisions.get(os.path.realpath(path), 0),
+    )
+    newer: dict[str, object] = {**info, "remote_hash": "newer-remote-hash"}
+
+    def supersede_and_fail(*_args, **_kwargs):
+        """Land a newer refresh owning the row, then fail pre-commit."""
+        coordinator._refresh_generation += 1
+        coordinator.data[path] = newer
+        raise HomeAssistantError("pre-commit save failed")
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=supersede_and_fail)
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        [],
+        set(),
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+        refresh_work=work,
+    )
+
+    assert handled is True
+    assert coordinator.data[path] is newer
+    assert newer["remote_hash"] == "newer-remote-hash"
+    assert "auto_update_last_error" not in newer
+    assert "update_blocking_reason" not in newer
+
+
+@pytest.mark.asyncio
+async def test_publish_rollback_without_live_row_restores_validators(coordinator, tmp_path):
+    """Rollback normalization restores fields even with no live data row."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    coordinator.data = {}
+    coordinator._persisted_metadata["automation/bp.yaml"].update(
+        {"etag": "e1", "remote_hash": "r1", "last_modified": "lm1"}
+    )
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+
+    async def _flaky_save(payload):
+        """Fail only the confirming (second) save."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            raise RuntimeError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = _flaky_save
+
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    entry = coordinator._persisted_metadata["automation/bp.yaml"]
+    assert entry["source_url"] == "https://old.example/bp.yaml"
+    assert entry["etag"] == "e1"
+    assert entry["remote_hash"] == "r1"
+    assert entry["last_modified"] == "lm1"
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retirement_save_failure_retains_pending(coordinator):
+    """An unconfirmed retirement save keeps the domain pending for retry."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"automation/bp.yaml"}), 1, frozenset({"automation/bp.yaml"})
+    )
+    coordinator.async_reload_services = AsyncMock(return_value={domain})
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+
+    async def _flaky_save(payload):
+        """Pass the pre-dispatch save; fail only the retirement save."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            raise RuntimeError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = _flaky_save
+
+    unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+
+    assert unreloaded == {domain}
+    assert domain in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_reconcile_retirement_save_keeps_pending_visible(coordinator):
+    """Lock-free readers still see the pending record during its retirement save."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"automation/bp.yaml"}), 1, frozenset({"automation/bp.yaml"})
+    )
+    coordinator.async_reload_services = AsyncMock(return_value={domain})
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+    visible_during_save: list[bool] = []
+
+    async def _flaky_save(payload):
+        """Fail the retirement save after recording foreground visibility."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            visible_during_save.append(
+                coordinator._pending_reload_relative_paths(domain) == {"automation/bp.yaml"}
+            )
+            raise RuntimeError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = _flaky_save
+
+    unreloaded = await coordinator.async_reconcile_reload_services([FunctionalDomain.AUTOMATION])
+
+    assert visible_during_save == [True]
+    assert unreloaded == {domain}
+    assert domain in coordinator._pending_reloads
+
+
+@pytest.mark.asyncio
+async def test_publish_clears_previous_source_caches_and_rollback_restores(coordinator, tmp_path):
+    """Source switch clears remote caches; rollback restores them."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    row = coordinator.data[path]
+    row["remote_content"] = "old source content"
+    row["_cached_git_diff"] = {"diff": "old"}
+    row["local_hash"] = "old-local-hash"
+
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        await coordinator._async_publish_source_locked(
+            path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+        )
+    assert row["remote_content"] is None
+    assert row["_cached_git_diff"] is None
+    assert "local_hash" not in row
+
+    coordinator.data[path] = {
+        "source_url": "https://old.example/bp.yaml",
+        "relative_path": "automation/bp.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "remote_content": "old source content",
+        "local_hash": "old-local-hash",
+        "_cached_git_diff": {"diff": "old"},
+    }
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://old.example/bp.yaml"}
+    }
+    coordinator._staged_sources = {}
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+
+    async def _flaky_save(payload):
+        """Fail only the confirming (second) save."""
+        saves["count"] += 1
+        if saves["count"] == 2:
+            raise RuntimeError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = _flaky_save
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+    restored = coordinator.data[path]
+    assert restored["remote_content"] == "old source content"
+    assert restored["local_hash"] == "old-local-hash"
+    assert restored["_cached_git_diff"] == {"diff": "old"}
+
+
+@pytest.mark.asyncio
+async def test_update_data_after_shutdown_publishes_nothing(coordinator):
+    """A replaced coordinator's late scan publishes and queues nothing."""
+    coordinator.data = {"/config/blueprints/automation/bp.yaml": {"name": "Old"}}
+    coordinator.scan_blueprints = MagicMock(return_value={})
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._shutdown_requested = True
+    generation_before = coordinator._refresh_generation
+
+    result = await coordinator._async_update_data()
+
+    assert result == coordinator.data
+    assert coordinator._refresh_generation == generation_before
+    coordinator._start_background_refresh.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_background_refresh_guards_after_shutdown(coordinator):
+    """Shutdown coordinators start no background work and run none."""
+    coordinator._shutdown_requested = True
+    coordinator._background_task = None
+    coordinator._start_background_refresh({})
+    assert coordinator._background_task is None
+
+    coordinator._async_retry_pending_reloads = AsyncMock()
+    await coordinator._async_background_refresh({})
+    coordinator._async_retry_pending_reloads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_absent_file_exemption_requires_no_unresolved_claim(coordinator, tmp_path):
+    """Absent with a pending claim (or inflight) is not a confirmed deletion."""
+    rel = "automation/bp.yaml"
+    root = tmp_path / "blueprints"
+    (root / "automation").mkdir(parents=True)
+    coordinator.hass.config.path = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._get_blueprint_consumers = MagicMock(return_value=[])
+
+    # Genuinely absent, no claim: exempt.
+    assert (
+        await coordinator._has_unavailable_consumers_for_path(
+            rel, previously_known_consumers=["automation.x"]
+        )
+        is False
+    )
+
+    # An orphaned delete claim may still restore the file: not exempt.
+    claim = root / "automation" / ".bp.yaml.Ab3dEf7H.delete"
+    claim.write_text("blueprint:\n  name: Claimed\n", encoding="utf-8")
+    assert (
+        await coordinator._has_unavailable_consumers_for_path(
+            rel, previously_known_consumers=["automation.x"]
+        )
+        is True
+    )
+    # Even with no known consumers, the unresolved claim keeps it pending.
+    assert (
+        await coordinator._has_unavailable_consumers_for_path(rel, previously_known_consumers=[])
+        is True
+    )
+    claim.unlink()
+
+    # Mid-transaction absence is not a confirmed deletion either.
+    coordinator._inflight_counts[os.path.realpath(root / "automation" / "bp.yaml")] = 1
+    try:
+        assert (
+            await coordinator._has_unavailable_consumers_for_path(
+                rel, previously_known_consumers=["automation.x"]
+            )
+            is True
+        )
+    finally:
+        coordinator._inflight_counts.clear()
+
+    # An unconfirmable claim scan also fails closed.
+    with patch.object(BlueprintFileStore, "_find_orphaned_claims", side_effect=OSError("denied")):
+        assert (
+            coordinator._path_absent_without_unresolved_claim(str(root / "automation" / "bp.yaml"))
+            is False
+        )
+
+
+@pytest.mark.asyncio
+async def test_finalize_install_rejects_externally_edited_file(coordinator, tmp_path):
+    """An edit after worker verification is not announced as this revision."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Edited\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "relative_path": "automation/bp.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "source_url": "https://example.com/bp.yaml",
+    }
+    coordinator.data = {path: info}
+    prepared = PreparedBlueprintInstall(
+        real_path=os.path.realpath(path),
+        parsed=None,
+        blueprint_block={"name": "New"},
+        functional_domain=str(FunctionalDomain.AUTOMATION),
+        current=dict(info),
+        name="New",
+        source_url="https://example.com/bp.yaml",
+        relative_path="automation/bp.yaml",
+        content="blueprint:\n  name: New\n  domain: automation\n",
+    )
+    from custom_components.blueprints_updater.file_store import FileTransactionResult
+
+    file_result = FileTransactionResult(
+        content_hash=hashlib.sha256(prepared.content.encode("utf-8")).hexdigest(),
+        backups_count=0,
+    )
+    coordinator.hass.bus.async_fire = MagicMock()
+
+    with pytest.raises(HomeAssistantError, match="changed before install finalization"):
+        await coordinator._async_finalize_blueprint_install(path, prepared, file_result)
+
+    coordinator.hass.bus.async_fire.assert_not_called()
+
+    # A missing active file (hash None) is a mismatch, never a success.
+    bp_file.unlink()
+    with pytest.raises(HomeAssistantError, match="changed before install finalization"):
+        await coordinator._async_finalize_blueprint_install(path, prepared, file_result)
+
+    coordinator.hass.bus.async_fire.assert_not_called()
+    assert info.get("local_file_hash") is None
+    assert coordinator._durable_payload is None
+
+
+@pytest.mark.asyncio
+async def test_finalize_install_rechecks_hash_after_save_lock(coordinator, tmp_path):
+    """An edit while waiting for the save lock is never finalized as success."""
+    bp_file = tmp_path / "bp.yaml"
+    content = "blueprint:\n  name: New\n  domain: automation\n"
+    bp_file.write_text(content, encoding="utf-8")
+    path = str(bp_file)
+    info: dict[str, object] = {
+        "relative_path": "automation/bp.yaml",
+        "domain": FunctionalDomain.AUTOMATION,
+        "source_url": "https://example.com/bp.yaml",
+    }
+    coordinator.data = {path: info}
+    prepared = PreparedBlueprintInstall(
+        real_path=os.path.realpath(path),
+        parsed=None,
+        blueprint_block={"name": "New"},
+        functional_domain=str(FunctionalDomain.AUTOMATION),
+        current=dict(info),
+        name="New",
+        source_url="https://example.com/bp.yaml",
+        relative_path="automation/bp.yaml",
+        content=content,
+    )
+    from custom_components.blueprints_updater.file_store import FileTransactionResult
+
+    file_result = FileTransactionResult(
+        content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        backups_count=0,
+    )
+    coordinator.hass.bus.async_fire = MagicMock()
+    real_hash = BlueprintFileStore.hash_file_if_regular
+    pre_lock_hashed = threading.Event()
+
+    def signaling_hash(file_path):
+        """Signal once the pre-lock hash has run."""
+        result = real_hash(file_path)
+        pre_lock_hashed.set()
+        return result
+
+    task = None
+    with patch.object(BlueprintFileStore, "hash_file_if_regular", staticmethod(signaling_hash)):
+        try:
+            async with coordinator._save_lock:
+                task = asyncio.create_task(
+                    coordinator._async_finalize_blueprint_install(path, prepared, file_result)
+                )
+                assert await asyncio.to_thread(pre_lock_hashed.wait, 10)
+                for _ in range(10):
+                    await asyncio.sleep(0)
+                # Edit lands while the finalizer waits for the save lock.
+                bp_file.write_text(
+                    "blueprint:\n  name: Edited\n  domain: automation\n", encoding="utf-8"
+                )
+            with pytest.raises(HomeAssistantError, match="changed while finalizing"):
+                await asyncio.wait_for(task, timeout=10)
+        finally:
+            if task is not None and not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    coordinator.hass.bus.async_fire.assert_not_called()
+    assert info.get("local_file_hash") is None
+    assert coordinator._durable_payload is None
+
+
+@pytest.mark.asyncio
+async def test_finalize_restore_rejects_missing_active_file(coordinator, tmp_path):
+    """A missing active file is not announced as the restored revision."""
+    from custom_components.blueprints_updater.coordinator import PreparedBlueprintRestore
+    from custom_components.blueprints_updater.file_store import FileRevisionPrecondition
+
+    bp_file = tmp_path / "bp.yaml"
+    path = str(bp_file)
+    coordinator.data = {
+        path: {
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": "old-hash",
+        }
+    }
+    prepared = PreparedBlueprintRestore(
+        real_path=os.path.realpath(path),
+        content="blueprint:\n  name: Restored\n  domain: automation\n",
+        domain=str(FunctionalDomain.AUTOMATION),
+        tracked_source_url="https://example.com/bp.yaml",
+        precondition=FileRevisionPrecondition.existing("0" * 64),
+    )
+
+    with pytest.raises(HomeAssistantError, match="changed before restore finalization"):
+        await coordinator._async_finalize_blueprint_restore(path, prepared, 0)
+
+    assert coordinator.data[path]["local_file_hash"] == "old-hash"
+
+
+@pytest.mark.asyncio
+async def test_merge_baseline_marks_only_registered_consumers(coordinator):
+    """Baseline capture records registry backing for later prune decisions."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    rel = "automation/a.yaml"
+    coordinator._pending_reloads[domain] = _PendingReload(frozenset({rel}), 1, frozenset({rel}))
+    registry = SimpleNamespace(
+        async_get=lambda eid: SimpleNamespace() if eid == "automation.registered" else None
+    )
+    with patch(
+        "custom_components.blueprints_updater.coordinator.er.async_get", return_value=registry
+    ):
+        await coordinator._async_merge_reload_consumer_baseline(
+            domain, {rel: ["automation.registered", "automation.plain"]}
+        )
+
+    pending = coordinator._pending_reloads[domain]
+    assert pending.consumer_ids == {rel: frozenset({"automation.registered", "automation.plain"})}
+    assert pending.registered_consumer_ids == {rel: frozenset({"automation.registered"})}
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    details = durable["pending_reload_details"][domain]
+    assert details["registered_consumers"] == {rel: ["automation.registered"]}
+
+
+@pytest.mark.asyncio
+async def test_auto_update_retry_superseded_during_finalize_sends_no_notification(
+    coordinator, tmp_path
+):
+    """A newer install landing inside finalize suppresses notify and stamps."""
+    bp_file = tmp_path / "bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    info: dict[str, object] = {
+        "name": "Old",
+        "domain": FunctionalDomain.AUTOMATION,
+        "relative_path": rel,
+        "source_url": "https://example.com/bp.yaml",
+        "local_file_hash": "old-hash",
+        "remote_hash": "original-remote-hash",
+        "updatable": True,
+    }
+    coordinator.data = {path: info}
+    prepared = PreparedBlueprintInstall(
+        real_path=os.path.realpath(path),
+        parsed=None,
+        blueprint_block={"name": "Old"},
+        functional_domain=str(FunctionalDomain.AUTOMATION),
+        current=dict(info),
+        name="Old",
+        source_url="https://example.com/bp.yaml",
+        relative_path=rel,
+        content="blueprint:\n  name: New\n  domain: automation\n",
+    )
+    bp_file.write_text(prepared.content, encoding="utf-8")
+    committed_hash = BlueprintFileStore._hash_file(path)
+    newer: dict[str, object] = {**info, "remote_hash": "newer-remote-hash"}
+
+    def committed_verified(*_args, **kwargs):
+        """Mark a verified commit, then fail finalization like the worker."""
+        progress = kwargs["install_progress"]
+        progress.committed = True
+        progress.file_result = SimpleNamespace(content_hash=committed_hash)
+        progress.prepared = prepared
+        progress.revision = coordinator._bump_file_revision(os.path.realpath(path))
+        raise HomeAssistantError("Failed to save blueprint metadata: disk full")
+
+    async def supersede_during_finalize(*_args, **_kwargs):
+        """Land a newer install while this attempt finalizes."""
+        coordinator._bump_file_revision(os.path.realpath(path))
+        coordinator.data[path] = newer
+        coordinator._staged_sources[rel] = {"source_url": "https://newer.example/bp.yaml"}
+
+    coordinator.async_install_blueprint = AsyncMock(side_effect=committed_verified)
+    coordinator._async_finalize_blueprint_install = AsyncMock(side_effect=supersede_during_finalize)
+    coordinator._staged_sources = {
+        rel: {"finalize_on_match": True, "local_file_hash": committed_hash}
+    }
+    results_to_notify: list[str] = []
+    updated_domains: set[str] = set()
+
+    handled = await coordinator._handle_auto_update_step(
+        path,
+        info,
+        "blueprint:\n  name: New\n  domain: automation\n",
+        [],
+        results_to_notify,
+        updated_domains,
+        remote_hash="candidate-remote-hash",
+        new_etag="new-etag",
+        source_url="https://example.com/bp.yaml",
+    )
+
+    assert handled is True
+    coordinator._async_finalize_blueprint_install.assert_awaited_once()
+    assert coordinator.data[path] is newer
+    assert newer["remote_hash"] == "newer-remote-hash"
+    assert "auto_update_last_error" not in newer
+    assert results_to_notify == []
+    assert updated_domains == set()
+
+
+@pytest.mark.asyncio
+async def test_publish_verified_drift_distinguishes_marker_recovery_paths(coordinator, tmp_path):
+    """Same-source drift keeps intent; third-source drift discards it durably."""
+    loop = asyncio.get_running_loop()
+
+    async def _publish_with_drift(drift_text: str) -> tuple[str, str]:
+        """Publish while replacing the file at the second verification hash."""
+        path, file_hash = _publish_setup(coordinator, tmp_path)
+        coordinator._staged_sources = {
+            "automation/bp.yaml": {
+                "source_url": "https://new.example/bp.yaml",
+                "local_file_hash": file_hash,
+            }
+        }
+        hash_calls = 0
+        entered_verify = asyncio.Event()
+        release_verify = asyncio.Event()
+
+        async def _executor(target, *args, **kwargs):
+            """Run jobs for real; pause the second hash (post-candidate)."""
+            nonlocal hash_calls
+            is_hash = getattr(target, "__name__", "") == "hash_file_if_regular"
+            if is_hash:
+                hash_calls += 1
+                if hash_calls == 2:
+                    entered_verify.set()
+                    await release_verify.wait()
+            return await loop.run_in_executor(None, lambda: target(*args, **kwargs))
+
+        coordinator.hass.async_add_executor_job = _executor
+        task = asyncio.create_task(
+            coordinator.async_publish_verified_blueprint_install(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+        )
+        try:
+            await asyncio.wait_for(entered_verify.wait(), timeout=10)
+            Path(path).write_text(drift_text, encoding="utf-8")
+        finally:
+            release_verify.set()
+        with pytest.raises(FileRevisionMismatchError):
+            await asyncio.wait_for(task, timeout=10)
+        return path, file_hash
+
+    # Body drift under the same source: rollback preserves the intent.
+    await _publish_with_drift(
+        "blueprint:\n  name: Drifted\n  source_url: https://new.example/bp.yaml\n"
+    )
+    assert coordinator._staged_sources["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert durable[STORAGE_KEY_STAGED_METADATA]["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+
+    # Third-source drift: publication rejects, then discard removes intent.
+    path, _hash = await _publish_with_drift(
+        "blueprint:\n  name: Third\n  source_url: https://third.example/bp.yaml\n"
+    )
+    revision = coordinator._file_revisions.get(os.path.realpath(path), 0)
+    await coordinator.async_discard_rejected_staged_source(
+        path, "automation/bp.yaml", "https://new.example/bp.yaml", revision
+    )
+    assert "automation/bp.yaml" not in coordinator._staged_sources
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert "automation/bp.yaml" not in durable.get(STORAGE_KEY_STAGED_METADATA, {})
+
+
+@pytest.mark.asyncio
+async def test_publish_first_save_failure_compensates_on_disk(coordinator, tmp_path):
+    """A first-save failure after landing compensates to the old source."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    landed = None
+    landed_before_failure = None
+
+    async def _save(payload):
+        """Record as landed, then raise on the first (candidate) write."""
+        nonlocal landed, landed_before_failure
+        landed = copy.deepcopy(payload)
+        if landed_before_failure is None:
+            landed_before_failure = landed
+            raise RuntimeError("failed after rename")
+
+    coordinator._store.async_save = AsyncMock(side_effect=_save)
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    # Candidate landed first, then the compensating write restored the
+    # confirmed association durably; no success was announced.
+    assert coordinator._store.async_save.await_count == 2
+    assert landed_before_failure is not None
+    assert landed_before_failure["metadata"]["automation/bp.yaml"]["source_url"] == (
+        "https://new.example/bp.yaml"
+    )
+    assert landed is not None
+    compensated = landed["metadata"]
+    assert compensated["automation/bp.yaml"]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_unconfirmed_compensation_reinstates_publishing_marker(coordinator, tmp_path):
+    """When compensation cannot confirm, the publishing marker is reinstated."""
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    coordinator._store.async_save = AsyncMock(side_effect=RuntimeError("disk full"))
+
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    marker = coordinator._staged_sources["automation/bp.yaml"]
+    assert marker["publishing"] is True
+    assert marker["source_url"] == "https://new.example/bp.yaml"
+    assert marker["previous_source_url"] == "https://old.example/bp.yaml"
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+
+
+@pytest.mark.asyncio
+async def test_domain_wide_pending_paths_include_filter_hidden_baseline(coordinator, tmp_path):
+    """Domain-wide recovery covers durable rows a scan filter hides."""
+    from custom_components.blueprints_updater.coordinator import _PendingReload
+
+    domain = str(FunctionalDomain.AUTOMATION)
+    coordinator._pending_reloads[domain] = _PendingReload(
+        None, 1, frozenset({"automation/explicit.yaml"})
+    )
+    coordinator.data = {
+        "/config/blueprints/automation/visible.yaml": {
+            "domain": FunctionalDomain.AUTOMATION,
+            "relative_path": "automation/visible.yaml",
+        }
+    }
+    coordinator._load_baseline_metadata = {
+        "automation/hidden.yaml": {"source_url": "https://example.com/h.yaml"},
+        "script/hidden.yaml": {"source_url": "https://example.com/s.yaml"},
+    }
+    assert coordinator._pending_reload_relative_paths(domain) == {
+        "automation/explicit.yaml",
+        "automation/visible.yaml",
+        "automation/hidden.yaml",
+    }
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    directory = tmp_path / "blueprints" / domain
+    directory.mkdir(parents=True)
+    claim = directory / ".hidden.yaml.deadbeef.delete"
+    claim.write_bytes(b"claimed")
+    with patch.object(os, "scandir", wraps=os.scandir) as scan:
+        assert await coordinator._async_pending_reload_has_claims(domain)
+        scan.assert_called_once_with(str(directory))
+        claim.unlink()
+        assert not await coordinator._async_pending_reload_has_claims(domain)
+
+    # Path-specific scope is unchanged.
+    coordinator._pending_reloads[domain] = _PendingReload(
+        frozenset({"automation/only.yaml"}), 2, frozenset()
+    )
+    assert coordinator._pending_reload_relative_paths(domain) == {"automation/only.yaml"}
+
+
+@pytest.mark.asyncio
+async def test_shutdown_during_prune_and_initialize_publishes_nothing(coordinator):
+    """Shutdown landing mid-prune/initialize blocks prune, merge, and publish."""
+    coordinator.data = {"/config/blueprints/automation/bp.yaml": {"name": "Old"}}
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://example.com/bp.yaml"}
+    }
+    coordinator._store.async_save = AsyncMock()
+    coordinator.scan_blueprints = MagicMock(return_value={})
+
+    def _flip_shutdown(*_args, **_kwargs):
+        """Flip shutdown during the executor filter, reporting nothing valid."""
+        coordinator._shutdown_requested = True
+        return {}
+
+    coordinator._filter_existing_metadata = MagicMock(side_effect=_flip_shutdown)
+    generation_before = coordinator._refresh_generation
+    result = await coordinator._async_update_data()
+
+    assert result == coordinator.data
+    assert coordinator._refresh_generation == generation_before
+    # Prune applied nothing and scheduled no background save.
+    assert "automation/bp.yaml" in coordinator._persisted_metadata
+    coordinator._store.async_save.assert_not_awaited()
+
+    # Shutdown landing during the second (in-lock) filter also stops prune.
+    coordinator._shutdown_requested = False
+    coordinator._persisted_metadata = {
+        "automation/bp.yaml": {"source_url": "https://example.com/bp.yaml"}
+    }
+    coordinator._store.async_save = AsyncMock()
+    filter_calls = {"count": 0}
+
+    def _flip_on_second(*_args, **_kwargs):
+        """Pass the first filter; flip shutdown during the second."""
+        filter_calls["count"] += 1
+        if filter_calls["count"] == 2:
+            coordinator._shutdown_requested = True
+        return {}
+
+    coordinator._filter_existing_metadata = MagicMock(side_effect=_flip_on_second)
+    result_mid = await coordinator._async_update_data()
+    assert result_mid == coordinator.data
+    assert "automation/bp.yaml" in coordinator._persisted_metadata
+    coordinator._store.async_save.assert_not_awaited()
+
+    coordinator._shutdown_requested = False
+    coordinator._async_initialize_results = AsyncMock(
+        side_effect=lambda _blueprints: (
+            setattr(coordinator, "_shutdown_requested", True),
+            {},
+        )[1]
+    )
+    result2 = await coordinator._async_update_data()
+    assert result2 == coordinator.data
+    assert coordinator._refresh_generation == generation_before
+
+
+@pytest.mark.asyncio
+async def test_restore_finalizer_save_failure_keeps_rows_detached(coordinator, tmp_path):
+    """A failed restore finalizer save leaves live/persisted rows confirmed."""
+    from custom_components.blueprints_updater.coordinator import PreparedBlueprintRestore
+    from custom_components.blueprints_updater.file_store import FileRevisionPrecondition
+
+    content = "blueprint:\n  name: Restored\n  domain: automation\n"
+    bp_file = tmp_path / "blueprints" / "automation" / "bp.yaml"
+    bp_file.parent.mkdir(parents=True)
+    bp_file.write_text(content, encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {
+        path: {
+            "relative_path": rel,
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": "old-hash",
+            "etag": "old-etag",
+        }
+    }
+    coordinator._persisted_metadata = {
+        rel: {"source_url": "https://example.com/bp.yaml", "local_file_hash": "old-hash"}
+    }
+    coordinator._staged_sources = {rel: {"finalize_on_match": True}}
+    coordinator._store.async_save = AsyncMock(side_effect=RuntimeError("disk full"))
+    prepared = PreparedBlueprintRestore(
+        real_path=os.path.realpath(path),
+        content=content,
+        domain=str(FunctionalDomain.AUTOMATION),
+        tracked_source_url="https://example.com/bp.yaml",
+        precondition=FileRevisionPrecondition.existing("0" * 64),
+    )
+
+    with pytest.raises(HomeAssistantError, match="Failed to save blueprint metadata"):
+        await coordinator._async_finalize_blueprint_restore(path, prepared, 0)
+
+    assert coordinator.data[path]["local_file_hash"] == "old-hash"
+    assert coordinator.data[path]["etag"] == "old-etag"
+    assert coordinator._persisted_metadata[rel]["local_file_hash"] == "old-hash"
+    assert rel in coordinator._staged_sources
+
+
+@pytest.mark.asyncio
+async def test_publish_post_save_edit_rolls_back_without_notice(coordinator, tmp_path):
+    """An edit during the confirming save rolls back; no success is announced."""
+    from custom_components.blueprints_updater.exceptions import FileRevisionMismatchError
+
+    path, file_hash = _publish_setup(coordinator, tmp_path)
+    bp_file = tmp_path / "bp.yaml"
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+
+    async def _save_and_edit(payload):
+        """Confirm the save, then land an external edit (second save)."""
+        saves["count"] += 1
+        await real_save(payload)
+        if saves["count"] == 2:
+            bp_file.write_text(
+                "blueprint:\n  name: Edited\n  source_url: https://new.example/bp.yaml\n",
+                encoding="utf-8",
+            )
+
+    coordinator._store.async_save = _save_and_edit
+    coordinator.async_set_updated_data = MagicMock()
+    async with coordinator._file_store.transaction(os.path.realpath(path)):
+        with pytest.raises(FileRevisionMismatchError):
+            await coordinator._async_publish_source_locked(
+                path, "automation/bp.yaml", "https://new.example/bp.yaml", file_hash
+            )
+
+    coordinator.async_set_updated_data.assert_not_called()
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert coordinator._persisted_metadata["automation/bp.yaml"]["source_url"] == (
+        "https://old.example/bp.yaml"
+    )
+    assert bp_file.read_text(encoding="utf-8").startswith("blueprint:\n  name: Edited")
+
+
+@pytest.mark.asyncio
+async def test_install_finalizer_post_save_edit_keeps_rows_and_marker(coordinator, tmp_path):
+    """A post-save edit in install finalization keeps rows/marker detached."""
+    bp_file = tmp_path / "blueprints" / "automation" / "bp.yaml"
+    bp_file.parent.mkdir(parents=True)
+    original = "blueprint:\n  name: New\n  domain: automation\n"
+    bp_file.write_text(original, encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {
+        path: {
+            "relative_path": rel,
+            "domain": FunctionalDomain.AUTOMATION,
+            "source_url": "https://old.example/bp.yaml",
+        }
+    }
+    coordinator._persisted_metadata = {rel: {"source_url": "https://old.example/bp.yaml"}}
+    coordinator._staged_sources = {rel: {"source_url": "https://new.example/bp.yaml"}}
+    real_save = coordinator._store.async_save
+
+    async def _save_and_edit(_payload):
+        """Land the write, then edit the active file before re-verification."""
+        await real_save(_payload)
+        bp_file.write_text("blueprint:\n  name: Edited\n  domain: automation\n", encoding="utf-8")
+
+    coordinator._store.async_save = _save_and_edit
+    metadata: dict[str, object] = {
+        "name": "New",
+        "domain": str(FunctionalDomain.AUTOMATION),
+        "relative_path": rel,
+        "source_url": "https://new.example/bp.yaml",
+        "local_hash": "lh",
+        "local_file_hash": BlueprintFileStore._hash_file(path),
+    }
+    with pytest.raises(HomeAssistantError, match="changed while finalizing"):
+        await coordinator._async_store_installed_blueprint_metadata(
+            path,
+            {"name": "New"},
+            metadata,
+            persist=True,
+            expected_active_hash=str(metadata["local_file_hash"]),
+            active_path=os.path.realpath(path),
+        )
+
+    # Live row still shows the confirmed source; the marker is restored.
+    assert coordinator.data[path]["source_url"] == "https://old.example/bp.yaml"
+    assert rel in coordinator._staged_sources
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert durable["metadata"][rel]["source_url"] == "https://old.example/bp.yaml"
+    assert (
+        durable[STORAGE_KEY_STAGED_METADATA][rel]["local_file_hash"] == metadata["local_file_hash"]
+    )
+
+    # persist=False applies the candidate directly.
+    coordinator._store.async_save = AsyncMock()
+    await coordinator._async_store_installed_blueprint_metadata(
+        path, {"name": "New"}, metadata, persist=False
+    )
+    assert coordinator.data[path]["source_url"] == "https://new.example/bp.yaml"
+
+
+@pytest.mark.asyncio
+async def test_restore_finalizer_post_save_edit_keeps_rows_and_marker(coordinator, tmp_path):
+    """A post-save edit in restore finalization keeps rows/marker detached."""
+    from custom_components.blueprints_updater.coordinator import PreparedBlueprintRestore
+    from custom_components.blueprints_updater.file_store import FileRevisionPrecondition
+
+    content = "blueprint:\n  name: Restored\n  domain: automation\n"
+    bp_file = tmp_path / "blueprints" / "automation" / "bp.yaml"
+    bp_file.parent.mkdir(parents=True)
+    bp_file.write_text(content, encoding="utf-8")
+    path = str(bp_file)
+    rel = "automation/bp.yaml"
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator.data = {
+        path: {
+            "relative_path": rel,
+            "domain": FunctionalDomain.AUTOMATION,
+            "local_file_hash": "old-hash",
+            "etag": "old-etag",
+        }
+    }
+    coordinator._persisted_metadata = {
+        rel: {"source_url": "https://example.com/bp.yaml", "local_file_hash": "old-hash"}
+    }
+    coordinator._staged_sources = {rel: {"finalize_on_match": True}}
+    real_save = coordinator._store.async_save
+
+    async def _save_and_edit(_payload):
+        """Land the write, then edit the active file before re-verification."""
+        await real_save(_payload)
+        bp_file.write_text("blueprint:\n  name: Edited\n  domain: automation\n", encoding="utf-8")
+
+    coordinator._store.async_save = _save_and_edit
+    prepared = PreparedBlueprintRestore(
+        real_path=os.path.realpath(path),
+        content=content,
+        domain=str(FunctionalDomain.AUTOMATION),
+        tracked_source_url="https://example.com/bp.yaml",
+        precondition=FileRevisionPrecondition.existing("0" * 64),
+    )
+    with pytest.raises(HomeAssistantError, match="changed while finalizing"):
+        await coordinator._async_finalize_blueprint_restore(path, prepared, 0)
+
+    assert coordinator.data[path]["local_file_hash"] == "old-hash"
+    assert coordinator.data[path]["etag"] == "old-etag"
+    assert rel in coordinator._staged_sources
+    durable = coordinator._durable_payload
+    assert isinstance(durable, dict)
+    assert durable["metadata"][rel]["local_file_hash"] == "old-hash"
+    assert durable[STORAGE_KEY_STAGED_METADATA][rel]["finalize_on_match"] is True

@@ -148,18 +148,31 @@
             "title": "Blueprint löschen",
             "description": "Sind Sie sicher, dass Sie {name} ({path}) löschen möchten?\n\nDerzeit verwendet von {usage_count} Entität(en): {entities}.{take_control_tip}",
             "data": {
-              "confirm_delete_in_use": "Ich verstehe, dass abhängige Automatisierungen/Skripte dadurch funktionsunfähig werden"
+              "confirm_delete_in_use": "Das Löschen kann die aufgeführten Entitäten beeinträchtigen. Neu entdeckte Verwendungen müssen erneut bestätigt werden."
             }
           }
         },
         "error": {
           "missing_url": "URL ist erforderlich.",
           "invalid_url": "Ungültige oder nicht erreichbare Blueprint-URL.",
-          "confirmation_required": "Bitte bestätigen Sie das Löschen des verwendeten Blueprints.",
-          "usage_discovery_failed": "Die abhängigen Entitäten konnten nicht ermittelt werden. Bitte versuchen Sie es erneut."
+          "confirmation_required": "Bitte bestätigen Sie das Löschen dieses Blueprints.",
+          "usage_discovery_failed": "Die abhängigen Entitäten konnten nicht ermittelt werden. Bitte versuchen Sie es erneut.",
+          "backup_recovery_failed": "Einige Blueprint-Sicherungen konnten nicht wiederhergestellt werden. Bestätigen Sie erneut, um die Wiederherstellung zu wiederholen.",
+          "revision_capture_failed": "Die Blueprint-Datei konnte für die Überprüfung nicht gelesen werden. Bitte versuchen Sie es erneut.",
+          "file_changed": "Die Blueprint-Datei wurde geändert. Bitte überprüfen Sie die aktuelle Datei und bestätigen Sie erneut."
         },
         "abort": {
-          "missing_issue_data": "Erforderliche Problemdaten zum Blueprint fehlen."
+          "missing_issue_data": "Erforderliche Problemdaten zum Blueprint fehlen.",
+          "patch_failed": "Die Quell-URL des Blueprints konnte nicht aktualisiert werden: {error}",
+          "file_changed": "Die Blueprint-Datei wurde geändert, bevor die Reparatur abgeschlossen werden konnte: {error}",
+          "delete_failed": "Blueprint konnte nicht gelöscht werden: {path}",
+          "backup_verification_failed": "Das Löschen wurde abgebrochen, weil die Sicherungen für {path} nicht überprüft werden konnten. Bitte versuche es erneut.",
+          "delete_recovery_failed": "Die Wiederherstellung nach dem Löschen ist fehlgeschlagen, und die Blueprint-Datei fehlt weiterhin: {path}",
+          "delete_recovery_unknown": "Die Wiederherstellung der Blueprint-Datei konnte nicht bestätigt werden. Prüfen Sie die Datei unter {path}.",
+          "delete_recovery_failed_preserved": "Die Reload-Wiederherstellung für {path} konnte nicht gespeichert werden. Bitte überprüfen Sie die Blueprint-Datei.",
+          "delete_cleanup_failed": "Der Blueprint wurde gelöscht, aber das Entfernen der Sicherungen konnte nicht bestätigt werden: {path}",
+          "backup_cleanup_failed": "Das Entfernen der Sicherungen konnte nicht bestätigt werden. Einige Sicherungen wurden möglicherweise bereits gelöscht: {path}",
+          "finalize_failed": "Die Blueprint-Datei wurde installiert, aber die Reparatur konnte nicht abgeschlossen werden: {error}"
         }
       }
     },
@@ -216,6 +229,8 @@
         "error": {
           "missing_url": "URL ist erforderlich.",
           "invalid_url": "Ungültige oder nicht erreichbare Blueprint-URL.",
+          "revision_capture_failed": "Die Blueprint-Datei konnte für die Überprüfung nicht gelesen werden. Bitte versuchen Sie es erneut.",
+          "file_changed": "Die Blueprint-Datei wurde geändert. Bitte prüfen Sie die aktuelle Version erneut.",
           "fork_breaking_error": "Dieser Fork ist nicht mit Home Assistant {ha_version} kompatibel: {error}",
           "confirmation_required": "Eine Bestätigung ist erforderlich.",
           "unpin_failed": "Fixierung konnte nicht aufgehoben werden: {error}"
@@ -224,8 +239,10 @@
           "missing_issue_data": "Erforderliche Problemdaten zum Blueprint fehlen.",
           "patch_failed": "Korrektur konnte nicht angewendet werden: {error}",
           "file_changed": "Die Blueprint-Datei wurde vor dem Anwenden der Korrektur geändert: {error}",
+          "finalize_failed": "Die Blueprint-Datei wurde installiert, aber die Reparatur konnte nicht abgeschlossen werden: {error}",
           "apply_success": "Korrektur erfolgreich angewendet und Blueprint fixiert.",
           "fork_applied": "Blueprint-Nachverfolgung erfolgreich auf Fork umgestellt.",
+          "unpin_failed": "Fixierung konnte nicht aufgehoben werden: {error}",
           "unpinned_success": "Fixierung des Blueprints erfolgreich aufgehoben."
         }
       }
@@ -240,6 +257,12 @@
     },
     "not_found": {
       "message": "Ursprüngliche Blueprint-Datei nicht gefunden."
+    },
+    "restore_verification_pending": {
+      "message": "Die Überprüfung der Wiederherstellung steht noch aus. Die aktive Datei und die nummerierten Sicherungen können sich bereits geändert haben. Wiederholen Sie die Wiederherstellung nicht."
+    },
+    "restore_finalization_pending": {
+      "message": "Backup wiederhergestellt. Die Bestätigung der Metadaten steht noch aus. Wiederholen Sie die Wiederherstellung nicht."
     },
     "success": {
       "message": "Backup erfolgreich wiederhergestellt."

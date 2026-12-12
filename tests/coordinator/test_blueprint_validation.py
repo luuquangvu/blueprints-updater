@@ -25,7 +25,6 @@ from custom_components.blueprints_updater.blueprint_validation import (
     _check_template_imports,
     _collect_action_child_lines,
     _extract_custom_template_paths,
-    _inspect_scoped_math,
     _is_dummy_value_valid_for_selector,
     _scan_custom_template_paths,
     async_extract_custom_template_paths,
@@ -46,7 +45,6 @@ from custom_components.blueprints_updater.blueprint_validation import (
     get_affected_entities,
     get_blueprint_block,
     get_blueprint_schema,
-    get_ha_live_selectors,
     hash_content,
     is_input_mandatory,
     is_invalid_for_input_default,
@@ -1130,27 +1128,17 @@ def test_check_template_imports_short_circuits_without_imports() -> None:
         mock_extract.assert_not_called()
 
 
-def test_inspect_scoped_math_subtree():
-    """Test _inspect_scoped_math directly on an AST node."""
-    env = TemplateEnvironment(None)
-    ast = env.parse("{{ math.sqrt(16) }}")
-    errors: list[str] = []
-    reported_lines: set[int] = set()
-    _inspect_scoped_math(
-        ast,
-        env,
-        current_scope=set(),
-        reported_math_lines=reported_lines,
-        errors=errors,
-        math_globals_desc=" (available globals: sqrt)",
-    )
-    assert len(errors) == 1
-    assert "math" in errors[0]
+def _live_ha_selectors() -> Mapping[str, type]:
+    """Return the live selector registry from Home Assistant Core, if any."""
+    from homeassistant.helpers import selector as ha_selector
+
+    selectors = getattr(ha_selector, "SELECTORS", None)
+    return selectors if isinstance(selectors, Mapping) else {}
 
 
-def test_get_ha_live_selectors():
+def test_live_ha_selectors_registry():
     """Test retrieving live selectors from Home Assistant Core."""
-    selectors = get_ha_live_selectors()
+    selectors = _live_ha_selectors()
     assert isinstance(selectors, Mapping)
     assert len(selectors) > 0
     assert SelectorType.ENTITY in selectors
@@ -1164,12 +1152,12 @@ def test_get_ha_live_selectors():
 
     # Test with exception or None
     with patch("homeassistant.helpers.selector.SELECTORS", None):
-        assert get_ha_live_selectors() == {}
+        assert _live_ha_selectors() == {}
 
 
 def test_all_live_ha_selectors_registered_in_enum() -> None:
     """Verify that every live selector in Home Assistant Core is registered in SelectorType."""
-    live_selectors = get_ha_live_selectors()
+    live_selectors = _live_ha_selectors()
     assert len(live_selectors) > 0
     assert set(live_selectors).issubset(set(SelectorType))
     assert SelectorType.FILTER not in live_selectors

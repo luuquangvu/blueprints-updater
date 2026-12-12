@@ -1,6 +1,7 @@
 """Unit and integration tests for Home Assistant update compatibility guard."""
 
 import asyncio
+import copy
 import hashlib
 import io
 import logging
@@ -13,7 +14,7 @@ from datetime import timedelta
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, cast
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import orjson
 import pytest
@@ -48,6 +49,7 @@ from custom_components.blueprints_updater.blueprint_validation import (
     _wrap_action_target_blocks,
     detect_unsupported_yaml_constructs,
     extract_synthetic_dummy_values,
+    get_blueprint_schema,
     hash_content,
     is_dummy_validation_error,
     is_invalid_for_input_default,
@@ -142,6 +144,45 @@ def coordinator(hass, monkeypatch) -> BlueprintUpdateCoordinator:
     return coord
 
 
+async def test_template_action_alias_conflict_is_a_blueprint_validation_error(
+    real_world_coordinator, tmp_path, monkeypatch
+):
+    """Core versions that normalize action report duplicates per blueprint."""
+    template = (
+        "blueprint:\n  name: Test\n  domain: template\n"
+        "triggers:\n  - trigger: event\n    event_type: example\n"
+        "action: []\nsensor:\n  - name: Example\n    state: '{{ 1 }}'\n"
+    )
+    normalized = get_blueprint_schema("template")(yaml_util.parse_yaml(template))
+    assert isinstance(normalized, dict)
+    if "action" in normalized:
+        pytest.skip("This Core template schema does not normalize the action alias")
+    assert normalized["actions"] == []
+
+    root = tmp_path / "blueprints" / "template"
+    root.mkdir(parents=True)
+    (root / "a_conflict.yaml").write_text(template + "actions: []\n", encoding="utf-8")
+    (root / "b_legacy.yaml").write_text(template, encoding="utf-8")
+    coordinator = real_world_coordinator
+    monkeypatch.setattr(coordinator.hass.config, "config_dir", str(tmp_path))
+    validate = coordinator.async_validate_local_blueprint_compatibility
+    reports = {}
+
+    async def collect(relative, path, content):
+        """Retain real per-blueprint reports as the scan progresses."""
+        report = await validate(relative, path, content)
+        reports[relative] = report
+        return report
+
+    monkeypatch.setattr(coordinator, "async_validate_local_blueprint_compatibility", collect)
+    monkeypatch.setattr(coordinator, "_async_create_incompatibility_issue", MagicMock())
+    await coordinator.async_run_post_update_compatibility_guard(force=True)
+    conflict = reports["template/a_conflict.yaml"]
+    assert conflict.severity == IncompatibilitySeverity.BREAKING
+    assert any("Cannot specify both 'action' and 'actions'" in err for err in conflict.errors)
+    assert not reports["template/b_legacy.yaml"].errors
+
+
 async def test_version_comparison_and_state_storage(coordinator, hass):
     """Test Home Assistant version tracking and update detection."""
     # First boot: last_ha_version is None (triggers check on initial install)
@@ -172,6 +213,8 @@ async def test_version_comparison_and_state_storage(coordinator, hass):
     coordinator._store.async_save.assert_awaited()
     save_payload = coordinator._store.async_save.call_args[0][0]
     assert save_payload[STORAGE_KEY_LAST_HA_VERSION] == "2025.1.0"
+    assert "compatibility_stamp_evidence" not in save_payload
+    assert coordinator._version_evidence is None
 
     coordinator._persisted_metadata = {
         "automation/test.yaml": {"remote_hash": "abc1234", "pinned": True}
@@ -183,12 +226,12 @@ async def test_version_comparison_and_state_storage(coordinator, hass):
     assert save_payload_with_meta["metadata"]["automation/test.yaml"]["remote_hash"] == "abc1234"
     assert save_payload_with_meta["metadata"]["automation/test.yaml"]["pinned"] is True
 
-    # Verify failure resilience when async_save raises
+    # Verify failure resilience when async_save raises: an unconfirmed
+    # write accepts no stamp at all, in memory or persisted.
     coordinator._store.async_save.side_effect = OSError("Disk write failed")
     prev_persisted_ver = coordinator._persisted_last_ha_version
-    await coordinator.async_save_ha_version("2025.3.0")
-    # In-memory version is updated but persisted version is NOT updated due to save failure
-    assert coordinator._last_ha_version == "2025.3.0"
+    assert await coordinator.async_save_ha_version("2025.3.0") is False
+    assert coordinator._last_ha_version == "2025.2.0"
     assert coordinator._persisted_last_ha_version == prev_persisted_ver
 
     # Verify recovery once storage succeeds again
@@ -275,7 +318,7 @@ def test_legacy_blueprint_modernization_engine() -> None:
         "  - service: light.turn_on\n"
         "    entity_id: light.living_room\n"
         "    data_template:\n"
-        "      brightness: \"{{ math.floor(states('sensor.brightness') | float * 2.55) }}\"\n"
+        '      brightness: "{{ math.floor(2.55) | float }}"\n'
         "  - service_template: light.turn_off\n"
         "    entity_id: light.kitchen\n"
     )
@@ -339,7 +382,7 @@ def test_legacy_blueprint_modernization_list_target() -> None:
     # Verify input service: is NOT renamed inside blueprint section
     assert "    service:\n" in modernized_list
     # Verify math is nested correctly
-    assert "((1.5) | round(0, 'ceil')) | round(0, 'floor')" in modernized_list
+    assert "brightness: \"{{ ((1.5) | round(0, 'ceil')) }}\"" in modernized_list
     # Verify list target was wrapped under target: without breaking syntax
     assert "target:\n" in modernized_list
     assert "- light.living_room" in modernized_list
@@ -400,6 +443,134 @@ async def test_async_generate_modernized_candidate(coordinator, monkeypatch):
         rel_path, full_path, unchanged_content, FunctionalDomain.AUTOMATION
     )
     assert result_unchanged is None
+
+
+async def test_async_generate_modernized_candidate_runs_modernize_in_executor(
+    coordinator, monkeypatch
+):
+    """CPU-bound modernization is dispatched to the executor, not the loop."""
+    content = (
+        "blueprint:\n  name: Test\n  domain: automation\naction:\n  - service: light.turn_on\n"
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(return_value=CompatibilityReport(severity=None)),
+    )
+
+    dispatched: list[Any] = []
+
+    async def _recording_executor(target, *args, **kwargs):
+        """Record executor dispatches, then run the target inline."""
+        dispatched.append(target)
+        return target(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator.hass, "async_add_executor_job", _recording_executor)
+
+    result = await coordinator.async_generate_modernized_candidate(
+        "automation/test.yaml",
+        "/config/blueprints/automation/test.yaml",
+        content,
+        FunctionalDomain.AUTOMATION,
+    )
+
+    assert result is not None
+    assert modernize_legacy_blueprint_yaml in dispatched
+
+
+async def test_candidate_with_definite_variables_binding_is_accepted(coordinator, monkeypatch):
+    """A payload bound by top-level ``variables:`` survives candidate validation.
+
+    The modernizer keeps ``{{ math.pi }}`` when the blueprint itself binds
+    ``math``; the compatibility pass must honor that definite, run-time
+    binding instead of reporting the payload with an empty scope. The
+    same reference in a trigger (attach-time) field stays unbound.
+
+    Assertions run at the template-validation level (plus candidate
+    generation with the version-sensitive domain baseline mocked out,
+    as in the neighboring candidate tests): intermediate Core versions
+    reject ``data:`` templates in baseline domain validation for
+    reasons unrelated to the binding logic under test.
+    """
+    rel_path = "automation/test.yaml"
+    full_path = "/config/blueprints/automation/test.yaml"
+    content = (
+        "blueprint:\n  name: Test\n  domain: automation\n"
+        "  source_url: https://example.com/bp.yaml\n"
+        "variables:\n  math:\n    pi: 9\n"
+        "trigger:\n  - trigger: time\n    at: '10:00:00'\n"
+        "action:\n  - service: light.turn_on\n"
+        "    data:\n      note: 'pi is {{ math.pi }}'\n"
+    )
+
+    monkeypatch.setattr(coordinator, "_async_run_baseline_validation", AsyncMock())
+    candidate = await coordinator.async_generate_modernized_candidate(
+        rel_path, full_path, content, FunctionalDomain.AUTOMATION
+    )
+    assert candidate is not None
+    modernized_content, _diff_text = candidate
+    assert "action: light.turn_on" in modernized_content
+    assert "pi is {{ math.pi }}" in modernized_content
+
+    # The real template pass accepts the bound payload in the action
+    # field and still reports the same reference in a trigger field,
+    # where run-time ``variables:`` are not yet bound.
+    assert (
+        await coordinator._async_validate_templates_with_fresh_fallback(
+            yaml_util.parse_yaml(modernized_content)
+        )
+        is None
+    )
+
+    trigger_content = (
+        "blueprint:\n  name: Test\n  domain: automation\n"
+        "  source_url: https://example.com/bp.yaml\n"
+        "variables:\n  math:\n    pi: 9\n"
+        "trigger:\n  - trigger: template\n"
+        "    value_template: '{{ math.pi > 3 }}'\n"
+        "action:\n  - action: light.turn_on\n"
+    )
+    trigger_error = await coordinator._async_validate_templates_with_fresh_fallback(
+        yaml_util.parse_yaml(trigger_content)
+    )
+    assert trigger_error is not None
+    assert "'math' is not available" in trigger_error[1]
+
+    unbound = trigger_content.replace("action: light.turn_on", "service: light.turn_on").replace(
+        "math.pi > 3", "math"
+    )
+    rewritten = modernize_legacy_blueprint_yaml(unbound)
+    assert "action: light.turn_on" in rewritten
+    assert "{{ math }}" in rewritten
+    assert (
+        await coordinator.async_generate_modernized_candidate(
+            rel_path, full_path, unbound, FunctionalDomain.AUTOMATION
+        )
+        is None
+    )
+
+    binding = {"variables": {"math": {"pi": 9}, "later": "{{ math.pi }}"}}
+    event = {"event": "example", "event_data": {"value": "{{ math.pi }}"}}
+    validate = coordinator._async_validate_templates_with_fresh_fallback
+    assert await validate({"actions": [binding, event]}) is None
+    assert await validate({"actions": binding}) is None
+    repeat = {"repeat": {"count": 1, "sequence": [binding, event]}}
+    assert await validate({"actions": repeat}) is None
+    assert await validate({"actions": {"if": [], "then": [binding], "else": [event]}}) is not None
+    branch = {"sequence": [binding, event]}
+    assert await validate({"actions": [{"parallel": [branch]}]}) is None
+    assert await validate({"actions": [{"parallel": [[binding, event]]}]}) is None
+    assert await validate({"actions": [{"parallel": [[binding], [event]]}]}) is not None
+    assert await validate({"actions": [{"parallel": [branch, {"sequence": [event]}]}]}) is not None
+    for possible in (
+        {"parallel": [branch]},
+        {"if": [], "then": [binding]},
+        {**binding, "enabled": False},
+        {"event": "example", "event_data": {"items": [binding]}},
+    ):
+        error = await validate({"actions": [possible, event]})
+        assert error is not None
+        assert "'math' is not available" in error[1]
 
 
 async def test_compatibility_inspection_and_urls(coordinator):
@@ -708,6 +879,21 @@ async def test_auto_pin_and_auto_unpin_state_machine(coordinator, monkeypatch):
         AsyncMock(return_value=clean_report),
     )
 
+    with patch.object(coordinator._store, "async_save", side_effect=[OSError("sync"), None]):
+        await coordinator._process_blueprint_content(
+            path,
+            coordinator.data[path],
+            fixed_remote_content,
+            "https://github.com/author/motion.yaml",
+            [],
+            set(),
+            new_etag="clean",
+            new_last_modified="today",
+        )
+    assert coordinator.data[path]["pinned"] is True
+    assert coordinator.data[path]["etag"] is None
+    assert coordinator.data[path]["last_modified"] is None
+    unpin_spy.reset_mock()
     await coordinator._process_blueprint_content(
         path,
         coordinator.data[path],
@@ -719,7 +905,9 @@ async def test_auto_pin_and_auto_unpin_state_machine(coordinator, monkeypatch):
     # Auto-unpinned!
     assert "pinned" not in coordinator._persisted_metadata.get(rel_path, {})
     assert "upstream_incompatible_hash" not in coordinator._persisted_metadata.get(rel_path, {})
-    unpin_spy.assert_called_once_with(rel_path, path)
+    unpin_spy.assert_called_once_with(
+        rel_path, path, expected_pin=ANY, refresh_work=ANY, raise_errors=True
+    )
 
     # Case C: Unpinned blueprint with no prior metadata does not insert empty entry
     unpinned_path = "/config/blueprints/automation/clean.yaml"
@@ -740,6 +928,200 @@ async def test_auto_pin_and_auto_unpin_state_machine(coordinator, monkeypatch):
     )
     assert unpinned_rel not in coordinator._persisted_metadata
     assert "" not in coordinator._persisted_metadata
+
+
+@pytest.mark.asyncio
+async def test_manual_pin_during_validation_survives_clean_report(coordinator, monkeypatch):
+    """A manual pin recorded mid-validation is not removed by a clean report."""
+    path = "/config/blueprints/automation/motion.yaml"
+    rel_path = "automation/motion.yaml"
+    coordinator.data = {
+        path: {
+            "relative_path": rel_path,
+            "local_hash": "local_patched_hash",
+            "remote_hash": "upstream_broken_hash",
+            "pinned": True,
+            "upstream_incompatible_hash": "upstream_broken_hash",
+        }
+    }
+    coordinator._persisted_metadata = {
+        rel_path: {
+            "pinned": True,
+            "upstream_incompatible_hash": "upstream_broken_hash",
+        }
+    }
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _gated_validate(*_args, **_kwargs):
+        """Pause validation so a manual pin lands mid-check."""
+        started.set()
+        await release.wait()
+        return CompatibilityReport(severity=None)
+
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(side_effect=_gated_validate),
+    )
+    remote_content = (
+        "blueprint:\n"
+        "  name: Motion Fixed\n"
+        "  domain: automation\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: binary_sensor.motion\n"
+        "action:\n"
+        "  - action: light.turn_on\n"
+        "    target:\n"
+        "      entity_id: light.living_room\n"
+    )
+    task = asyncio.create_task(
+        coordinator._process_blueprint_content(
+            path,
+            coordinator.data[path],
+            remote_content,
+            "https://github.com/author/motion.yaml",
+            [],
+            set(),
+        )
+    )
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await coordinator.async_pin_blueprint(rel_path, path, PinReason.MANUAL.value)
+    finally:
+        release.set()
+        try:
+            await asyncio.wait_for(task, timeout=10)
+        except TimeoutError:
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+            raise
+    # The manual pin recorded while validation ran remains in place.
+    assert coordinator._persisted_metadata[rel_path]["pinned"] is True
+    assert coordinator._persisted_metadata[rel_path]["pinned_reason"] == PinReason.MANUAL.value
+    # The rejected unpin must not publish the stale updatable verdict.
+    assert coordinator.data[path]["updatable"] is False
+
+    # Control: with an unchanged compatibility pin, a clean report clears it.
+    coordinator._persisted_metadata[rel_path].pop("pinned_reason", None)
+    coordinator.data[path].pop("pinned_reason", None)
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(return_value=CompatibilityReport(severity=None)),
+    )
+    await coordinator._process_blueprint_content(
+        path,
+        coordinator.data[path],
+        remote_content,
+        "https://github.com/author/motion.yaml",
+        [],
+        set(),
+    )
+    assert "pinned" not in coordinator._persisted_metadata.get(rel_path, {})
+
+
+@pytest.mark.asyncio
+async def test_manual_pin_before_branch_selection_is_not_auto_unpinned(coordinator, monkeypatch):
+    """A manual pin landing before branch selection suppresses auto-unpin."""
+    path = "/config/blueprints/automation/motion.yaml"
+    rel_path = "automation/motion.yaml"
+    coordinator.data = {
+        path: {
+            "relative_path": rel_path,
+            "local_hash": "local_patched_hash",
+            "remote_hash": "upstream_broken_hash",
+            "pinned": True,
+            "pinned_reason": PinReason.HA_UPDATE_INCOMPATIBILITY.value,
+            "upstream_incompatible_hash": "upstream_broken_hash",
+        }
+    }
+    coordinator._persisted_metadata = {
+        rel_path: {
+            "pinned": True,
+            "pinned_reason": PinReason.HA_UPDATE_INCOMPATIBILITY.value,
+            "upstream_incompatible_hash": "upstream_broken_hash",
+        }
+    }
+    # The queued info snapshot still shows the compatibility pin...
+    stale_info = dict(coordinator.data[path])
+
+    async def _pin_manual_then_validate(*_args, **_kwargs):
+        """Land a manual pin during remote validation, then pass validation."""
+        await coordinator.async_pin_blueprint(rel_path, path, PinReason.MANUAL.value)
+        return
+
+    monkeypatch.setattr(
+        coordinator,
+        "_async_validate_blueprint_with_fresh_fallback",
+        AsyncMock(side_effect=_pin_manual_then_validate),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(return_value=CompatibilityReport(severity=None)),
+    )
+    unpin_spy = AsyncMock(side_effect=coordinator.async_unpin_blueprint)
+    monkeypatch.setattr(coordinator, "async_unpin_blueprint", unpin_spy)
+
+    remote_content = (
+        "blueprint:\n"
+        "  name: Motion Fixed\n"
+        "  domain: automation\n"
+        "trigger:\n"
+        "  - platform: state\n"
+        "    entity_id: binary_sensor.motion\n"
+        "action:\n"
+        "  - action: light.turn_on\n"
+        "    target:\n"
+        "      entity_id: light.living_room\n"
+    )
+    await coordinator._process_blueprint_content(
+        path,
+        stale_info,
+        remote_content,
+        "https://github.com/author/motion.yaml",
+        [],
+        set(),
+    )
+
+    # The authoritative manual pin wins: no auto-unpin branch is entered.
+    unpin_spy.assert_not_called()
+    assert coordinator._persisted_metadata[rel_path]["pinned"] is True
+    assert coordinator._persisted_metadata[rel_path]["pinned_reason"] == PinReason.MANUAL.value
+    assert coordinator.data[path]["updatable"] is False
+
+
+@pytest.mark.asyncio
+async def test_unpin_rejects_snapshot_superseded_by_manual_pin(coordinator):
+    """expected_pin compares the scanned snapshot under the lock."""
+    path = "/config/blueprints/automation/motion.yaml"
+    rel_path = "automation/motion.yaml"
+    coordinator.data = {path: {"relative_path": rel_path}}
+    coordinator._persisted_metadata = {
+        rel_path: {
+            "pinned": True,
+            "pinned_reason": PinReason.HA_UPDATE_INCOMPATIBILITY.value,
+            "upstream_incompatible_hash": "bad_hash",
+        }
+    }
+    scanned_snapshot = coordinator._current_pin_snapshot(rel_path)
+    # A manual pin lands after the snapshot but before the unpin lock.
+    await coordinator.async_pin_blueprint(rel_path, path, PinReason.MANUAL.value)
+    assert (
+        await coordinator.async_unpin_blueprint(rel_path, path, expected_pin=scanned_snapshot)
+        is False
+    )
+    assert coordinator._persisted_metadata[rel_path]["pinned_reason"] == PinReason.MANUAL.value
+
+    current_snapshot = coordinator._current_pin_snapshot(rel_path)
+    assert (
+        await coordinator.async_unpin_blueprint(rel_path, path, expected_pin=current_snapshot)
+        is True
+    )
+    assert "pinned" not in coordinator._persisted_metadata.get(rel_path, {})
 
 
 async def test_dismissal_lifecycle(coordinator, monkeypatch):
@@ -780,9 +1162,12 @@ async def test_dismissal_lifecycle(coordinator, monkeypatch):
     )
     issue_mock = MagicMock()
     monkeypatch.setattr(coordinator, "_async_create_incompatibility_issue", issue_mock)
+    generate_candidate = AsyncMock(return_value=None)
+    monkeypatch.setattr(coordinator, "async_generate_modernized_candidate", generate_candidate)
 
     await coordinator.async_run_post_update_compatibility_guard(force=True)
     issue_mock.assert_not_called()
+    generate_candidate.assert_not_awaited()
 
     # Blueprint content changed (hash_v2): dismissal cleared and re-evaluated
     monkeypatch.setattr(
@@ -801,6 +1186,7 @@ async def test_dismissal_lifecycle(coordinator, monkeypatch):
     )
     await coordinator.async_run_post_update_compatibility_guard(force=True)
     issue_mock.assert_called_once()
+    generate_candidate.assert_awaited_once()
     assert "dismissed_warning" not in coordinator._persisted_metadata.get(rel_path, {})
 
 
@@ -852,7 +1238,7 @@ async def test_incompatible_blueprint_repair_flow(coordinator, hass, monkeypatch
     delete_issue_mock = MagicMock()
     monkeypatch.setattr(ir, "async_delete_issue", delete_issue_mock)
 
-    result_af_apply = await flow.async_step_auto_fix({"confirm_apply": True})
+    result_af_apply = await flow.async_step_auto_fix(_auto_fix_choice(result_af_form))
     assert result_af_apply.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
     assert coordinator._persisted_metadata["automation/broken.yaml"]["pinned"] is True
     delete_issue_mock.assert_called_with(hass, DOMAIN, issue_id)
@@ -878,15 +1264,38 @@ async def test_incompatible_blueprint_repair_flow(coordinator, hass, monkeypatch
     assert "dismissed_warning" in coordinator._persisted_metadata["automation/broken.yaml"]
 
 
-async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch):
+def _auto_fix_choice(form) -> dict[str, object]:
+    """Return the confirmation value from a rendered auto-fix form."""
+    selector = next(iter(form["data_schema"].schema.values()))
+    return {"confirm_apply": selector.config["options"][0]["value"]}
+
+
+def _fork_choice(form, action: RepairForkAction) -> dict[str, object]:
+    """Read the review-bound value for the requested choice."""
+    selector = next(iter(form["data_schema"].schema.values()))
+    return {
+        "fork_action": next(
+            option["value"]
+            for option in selector.config["options"]
+            if option["value"].rsplit(":", 1)[-1] == action.value
+        )
+    }
+
+
+async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch, tmp_path):
     """Test switching to a community fork and handling deprecation parity."""
     issue_id = coordinator.get_incompatible_issue_id(
         "automation/fork_test.yaml", FunctionalDomain.AUTOMATION
     )
+    bp = tmp_path / "blueprints" / "automation" / "fork_test.yaml"
+    bp.parent.mkdir(parents=True)
+    original = "blueprint:\n  name: DistinctiveOldSnapshotLine\n  domain: automation\n"
+    bp.write_text(original, encoding="utf-8")
+    monkeypatch.setattr(hass.config, "path", lambda *parts: str(tmp_path.joinpath(*parts)))
     issue_data = {
         "config_entry_id": coordinator.config_entry.entry_id,
         "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
-        "path": "/config/blueprints/automation/fork_test.yaml",
+        "path": str(bp),
         "relative_path": "automation/fork_test.yaml",
         "domain": FunctionalDomain.AUTOMATION.value,
         "name": "Fork Test",
@@ -904,10 +1313,11 @@ async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch
     # Mock coordinator fetching fork data safely
     monkeypatch.setattr(
         coordinator,
-        "async_fetch_import_data",
+        "_async_fetch_import_data",
         AsyncMock(
             return_value=(
-                "blueprint:\n  name: Forked\n  domain: automation\n",
+                "blueprint:\n  name: Forked\n  domain: automation\n"
+                "  source_url: https://github.com/original/fork_test.yaml\n",
                 "https://github.com/parity_fork/fork.yaml",
                 "author",
                 "Forked",
@@ -940,27 +1350,20 @@ async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch
         "async_validate_local_blueprint_compatibility",
         AsyncMock(return_value=parity_report),
     )
-    monkeypatch.setattr(
-        BlueprintUpdateCoordinator,
-        "_read_blueprint_file",
-        MagicMock(return_value=("old_content", "old_hash")),
-    )
-    monkeypatch.setattr(
-        BlueprintFileStore,
-        "capture_precondition",
-        MagicMock(return_value=FileRevisionPrecondition.existing("old_hash")),
-    )
-
     result_confirm = await flow.async_step_change_url(
         {"url": "https://github.com/parity_fork/fork.yaml"}
     )
     assert result_confirm.get("type") == data_entry_flow.FlowResultType.FORM
     assert result_confirm.get("step_id") == "confirm_fork"
+    # The install precondition is bound to the same snapshot as the diff.
+    assert flow._pending_precondition is not None
+    assert flow._pending_precondition.content_hash == BlueprintFileStore._hash_file(str(bp))
     placeholders = result_confirm.get("description_placeholders") or {}
     assert "Fork Contains the Same Deprecation Warning" in str(placeholders.get("fork_notice"))
+    # The displayed diff is computed from the snapshot text, shown removed.
+    assert "-  name: DistinctiveOldSnapshotLine" in str(placeholders.get("diff_text"))
 
     # Proceed with fork
-    monkeypatch.setattr(coordinator, "async_install_blueprint", AsyncMock(return_value=None))
     delete_mock = MagicMock()
     monkeypatch.setattr(ir, "async_delete_issue", delete_mock)
 
@@ -968,7 +1371,7 @@ async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch
         "upstream_incompatible_hash": "bad_hash"
     }
     result_exec = await flow.async_step_confirm_fork(
-        {"fork_action": RepairForkAction.PROCEED.value}
+        _fork_choice(result_confirm, RepairForkAction.PROCEED)
     )
     assert result_exec.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
     assert (
@@ -979,7 +1382,253 @@ async def test_repair_flow_change_url_fork_parity(coordinator, hass, monkeypatch
         "upstream_incompatible_hash"
         not in coordinator._persisted_metadata["automation/fork_test.yaml"]
     )
+    coordinator._start_background_refresh = MagicMock()
+    coordinator.data = {}
+    coordinator._persisted_metadata.clear()
+    scanned = await coordinator._async_update_data()
+    assert scanned[str(bp)]["source_url"] == "https://github.com/parity_fork/fork.yaml"
+    assert Path(BlueprintFileStore.backup_path(str(bp), 1)).read_text(encoding="utf-8") == original
     delete_mock.assert_called_with(hass, DOMAIN, issue_id)
+
+
+@pytest.mark.asyncio
+async def test_fork_change_url_concurrent_submission_redisplays_form(
+    coordinator, hass, monkeypatch, tmp_path
+):
+    """Only the current fork review can apply, even if auto-fix capture overlaps it."""
+    relative = "automation/fork_test.yaml"
+    bp_file = tmp_path / "blueprints" / relative
+    bp_file.parent.mkdir(parents=True)
+    bp_file.write_text("blueprint:\n  name: Original\n  domain: automation\n", encoding="utf-8")
+    monkeypatch.setattr(hass.config, "path", lambda *parts: str(tmp_path.joinpath(*parts)))
+    coordinator.data[str(bp_file)] = {"relative_path": relative, "remote_hash": "original-hash"}
+    issue_data = {
+        "config_entry_id": coordinator.config_entry.entry_id,
+        "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
+        "path": str(bp_file),
+        "relative_path": "automation/fork_test.yaml",
+        "domain": FunctionalDomain.AUTOMATION.value,
+        "name": "Fork Test",
+        "source_url": "https://github.com/original/fork_test.yaml",
+        "has_auto_fix": "true",
+        "candidate_content": "",
+        "diff_text": "",
+        "warnings": "Deprecated service syntax",
+    }
+    flow = IncompatibleBlueprintRepairFlow(coordinator, "fork_issue", issue_data)
+    flow.hass = hass
+    contents = {
+        "https://a.example/fork.yaml": "blueprint:\n  name: AAA\n  domain: automation\n",
+        "https://b.example/fork.yaml": "blueprint:\n  name: BBB\n  domain: automation\n",
+    }
+    started = asyncio.Event()
+    release = asyncio.Event()
+    capturing, release_capture = asyncio.Event(), asyncio.Event()
+    fetch_calls = {"count": 0}
+    capture = BlueprintFileStore.capture_precondition
+    real_executor = hass.async_add_executor_job.side_effect
+
+    async def gated_capture(target, *args, **kwargs):
+        """Let the local auto-fix read complete after the newer fork review."""
+        result = await real_executor(target, *args, **kwargs)
+        if target is capture:
+            capturing.set()
+            await release_capture.wait()
+        return result
+
+    monkeypatch.setattr(hass.async_add_executor_job, "side_effect", gated_capture)
+
+    async def gated_fetch(url):
+        """Block the first fetch so a second submission overlaps it."""
+        fetch_calls["count"] += 1
+        if fetch_calls["count"] == 1:
+            started.set()
+            await release.wait()
+        return (contents[url], url, "author", "name", MagicMock())
+
+    monkeypatch.setattr(coordinator, "_async_fetch_import_data", AsyncMock(side_effect=gated_fetch))
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(
+            return_value=CompatibilityReport(
+                severity=IncompatibilitySeverity.DEPRECATION,
+                warnings=["Deprecated service syntax"],
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "async_generate_modernized_candidate",
+        AsyncMock(
+            side_effect=lambda rel, path, content, domain, dynamic_replacements=None: (
+                content.replace("name: BBB", "name: Modernized BBB"),
+                "https://fork.example/candidate.yaml",
+            )
+        ),
+    )
+
+    local_auto_fix = asyncio.create_task(flow.async_step_auto_fix())
+    first = asyncio.create_task(flow.async_step_change_url({"url": "https://a.example/fork.yaml"}))
+    try:
+        await asyncio.wait_for(capturing.wait(), timeout=10)
+        await asyncio.wait_for(started.wait(), timeout=10)
+        second_task = asyncio.create_task(
+            flow.async_step_change_url({"url": "https://b.example/fork.yaml"})
+        )
+        second = await asyncio.wait_for(second_task, timeout=10)
+        assert second.get("step_id") == "change_url"
+        assert fetch_calls["count"] == 1
+        release.set()
+        first_result = await asyncio.wait_for(first, timeout=10)
+        assert first_result.get("step_id") == "confirm_fork"
+        assert flow._pending_content == contents["https://a.example/fork.yaml"]
+
+        bp_file.write_text("blueprint:\n  name: Edited\n  domain: automation\n", encoding="utf-8")
+        current_revision = capture(str(bp_file))
+        fork_url = "https://b.example/fork.yaml"
+        review = await flow.async_step_change_url({"url": fork_url})
+        assert review.get("step_id") == "confirm_fork"
+    finally:
+        release.set()
+        release_capture.set()
+        await asyncio.wait_for(asyncio.gather(first, local_auto_fix), timeout=10)
+
+    assert flow._pending_precondition == current_revision
+    review_schema = review.get("data_schema")
+    assert review_schema is not None
+    for action in (RepairForkAction.PROCEED, RepairForkAction.AUTO_FIX):
+        stale = _fork_choice(first_result, action)
+        shown = await flow.async_step_confirm_fork(review_schema(stale))
+        assert _fork_choice(shown, action) == _fork_choice(review, action)
+    assert "name: Edited" in bp_file.read_text(encoding="utf-8")
+
+    patch_review = await flow.async_step_confirm_fork(
+        _fork_choice(review, RepairForkAction.AUTO_FIX)
+    )
+    assert patch_review.get("step_id") == "auto_fix"
+    assert "-  name: Edited" in (patch_review.get("description_placeholders") or {})["diff_text"]
+    monkeypatch.setattr(ir, "async_delete_issue", MagicMock())
+    stale_local_choice = _auto_fix_choice(local_auto_fix.result())
+    patch_schema = patch_review.get("data_schema")
+    assert patch_schema is not None
+    stale_result = await flow.async_step_auto_fix(patch_schema(stale_local_choice))
+    assert stale_result.get("errors") == {"base": "confirmation_required"}
+    assert "name: Edited" in bp_file.read_text(encoding="utf-8")
+    applied = await flow.async_step_auto_fix(_auto_fix_choice(patch_review))
+    assert applied.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert "name: Modernized BBB" in bp_file.read_text(encoding="utf-8")
+    remote = contents[fork_url]
+    baseline = hash_content(remote, fork_url, expected_domain=FunctionalDomain.AUTOMATION)
+    assert coordinator._persisted_metadata[relative]["upstream_incompatible_hash"] == baseline
+    coordinator._start_background_refresh = MagicMock()
+    scan = await coordinator._async_update_data()
+    assert scan[str(bp_file)]["local_hash"] != baseline
+    validate = AsyncMock(return_value=CompatibilityReport(severity=None))
+    monkeypatch.setattr(coordinator, "async_validate_local_blueprint_compatibility", validate)
+    await coordinator._process_blueprint_content(
+        str(bp_file), scan[str(bp_file)], remote, fork_url, [], set()
+    )
+    validate.assert_not_awaited()
+    assert coordinator.data[str(bp_file)]["pinned"] is True
+    assert coordinator.data[str(bp_file)]["updatable"] is False
+
+
+@pytest.mark.asyncio
+async def test_fork_stale_precondition_preserves_edited_file(
+    coordinator, hass, monkeypatch, tmp_path
+):
+    """An edit after review makes the fork install CAS reject; nothing publishes."""
+    bp_file = tmp_path / "fork_test.yaml"
+    original = (
+        "blueprint:\n  name: Original\n  domain: automation\n"
+        "  source_url: https://original.example/fork.yaml\n"
+    )
+    bp_file.write_text(original, encoding="utf-8")
+    path = str(bp_file)
+    rel_path = "automation/fork_test.yaml"
+    coordinator.data = {
+        path: {"relative_path": rel_path, "source_url": "https://original.example/fork.yaml"}
+    }
+    coordinator._persisted_metadata = {
+        rel_path: {
+            "source_url": "https://original.example/fork.yaml",
+            "upstream_incompatible_hash": "bad_hash",
+        }
+    }
+    issue_data = {
+        "config_entry_id": coordinator.config_entry.entry_id,
+        "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
+        "path": path,
+        "relative_path": rel_path,
+        "domain": FunctionalDomain.AUTOMATION.value,
+        "name": "Fork Test",
+        "source_url": "https://original.example/fork.yaml",
+        "has_auto_fix": "true",
+        "candidate_content": "",
+        "diff_text": "",
+        "warnings": "Deprecated service syntax",
+    }
+    flow = IncompatibleBlueprintRepairFlow(coordinator, "fork_issue", issue_data)
+    flow.hass = hass
+    fork_content = "blueprint:\n  name: Forked\n  domain: automation\n"
+    monkeypatch.setattr(
+        coordinator,
+        "_async_fetch_import_data",
+        AsyncMock(
+            return_value=(
+                fork_content,
+                "https://fork.example/fork.yaml",
+                "author",
+                "Forked",
+                MagicMock(),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "async_validate_local_blueprint_compatibility",
+        AsyncMock(
+            return_value=CompatibilityReport(
+                severity=IncompatibilitySeverity.DEPRECATION,
+                warnings=["Deprecated service syntax"],
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        coordinator,
+        "async_generate_modernized_candidate",
+        AsyncMock(
+            side_effect=lambda rel, p, content, domain, dynamic_replacements=None: (
+                content,
+                "https://fork.example/fork.yaml",
+            )
+        ),
+    )
+    delete_mock = MagicMock()
+    monkeypatch.setattr(ir, "async_delete_issue", delete_mock)
+
+    review = await flow.async_step_change_url({"url": "https://fork.example/fork.yaml"})
+    assert review.get("step_id") == "confirm_fork"
+    assert flow._pending_precondition is not None
+    assert flow._pending_precondition.content_hash == BlueprintFileStore._hash_file(path)
+
+    edited = "blueprint:\n  name: User Edit\n  domain: automation\n"
+    bp_file.write_text(edited, encoding="utf-8")
+
+    result = await flow.async_step_confirm_fork(_fork_choice(review, RepairForkAction.PROCEED))
+    assert result.get("type") == data_entry_flow.FlowResultType.FORM
+    assert result.get("step_id") == "change_url"
+    assert result.get("errors") == {"url": "file_changed"}
+    assert bp_file.read_text(encoding="utf-8") == edited
+    assert coordinator.data[path]["source_url"] == "https://original.example/fork.yaml"
+    assert coordinator._persisted_metadata[rel_path]["source_url"] == (
+        "https://original.example/fork.yaml"
+    )
+    delete_mock.assert_not_called()
+    refreshed = await flow.async_step_change_url({"url": "https://fork.example/fork.yaml"})
+    assert refreshed.get("step_id") == "confirm_fork"
+    assert "User Edit" in (refreshed.get("description_placeholders") or {})["diff_text"]
 
 
 async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatch):
@@ -1016,7 +1665,7 @@ async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatc
         "async_install_blueprint",
         AsyncMock(side_effect=RuntimeError("Disk write failed")),
     )
-    result_af_fail = await flow.async_step_auto_fix({"confirm_apply": True})
+    result_af_fail = await flow.async_step_auto_fix(_auto_fix_choice(result_af_no_confirm))
     assert result_af_fail.get("type") == data_entry_flow.FlowResultType.ABORT
     assert result_af_fail.get("reason") == "patch_failed"
 
@@ -1035,7 +1684,7 @@ async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatc
     # Case 7: Change URL client fetch error -> invalid_url
     monkeypatch.setattr(
         coordinator,
-        "async_fetch_import_data",
+        "_async_fetch_import_data",
         AsyncMock(side_effect=HomeAssistantError("Network connection failed")),
     )
     result_url_err = await flow.async_step_change_url(
@@ -1047,21 +1696,30 @@ async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatc
     flow._pending_url = "https://example.com/fork.yaml"
     flow._pending_content = "blueprint:\n  name: Test\n  domain: automation\n"
     flow._fork_candidate = ("modern content", "- old\n+ modern")
+    flow._fork_review_token = "review"
     flow._pending_precondition = FileRevisionPrecondition.existing("precondition_hash")
+    flow._pending_reviewed_text = "old\n"
+    monkeypatch.setattr(
+        BlueprintFileStore,
+        "read_revision_snapshot",
+        MagicMock(return_value=("old\n", flow._pending_precondition)),
+    )
     result_fork_to_af = await flow.async_step_confirm_fork(
-        {"fork_action": RepairForkAction.AUTO_FIX.value}
+        _fork_choice(flow._show_fork_confirmation(), RepairForkAction.AUTO_FIX)
     )
     assert result_fork_to_af.get("step_id") == "auto_fix"
     assert flow.candidate_content == "modern content"
-    assert flow.diff_text == "- old\n+ modern"
+    assert "-old\n+modern content" in flow.diff_text
 
-    # When no candidate can be generated, AUTO_FIX proceeds with fork switch
+    # A superseded AUTO_FIX choice cannot apply a fork as-is.
     flow._fork_candidate = None
+    flow._fork_review_token = "another-review"
     monkeypatch.setattr(coordinator, "async_install_blueprint", AsyncMock(return_value=None))
     result_fork_no_candidate = await flow.async_step_confirm_fork(
-        {"fork_action": RepairForkAction.AUTO_FIX.value}
+        {"fork_action": "review:auto_fix"}
     )
-    assert result_fork_no_candidate.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
+    assert result_fork_no_candidate.get("step_id") == "confirm_fork"
+    coordinator.async_install_blueprint.assert_not_awaited()
 
     result_fork_to_diff_url = await flow.async_step_confirm_fork(
         {"fork_action": RepairForkAction.DIFFERENT_URL.value}
@@ -1069,13 +1727,14 @@ async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatc
     assert result_fork_to_diff_url.get("step_id") == "change_url"
 
     # Case 9: Fork install failure -> error in form
+    flow._fork_review_token = "retry-review"
     monkeypatch.setattr(
         coordinator,
         "async_install_blueprint",
         AsyncMock(side_effect=RuntimeError("Install failed")),
     )
     result_fork_fail = await flow.async_step_confirm_fork(
-        {"fork_action": RepairForkAction.PROCEED.value}
+        _fork_choice(flow._show_fork_confirmation(), RepairForkAction.PROCEED)
     )
     assert (result_fork_fail.get("errors") or {}).get("base") == "Install failed"
 
@@ -1086,7 +1745,9 @@ async def test_incompatible_repair_flow_edge_cases(coordinator, hass, monkeypatc
         AsyncMock(side_effect=FileRevisionMismatchError("Revision mismatch")),
     )
     flow.candidate_source_file_hash = "stale_hash"
-    result_af_file_changed = await flow.async_step_auto_fix({"confirm_apply": True})
+    result_af_file_changed = await flow.async_step_auto_fix(
+        _auto_fix_choice(await flow.async_step_auto_fix())
+    )
     assert result_af_file_changed.get("type") == data_entry_flow.FlowResultType.ABORT
     assert result_af_file_changed.get("reason") == "file_changed"
 
@@ -1549,8 +2210,8 @@ async def test_modernize_preserves_multiline_and_plain_strings() -> None:
     # Multiline plain scalar lines preserved
     assert "        service: light.turn_on\n" in modernized
     assert "        platform: state\n" in modernized
-    # Jinja template inside multiline modernized
-    assert "(states('sensor.x') | float(0) * 2) | round(0, \"floor\")" in modernized
+    # The computed rounding operand cannot be proved safe to convert.
+    assert "math.floor(states('sensor.x') | float * 2)" in modernized
     # Actual action outside multiline modernized
     assert "  - action: light.turn_on\n" in modernized
 
@@ -1951,7 +2612,7 @@ def test_modernize_math_conversions() -> None:
     modernized = modernize_legacy_blueprint_yaml(content, FunctionalDomain.AUTOMATION)
     assert "val_floor: \"{{ ((1.5) | round(0, 'floor')) }}\"" in modernized
     assert "val_ceil: \"{{ ((1.2) | round(0, 'ceil')) }}\"" in modernized
-    assert "val_nested: \"{{ (((2.3) | round(0, 'ceil')) | round(0, 'floor')) }}\"" in modernized
+    assert "val_nested: \"{{ ((2.3) | round(0, 'ceil')) }}\"" in modernized
     assert 'val_sin: "{{ sin(0.5) }}"' in modernized
     assert "math.floor" not in modernized
     assert "math.ceil" not in modernized
@@ -2007,6 +2668,17 @@ def test_discover_ha_math_capabilities() -> None:
         fb_globals, fb_round = _discover_ha_math_capabilities()
         assert fb_globals == _DEFAULT_MATH_GLOBALS
         assert fb_round == _DEFAULT_MATH_FILTER_METHODS
+
+
+@pytest.mark.parametrize("payload", ["data", "event_data"])
+async def test_template_validation_distinguishes_alias_payloads(coordinator, payload) -> None:
+    """Literal action labels are not templates, but identically named payload values are."""
+    action = {"alias": "Room {{ math.pi }}"}
+    assert coordinator._validate_template_value({"action": [action]}, "") is None
+    nested = {**action, payload: {"alias": "{{ invalid syntax here {{"}}
+    error = coordinator._validate_template_value({"action": [nested]}, "")
+    assert error
+    assert error[0] == f"action[0].{payload}.alias"
 
 
 async def test_validate_blueprint_compatibility_skips_metadata_templates(coordinator) -> None:
@@ -2282,41 +2954,53 @@ async def test_post_update_guard_does_not_persist_version_on_timeout(
     assert coordinator._last_ha_version == "2026.9.0"
 
 
+@pytest.mark.parametrize("edit_after_validation", [False, True])
 async def test_post_update_guard_persists_version_on_clean_completion(
-    coordinator: BlueprintUpdateCoordinator, hass, monkeypatch: pytest.MonkeyPatch
+    coordinator: BlueprintUpdateCoordinator,
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    edit_after_validation: bool,
 ) -> None:
     """Test that HA version is persisted when all scans and validations succeed cleanly."""
     hass.config.version = "2026.10.0"
     coordinator._last_ha_version = "2026.9.0"
     coordinator.config_entry.options = MappingProxyType({CONF_CHECK_COMPATIBILITY: True})
 
-    monkeypatch.setattr(
-        coordinator,
-        "async_scan_all_local_blueprint_files",
-        AsyncMock(
-            return_value={
-                "/config/blueprints/automation/test.yaml": {
-                    "relative_path": "automation/test.yaml",
-                    "content": "blueprint: ...",
-                    "domain": "automation",
-                    "local_hash": "hash1",
-                }
-            }
-        ),
-    )
+    monkeypatch.setattr(hass.config, "path", lambda *parts: str(tmp_path.joinpath(*parts)))
+    relative_path = "automation/test.yaml"
+    path = tmp_path / "blueprints" / relative_path
+    path.parent.mkdir(parents=True)
+    content = "blueprint:\n  name: Original\n  domain: automation\n"
+    path.write_text(content, encoding="utf-8")
+    digest = hashlib.sha256(content.encode()).hexdigest()
     clean_report = CompatibilityReport(severity=None)
     monkeypatch.setattr(
         coordinator,
         "async_validate_local_blueprint_compatibility",
         AsyncMock(return_value=clean_report),
     )
-    save_spy = AsyncMock(side_effect=coordinator.async_save_ha_version)
+    real_save = coordinator.async_save_ha_version
+
+    async def save_after_validation(*args, **kwargs):
+        """Edit after the final guard walk and before the actual version write."""
+        if edit_after_validation:
+            path.write_text(content.replace("Original", "Edited"), encoding="utf-8")
+        return await real_save(*args, **kwargs)
+
+    save_spy = AsyncMock(side_effect=save_after_validation)
     monkeypatch.setattr(coordinator, "async_save_ha_version", save_spy)
 
     await coordinator.async_run_post_update_compatibility_guard()
 
-    save_spy.assert_awaited_once_with("2026.10.0")
-    assert coordinator._last_ha_version == "2026.10.0"
+    save_spy.assert_awaited_once_with(
+        "2026.10.0",
+        expected_generation=0,
+        expected_cancel_generation=0,
+        validated_files={relative_path: digest},
+    )
+    assert coordinator._last_ha_version == ("2026.9.0" if edit_after_validation else "2026.10.0")
+    assert coordinator._guard_pass_incomplete is edit_after_validation
 
 
 async def test_post_update_guard_initial_boot_retried_after_interruption(
@@ -2879,7 +3563,7 @@ async def test_async_execute_fork_switch_serialization_failure_restores_urls(
     flow._pending_precondition = FileRevisionPrecondition.existing("precondition_hash")
 
     with patch(
-        "custom_components.blueprints_updater.repairs.ensure_source_url",
+        "custom_components.blueprints_updater.coordinator.ensure_source_url",
         side_effect=HomeAssistantError("Serialization failed"),
     ):
         result = await flow._async_execute_fork_switch()
@@ -2996,7 +3680,7 @@ async def test_incompatible_repair_fork_fails_closed_without_precondition(
 
     monkeypatch.setattr(
         coordinator,
-        "async_fetch_import_data",
+        "_async_fetch_import_data",
         AsyncMock(
             return_value=(
                 "blueprint:\n  name: Fork Content\n",
@@ -3012,23 +3696,19 @@ async def test_incompatible_repair_fork_fails_closed_without_precondition(
         "async_validate_local_blueprint_compatibility",
         AsyncMock(return_value=CompatibilityReport(severity=None)),
     )
-    monkeypatch.setattr(
-        BlueprintUpdateCoordinator,
-        "_read_blueprint_file",
-        MagicMock(return_value=("old_content", "old_hash")),
-    )
-    # Simulate capture_precondition returning missing precondition
+    # The fork path snapshots via read_revision_snapshot; fail that read.
     monkeypatch.setattr(
         BlueprintFileStore,
-        "capture_precondition",
-        MagicMock(return_value=FileRevisionPrecondition.missing()),
+        "read_revision_snapshot",
+        MagicMock(side_effect=OSError("snapshot read exploded")),
     )
 
     result = await flow.async_step_change_url({"url": "https://github.com/fork/fork.yaml"})
-    # Must fail closed back to change_url with invalid_url error, not proceed to confirm_fork
+    # Must fail closed back to change_url with a revision-capture error (the
+    # local snapshot cannot be read), not proceed to confirm_fork.
     assert result.get("type") == data_entry_flow.FlowResultType.FORM
     assert result.get("step_id") == "change_url"
-    assert (result.get("errors") or {}).get("url") == "invalid_url"
+    assert (result.get("errors") or {}).get("url") == "revision_capture_failed"
 
     # Also test _async_execute_fork_switch fails closed when precondition is missing
     flow._pending_url = "https://github.com/fork/fork.yaml"
@@ -3042,16 +3722,20 @@ async def test_incompatible_repair_fork_fails_closed_without_precondition(
 
 
 async def test_incompatible_repair_fork_auto_fix_diff_against_local_file(
-    coordinator: BlueprintUpdateCoordinator, hass, monkeypatch: pytest.MonkeyPatch
+    coordinator: BlueprintUpdateCoordinator, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Test fork auto-fix step computes diff against local file content, not fork content."""
+    """Bind the fork auto-fix diff to the reviewed file even if a later read changes."""
+    bp_file = tmp_path / "local_diff_test.yaml"
+    reviewed_text = "blueprint:\n  name: User Local Customized\n"
+    edited_text = "blueprint:\n  name: Edited After Revision Check\n"
+    bp_file.write_text(reviewed_text, encoding="utf-8")
     issue_id = coordinator.get_incompatible_issue_id(
         "automation/local_diff_test.yaml", FunctionalDomain.AUTOMATION
     )
     issue_data: dict[str, object] = {
         "config_entry_id": coordinator.config_entry.entry_id,
         "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
-        "path": "/config/blueprints/automation/local_diff_test.yaml",
+        "path": str(bp_file),
         "relative_path": "automation/local_diff_test.yaml",
         "domain": FunctionalDomain.AUTOMATION.value,
         "name": "Local Diff Test",
@@ -3066,21 +3750,115 @@ async def test_incompatible_repair_fork_auto_fix_diff_against_local_file(
     flow._pending_content = "blueprint:\n  name: Community Fork\n"
     modernized_content = "blueprint:\n  name: Modernized Candidate\n"
     flow._fork_candidate = (modernized_content, "- fork\n+ modernized")
-    flow._pending_precondition = FileRevisionPrecondition.existing("local_hash_123")
+    reviewed_revision = BlueprintFileStore.capture_precondition(str(bp_file))
+    flow._pending_precondition = reviewed_revision
+    flow._pending_reviewed_text = reviewed_text
+    read_snapshot = BlueprintFileStore.read_revision_snapshot
 
-    local_disk_content = "blueprint:\n  name: User Local Customized\n"
+    def read_then_edit(path: str) -> tuple[str, FileRevisionPrecondition]:
+        """Return the matching snapshot, then let later reads see the edit."""
+        snapshot = read_snapshot(path)
+        if snapshot[1] == reviewed_revision:
+            bp_file.write_text(edited_text, encoding="utf-8")
+        return snapshot
+
     monkeypatch.setattr(
-        BlueprintUpdateCoordinator,
-        "_read_blueprint_file",
-        MagicMock(return_value=(local_disk_content, "local_hash_123")),
+        BlueprintFileStore,
+        "read_revision_snapshot",
+        MagicMock(side_effect=read_then_edit),
     )
 
-    result = await flow.async_step_confirm_fork({"fork_action": RepairForkAction.AUTO_FIX.value})
+    flow._fork_review_token = "review"
+    result = await flow.async_step_confirm_fork(
+        _fork_choice(flow._show_fork_confirmation(), RepairForkAction.AUTO_FIX)
+    )
     assert result.get("step_id") == "auto_fix"
     assert flow.candidate_content == modernized_content
-    assert "User Local Customized" in flow.diff_text
-    assert "Modernized Candidate" in flow.diff_text
-    assert "- fork" not in flow.diff_text
+    assert "-  name: User Local Customized\n" in flow.diff_text
+    assert "+  name: Modernized Candidate\n" in flow.diff_text
+    assert "Edited After Revision Check" not in flow.diff_text
+    assert flow.candidate_source_file_hash == reviewed_revision.content_hash
+    assert bp_file.read_text(encoding="utf-8") == edited_text
+
+
+async def test_incompatible_repair_fork_auto_fix_changed_file_returns_to_review(
+    coordinator: BlueprintUpdateCoordinator, tmp_path: Path
+) -> None:
+    """A file changed since fork review returns to review, not the auto-fix form."""
+    bp_file = tmp_path / "bp.yaml"
+    reviewed = "blueprint:\n  name: Reviewed\n  domain: automation\n"
+    bp_file.write_text(reviewed, encoding="utf-8")
+    issue_id = coordinator.get_incompatible_issue_id(
+        "automation/fork_changed.yaml", FunctionalDomain.AUTOMATION
+    )
+    issue_data: dict[str, object] = {
+        "config_entry_id": coordinator.config_entry.entry_id,
+        "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
+        "path": str(bp_file),
+        "relative_path": "automation/bp.yaml",
+        "domain": FunctionalDomain.AUTOMATION.value,
+        "name": "Fork Changed",
+        "source_url": "https://github.com/original/bp.yaml",
+        "has_auto_fix": "false",
+        "candidate_content": "",
+        "diff_text": "",
+        "severity": IncompatibilitySeverity.DEPRECATION.value,
+    }
+    flow = IncompatibleBlueprintRepairFlow(coordinator, issue_id, issue_data)
+    flow._pending_url = "https://github.com/fork/bp.yaml"
+    flow._pending_content = "blueprint:\n  name: Community Fork\n"
+    flow._fork_candidate = ("blueprint:\n  name: Modernized Candidate\n", "- fork\n+ modernized")
+    flow._pending_precondition = BlueprintFileStore.capture_precondition(str(bp_file))
+    flow._pending_reviewed_text = reviewed
+    flow.diff_text = "UNCHANGED-DIFF"
+    # The file moves on after the review snapshot was taken.
+    bp_file.write_text("blueprint:\n  name: Edited After Review\n  domain: automation\n")
+
+    flow._fork_review_token = "review"
+    result = await flow.async_step_confirm_fork(
+        _fork_choice(flow._show_fork_confirmation(), RepairForkAction.AUTO_FIX)
+    )
+
+    assert result.get("step_id") == "change_url"
+    assert (result.get("errors") or {}).get("url") == "file_changed"
+    # No diff was generated against the newer revision under the old
+    # precondition, and the candidate hash was not bound to it.
+    assert flow.diff_text == "UNCHANGED-DIFF"
+    assert flow.candidate_source_file_hash is None
+    assert flow._apply_in_progress is False
+
+
+async def test_incompatible_repair_apply_guard_blocks_second_submission(
+    coordinator: BlueprintUpdateCoordinator,
+) -> None:
+    """While an apply runs, a second confirmation only redisplays the form."""
+    flow = IncompatibleBlueprintRepairFlow(
+        coordinator,
+        "issue-id",
+        {
+            "path": "/config/blueprints/automation/bp.yaml",
+            "relative_path": "automation/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION.value,
+            "candidate_content": "blueprint:\n  name: Candidate\n",
+        },
+    )
+    flow._apply_in_progress = True
+    execute_auto_fix = AsyncMock(return_value=MagicMock())
+    with patch.object(flow, "_async_execute_auto_fix", execute_auto_fix):
+        result = await flow.async_step_auto_fix(_auto_fix_choice(await flow.async_step_auto_fix()))
+    assert result.get("step_id") == "auto_fix"
+    execute_auto_fix.assert_not_awaited()
+
+    # The same guard redisplays confirm_fork instead of dispatching.
+    flow._pending_content = "blueprint:\n  name: Fork\n"
+    flow._fork_review_token = "reviewed-fork"
+    fork = await flow.async_step_confirm_fork()
+    with patch.object(flow, "_async_execute_fork_switch", new_callable=AsyncMock) as execute_fork:
+        fork_result = await flow.async_step_confirm_fork(
+            _fork_choice(fork, RepairForkAction.PROCEED)
+        )
+    execute_fork.assert_not_awaited()
+    assert fork_result.get("step_id") == "confirm_fork"
 
 
 async def test_manual_pin_preserved_during_update_checks(
@@ -3162,8 +3940,13 @@ async def test_manual_pin_preserved_during_update_checks(
     assert coordinator._persisted_metadata[rel_path].get("pinned") is True
 
 
+@pytest.mark.parametrize("unreadable", [False, True])
 async def test_post_update_compatibility_guard_deletes_orphaned_issues(
-    coordinator: BlueprintUpdateCoordinator, hass, monkeypatch: pytest.MonkeyPatch
+    coordinator: BlueprintUpdateCoordinator,
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    unreadable: bool,
 ) -> None:
     """Test that orphaned incompatible blueprint issues are purged when file is deleted."""
     monkeypatch.setattr(coordinator, "async_check_ha_version_update", AsyncMock(return_value=True))
@@ -3190,13 +3973,61 @@ async def test_post_update_compatibility_guard_deletes_orphaned_issues(
     orphaned_issue_id = coordinator.get_incompatible_issue_id(
         "automation/deleted.yaml", FunctionalDomain.AUTOMATION
     )
-    issue_registry.issues[(DOMAIN, orphaned_issue_id)] = MagicMock()
+    deleted_path = str(tmp_path / "deleted.yaml")
+    issue_registry.issues[(DOMAIN, orphaned_issue_id)] = MagicMock(
+        data={"path": deleted_path, "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value}
+    )
+    if unreadable:
+        stat = os.stat
+
+        def fail_stat(path, *args, **kwargs):
+            """Leave this issue's file presence unknown."""
+            if path == deleted_path:
+                raise PermissionError("cannot inspect blueprint")
+            return stat(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", fail_stat)
 
     delete_mock = MagicMock()
     monkeypatch.setattr(ir, "async_delete_issue", delete_mock)
 
     await coordinator.async_run_post_update_compatibility_guard(force=True)
-    delete_mock.assert_any_call(hass, DOMAIN, orphaned_issue_id)
+    if unreadable:
+        assert (hass, DOMAIN, orphaned_issue_id) not in [
+            call.args for call in delete_mock.call_args_list
+        ]
+        assert coordinator._guard_pass_incomplete
+    else:
+        delete_mock.assert_any_call(hass, DOMAIN, orphaned_issue_id)
+
+
+async def test_superseded_compatibility_prune_keeps_issue(
+    coordinator: BlueprintUpdateCoordinator, hass, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A superseded absence probe cannot retire the issue for a recreated file."""
+    monkeypatch.setattr(coordinator, "async_check_ha_version_update", AsyncMock(return_value=True))
+    scan = AsyncMock(side_effect=[{}, OSError("rescan failed")])
+    monkeypatch.setattr(coordinator, "async_scan_all_local_blueprint_files", scan)
+    issue_id = coordinator.get_incompatible_issue_id("automation/recreated.yaml", "automation")
+    path = tmp_path / "recreated.yaml"
+    ir.async_get(hass).issues[(DOMAIN, issue_id)] = MagicMock(
+        data={"path": str(path), "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value}
+    )
+
+    def stale_absence(_path):
+        """Simulate a refresh publishing after the executor's absence snapshot."""
+        path.write_text("blueprint:\n  name: Recreated\n", encoding="utf-8")
+        coordinator._refresh_generation += 1
+        return "absent"
+
+    monkeypatch.setattr(BlueprintFileStore, "_path_presence", staticmethod(stale_absence))
+    deleted = MagicMock()
+    monkeypatch.setattr(ir, "async_delete_issue", deleted)
+
+    await coordinator.async_run_post_update_compatibility_guard(force=True)
+
+    assert scan.await_count == 2
+    deleted.assert_not_called()
 
 
 async def test_post_update_compatibility_guard_preserves_orphaned_issues_on_scan_failure(
@@ -3237,7 +4068,10 @@ async def test_post_update_compatibility_guard_preserves_orphaned_issues_on_scan
 
 
 async def test_post_update_compatibility_guard_handles_missing_relative_path(
-    coordinator: BlueprintUpdateCoordinator, hass, monkeypatch: pytest.MonkeyPatch
+    coordinator: BlueprintUpdateCoordinator,
+    hass,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
     """Test post-update guard handles blueprints with missing relative_path gracefully."""
     monkeypatch.setattr(coordinator, "async_check_ha_version_update", AsyncMock(return_value=True))
@@ -3265,7 +4099,12 @@ async def test_post_update_compatibility_guard_handles_missing_relative_path(
     orphaned_issue_id = coordinator.get_incompatible_issue_id(
         "automation/deleted.yaml", FunctionalDomain.AUTOMATION
     )
-    issue_registry.issues[(DOMAIN, orphaned_issue_id)] = MagicMock()
+    issue_registry.issues[(DOMAIN, orphaned_issue_id)] = MagicMock(
+        data={
+            "path": str(tmp_path / "deleted.yaml"),
+            "issue_type": RepairIssueType.INCOMPATIBLE_BLUEPRINT.value,
+        }
+    )
 
     delete_mock = MagicMock()
     monkeypatch.setattr(ir, "async_delete_issue", delete_mock)
@@ -4416,13 +5255,14 @@ def test_extract_synthetic_dummy_values_retains_metadata_and_suppresses_ordinary
     assert "on" not in synthetic
 
     # Verify per-input metadata retention
-    state_entry = synthetic.entries_by_input["state_inp"]
+    entries_by_input = {entry.input_name: entry for entry in synthetic.entries}
+    state_entry = entries_by_input["state_inp"]
     assert state_entry.input_name == "state_inp"
     assert ("trigger", 0, "state") in state_entry.paths
     assert "on" in state_entry.ordinary_strings
     assert not state_entry.synthetic_ids
 
-    device_entry = synthetic.entries_by_input["device_inp"]
+    device_entry = entries_by_input["device_inp"]
     assert "dummy_device_id" in device_entry.synthetic_ids
 
     # 1. Free-standing error with ordinary string 'on' is NOT suppressed without matching path
@@ -4531,7 +5371,8 @@ def test_blueprint_select_option_extra_does_not_waive_extra_keys_error() -> None
 
     # "extra" is a blueprint-controlled ordinary value and must NOT be in the synthetic tokens set
     assert "extra" not in synthetic
-    assert "extra" in synthetic.entries_by_input["select_input"].ordinary_strings
+    entries_by_input = {entry.input_name: entry for entry in synthetic.entries}
+    assert "extra" in entries_by_input["select_input"].ordinary_strings
 
     # An unrelated schema validation failure (e.g. author wrote invalid extra keys in action)
     unrelated_err = vol.Invalid(
@@ -4601,7 +5442,8 @@ def test_is_synthetic_identifier_restricts_to_generated_shapes() -> None:
 
     synthetic = extract_synthetic_dummy_values(bp_dict)
     assert "my_dummy_mode" not in synthetic
-    assert "my_dummy_mode" in synthetic.entries_by_input["mode_inp"].ordinary_strings
+    entries_by_input = {entry.input_name: entry for entry in synthetic.entries}
+    assert "my_dummy_mode" in entries_by_input["mode_inp"].ordinary_strings
 
     # A generic baseline error mentioning my_dummy_mode without path is not suppressed
     unrelated_err = HomeAssistantError("Option my_dummy_mode failed during setup")
@@ -5392,6 +6234,328 @@ async def test_async_save_ha_version_updates_last_versions(
     assert coordinator._last_ha_version == "2026.10.0"
     assert coordinator._last_integration_version == current_integ
     assert await coordinator.async_check_ha_version_update() is False
+
+
+async def test_async_save_ha_version_generation_mismatch_records_nothing(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Generation 7 is current while the save expects 6: nothing is recorded."""
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._refresh_generation = 7
+    save = AsyncMock(wraps=coordinator._store.async_save)
+    monkeypatch.setattr(coordinator._store, "async_save", save)
+
+    saved = await coordinator.async_save_ha_version("2026.10.0", expected_generation=6)
+
+    assert saved is False
+    assert coordinator._last_ha_version == "2026.9.0"
+    save.assert_not_awaited()
+    saved_current = await coordinator.async_save_ha_version("2026.10.0", expected_generation=7)
+    assert saved_current is True
+    assert coordinator._last_ha_version == "2026.10.0"
+
+
+async def test_async_save_ha_version_generation_moved_during_write_rejects_stamp(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A generation landing during the backend write rejects the stamp."""
+    import asyncio
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = "2.9.0"
+    coordinator._refresh_generation = 7
+    real_save = coordinator._store.async_save
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    payloads: list[dict] = []
+
+    async def _gated_save(data):
+        """Hold the backend write until the generation moves."""
+        payloads.append(dict(data))
+        entered.set()
+        await release.wait()
+        await real_save(data)
+
+    coordinator._store.async_save = _gated_save
+    task = asyncio.create_task(
+        coordinator.async_save_ha_version("2026.10.0", expected_generation=7)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        coordinator._refresh_generation = 8
+    except BaseException:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        raise
+    finally:
+        release.set()
+
+    assert await asyncio.wait_for(task, timeout=10) is False
+    assert coordinator._last_ha_version == "2026.9.0"
+    # The superseded stamp must not remain committed durably: the final
+    # backend write restored previous values, so restart needs the guard.
+    assert payloads[-1][STORAGE_KEY_LAST_HA_VERSION] == "2026.9.0"
+    assert payloads[-1][STORAGE_KEY_LAST_INTEGRATION_VERSION] == "2.9.0"
+    durable_payload = coordinator._durable_payload
+    assert isinstance(durable_payload, dict)
+    assert durable_payload[STORAGE_KEY_LAST_HA_VERSION] == "2026.9.0"
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_ha_version",
+        lambda _hass: "2026.10.0",
+    )
+    fresh_coordinator = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh_store = AsyncMock()
+    fresh_store.async_load = AsyncMock(return_value=payloads[-1])
+    fresh_coordinator._store = fresh_store
+    await fresh_coordinator.async_setup()
+    assert fresh_coordinator._last_ha_version == "2026.9.0"
+    assert fresh_coordinator._last_integration_version == "2.9.0"
+    assert await fresh_coordinator.async_check_ha_version_update() is True
+
+
+async def test_async_save_ha_version_compensating_write_failure_still_rejects(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unconfirmed compensating rewrite still rejects the superseded stamp."""
+    import asyncio
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = "2.9.0"
+    coordinator._refresh_generation = 7
+    real_save = coordinator._store.async_save
+    save_calls = {"count": 0}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    accepted: list[dict[str, object]] = []
+
+    async def _fail_second_save(data):
+        """Let the superseded write land; fail the compensating rewrite."""
+        save_calls["count"] += 1
+        if save_calls["count"] == 1:
+            entered.set()
+            await release.wait()
+            await real_save(data)
+            accepted.append(copy.deepcopy(data))
+            return
+        raise OSError("disk full")
+
+    coordinator._store.async_save = _fail_second_save
+    task = asyncio.create_task(
+        coordinator.async_save_ha_version("2026.10.0", expected_generation=7)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        coordinator._refresh_generation = 8
+    except BaseException:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        raise
+    finally:
+        release.set()
+
+    assert await asyncio.wait_for(task, timeout=10) is False
+    assert coordinator._last_ha_version == "2026.9.0"
+    assert coordinator._last_integration_version == "2.9.0"
+    assert save_calls["count"] == 2
+    await _assert_rejected_stamp_retries_after_restart(coordinator, monkeypatch, accepted[0])
+
+
+async def _assert_rejected_stamp_retries_after_restart(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, object],
+) -> None:
+    """Reload the acknowledged payload with the attempted versions running."""
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_ha_version",
+        lambda _hass: "2026.10.0",
+    )
+    assert payload[STORAGE_KEY_LAST_HA_VERSION] == "2026.10.0"
+    assert payload[STORAGE_KEY_LAST_INTEGRATION_VERSION] == "3.0.0"
+    fresh = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh._store = MagicMock(async_load=AsyncMock(return_value=payload))
+    await fresh.async_setup()
+    assert await fresh.async_check_ha_version_update() is True
+
+
+async def test_async_save_ha_version_superseded_by_newer_stamp_keeps_newer(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newer owner's stamp landing during the write is never clobbered."""
+    import asyncio
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = "2.9.0"
+    coordinator._refresh_generation = 7
+    real_save = coordinator._store.async_save
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    payloads: list[dict] = []
+
+    async def _gated_save(data):
+        """Hold the write while a newer owner records its own stamp."""
+        payloads.append(dict(data))
+        entered.set()
+        await release.wait()
+        await real_save(data)
+
+    coordinator._store.async_save = _gated_save
+    task = asyncio.create_task(
+        coordinator.async_save_ha_version("2026.10.0", expected_generation=7)
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        coordinator._refresh_generation = 8
+        coordinator._last_ha_version = "2099.1.0"
+        coordinator._last_integration_version = "9.9.9"
+    except BaseException:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        raise
+    finally:
+        release.set()
+
+    assert await asyncio.wait_for(task, timeout=10) is False
+    assert coordinator._last_ha_version == "2099.1.0"
+    assert coordinator._last_integration_version == "9.9.9"
+    assert payloads[-1][STORAGE_KEY_LAST_HA_VERSION] == "2099.1.0"
+    assert payloads[-1][STORAGE_KEY_LAST_INTEGRATION_VERSION] == "9.9.9"
+
+
+async def test_async_save_ha_version_cancelled_leaves_previous_stamp(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled version save never exposes its stamp to later saves."""
+    import asyncio
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = "2.9.0"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_save = coordinator._store.async_save
+
+    async def _gated_save(data):
+        """Hold the write until the caller is cancelled and released."""
+        entered.set()
+        await release.wait()
+        await real_save(data)
+
+    payloads: list[dict] = []
+
+    async def _capturing_gated_save(data):
+        """Capture payloads, then hold like the gated save above."""
+        payloads.append(dict(data))
+        await _gated_save(data)
+
+    coordinator._store.async_save = _capturing_gated_save
+    task = asyncio.create_task(coordinator.async_save_ha_version("2026.10.0"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+    except BaseException:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        raise
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
+
+    assert coordinator._last_ha_version == "2026.9.0"
+    assert coordinator._last_integration_version == "2.9.0"
+    # The confirmed attempt write was rolled back durably as well.
+    assert payloads[-1][STORAGE_KEY_LAST_HA_VERSION] == "2026.9.0"
+    assert payloads[-1][STORAGE_KEY_LAST_INTEGRATION_VERSION] == "2.9.0"
+
+    # Restart from the last accepted payload: stamps do not suppress
+    # revalidation.
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_ha_version",
+        lambda _hass: "2026.10.0",
+    )
+    fresh_coordinator = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh_store = AsyncMock()
+    fresh_store.async_load = AsyncMock(return_value=payloads[-1])
+    fresh_coordinator._store = fresh_store
+    await fresh_coordinator.async_setup()
+    assert fresh_coordinator._last_ha_version == "2026.9.0"
+    assert fresh_coordinator._last_integration_version == "2.9.0"
+    assert await fresh_coordinator.async_check_ha_version_update() is True
+
+
+async def test_apply_request_pacing_without_host_uses_default_bucket(
+    coordinator: BlueprintUpdateCoordinator,
+) -> None:
+    """A URL without a host is paced under the default bucket."""
+    await coordinator._apply_request_pacing("relative/path.yaml")
+    assert "unknown" in coordinator._last_request_times
+
+
+async def test_async_save_ha_version_unknown_integration_clears_unknown_stamp(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unknown integration version clears a previously unknown stamp to None."""
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value=UNKNOWN_VERSION),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._has_inactive_incompatibility_issue = MagicMock(return_value=True)
+    assert await coordinator.async_check_ha_version_update() is True
+    coordinator._has_inactive_incompatibility_issue = MagicMock(return_value=False)
+    coordinator._last_ha_version = None
+    assert await coordinator.async_check_ha_version_update() is True
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = UNKNOWN_VERSION
+
+    saved = await coordinator.async_save_ha_version("2026.10.0")
+
+    assert saved is True
+    assert coordinator._last_ha_version == "2026.10.0"
+    assert coordinator._last_integration_version is None
 
 
 async def test_async_save_ha_version_avoids_recording_unknown_version(
@@ -6899,7 +8063,7 @@ action: []
     monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.setattr(
         real_world_coordinator,
-        "async_fetch_import_data",
+        "_async_fetch_import_data",
         AsyncMock(return_value=(future_blueprint, "2099.1.0", None, None, None)),
     )
 
@@ -6970,3 +8134,141 @@ def test_blueprint_schema_keys_alignment() -> None:
         CONF_SOURCE_URL,
     }
     assert expected_keys.issubset(ha_keys)
+
+
+async def test_setup_scan_keeps_withdrawn_issue_and_repair_writes_pending(hass, tmp_path) -> None:
+    """A real registry issue survives setup/scan and its repair records reload."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from homeassistant import data_entry_flow
+
+    from custom_components.blueprints_updater.repairs import (
+        WithdrawnBlueprintRepairFlow,
+        async_create_fix_flow,
+    )
+
+    bp_file = tmp_path / "blueprint.yaml"
+    fresh_entry = MagicMock()
+    fresh_entry.entry_id = "test_entry"
+    fresh_entry.options = MappingProxyType({})
+    fresh_entry.data = {}
+    fresh_coordinator = BlueprintUpdateCoordinator(hass, fresh_entry, timedelta(hours=24))
+    fresh_coordinator.async_set_updated_data = MagicMock(
+        side_effect=lambda data: setattr(fresh_coordinator, "data", data)
+    )
+    fresh_coordinator.async_update_listeners = MagicMock()
+    fresh_coordinator.async_request_refresh = AsyncMock()
+    fresh_coordinator.async_reconcile_reload_services = AsyncMock()
+    fresh_coordinator._is_safe_path = MagicMock(return_value=True)
+    fresh_coordinator._is_safe_url = AsyncMock(return_value=True)
+    fresh_coordinator._store.async_load = AsyncMock(
+        return_value={
+            "metadata": {
+                "automation/blueprint.yaml": {"source_url": "https://example.com/bp.yaml"}
+            },
+            "pending_reload_domains": [],
+        }
+    )
+    hass.data = {DOMAIN: {"coordinators": {"test_entry": fresh_coordinator}}}
+    registry = ir.async_get(hass)
+    registry.async_schedule_save = MagicMock()
+    issue_id = BlueprintUpdateCoordinator.get_withdrawn_issue_id(
+        "automation/blueprint.yaml", "automation"
+    )
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        issue_id,
+        is_fixable=True,
+        is_persistent=True,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key="withdrawn_blueprint",
+        data={
+            "path": str(bp_file),
+            "relative_path": "automation/blueprint.yaml",
+            "domain": "automation",
+            "name": "Test Blueprint",
+            "source_url": "https://example.com/bp.yaml",
+        },
+    )
+
+    await fresh_coordinator.async_setup()
+    scanned = await fresh_coordinator.async_scan_all_local_blueprint_files()
+    assert str(bp_file) not in scanned
+    issue = registry.async_get_issue(DOMAIN, issue_id)
+    assert issue is not None
+
+    flow = await async_create_fix_flow(hass, issue_id, issue.data)
+    flow.hass = hass
+    assert isinstance(flow, WithdrawnBlueprintRepairFlow)
+    assert flow.coordinator is fresh_coordinator
+    form = await flow.async_step_delete_blueprint(None)
+    assert form.get("type") == data_entry_flow.FlowResultType.FORM
+    result = await flow.async_step_delete_blueprint(
+        {"confirm_delete_in_use": flow._delete_review_token}
+    )
+    assert registry.async_get_issue(DOMAIN, issue_id) is None
+    assert result.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
+    durable_payload = fresh_coordinator._durable_payload
+    assert isinstance(durable_payload, dict)
+    pending_details = durable_payload["pending_reload_details"]
+    assert isinstance(pending_details, dict)
+    automation_details = pending_details["automation"]
+    assert isinstance(automation_details, dict)
+    assert automation_details["paths"] == ["automation/blueprint.yaml"]
+
+
+async def test_async_save_ha_version_cancelled_compensation_failure_keeps_memory(
+    coordinator: BlueprintUpdateCoordinator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled save whose rollback write fails keeps previous stamps in memory."""
+    import asyncio
+
+    monkeypatch.setattr(
+        "custom_components.blueprints_updater.coordinator.get_integration_version",
+        AsyncMock(return_value="3.0.0"),
+    )
+    coordinator._last_ha_version = "2026.9.0"
+    coordinator._last_integration_version = "2.9.0"
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_save = coordinator._store.async_save
+    saves = {"count": 0}
+    accepted: list[dict[str, object]] = []
+
+    async def _save_failing_compensation(data):
+        """Land the attempt write; fail the cancelled attempt's rollback."""
+        saves["count"] += 1
+        if saves["count"] == 1:
+            entered.set()
+            await release.wait()
+            await real_save(data)
+            accepted.append(copy.deepcopy(data))
+            return
+        raise OSError("disk full")
+
+    coordinator._store.async_save = _save_failing_compensation
+    task = asyncio.create_task(coordinator.async_save_ha_version("2026.10.0"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        task.cancel()
+        for _ in range(10):
+            await asyncio.sleep(0)
+    except BaseException:
+        release.set()
+        task.cancel()
+        with suppress(asyncio.CancelledError, TimeoutError):
+            await asyncio.wait_for(asyncio.shield(task), timeout=10)
+        raise
+    finally:
+        release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=10)
+
+    # Compensation could not confirm, but memory still carries the
+    # previous stamps so the next pass retries instead of skipping.
+    assert coordinator._last_ha_version == "2026.9.0"
+    assert coordinator._last_integration_version == "2.9.0"
+    assert saves["count"] == 2
+    await _assert_rejected_stamp_retries_after_restart(coordinator, monkeypatch, accepted[0])
