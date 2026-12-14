@@ -312,7 +312,9 @@ class BlueprintFileStore:
                 return "present"
         except OSError:
             return "unknown"
-        return "absent"
+        # Recheck after the scans: the file may have been recreated while
+        # its backup and claim namespace was being walked.
+        return BlueprintFileStore._path_presence(file_path)
 
     @staticmethod
     def _name_limit(directory: str) -> int:
@@ -1357,19 +1359,31 @@ class BlueprintFileStore:
     def confirm_file_commit_identity(
         file_path: str, expected_hash: str
     ) -> tuple[int, int, int, int, int] | None:
-        """Confirm a file commit and return its stable identity, or None."""
+        """Confirm a file commit and return its stable identity, or None.
+
+        ``None`` means the file is confirmed superseded (absent,
+        non-regular, different bytes, or changed identity). Temporary
+        storage failures raise ``OSError`` so callers can retry instead
+        of mistaking them for a confirmed mismatch.
+        """
         try:
             before_stat = os.lstat(file_path)
-            if not stat.S_ISREG(before_stat.st_mode):
-                return None
-            before = BlueprintFileStore._file_identity(before_stat)
-            if (
-                BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
-                != expected_hash
-            ):
-                return None
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(before_stat.st_mode):
+            return None
+        before = BlueprintFileStore._file_identity(before_stat)
+        try:
+            observed = BlueprintFileStore._hash_regular_file(
+                file_path, sync_if_hash=expected_hash, raise_permission_errors=True
+            )
+        except FileRevisionMismatchError:
+            return None
+        if observed != expected_hash:
+            return None
+        try:
             after = BlueprintFileStore._file_identity(os.lstat(file_path))
-        except OSError:
+        except FileNotFoundError:
             return None
         return before if after == before else None
 
@@ -1383,7 +1397,9 @@ class BlueprintFileStore:
         receipt proved that this attempt committed the file. Hash, receipt,
         and final identity are checked in one synchronous pass so a
         replacement between checks cannot mix one writer's bytes with
-        another's receipt or identity.
+        another's receipt or identity. A failed final stat or a temporary
+        receipt-lookup failure also returns ``None`` so the caller defers
+        recovery to a later scan instead of sealing unverified evidence.
         """
         try:
             before_stat = os.lstat(file_path)
@@ -1391,7 +1407,9 @@ class BlueprintFileStore:
                 return None, False
             before = BlueprintFileStore._file_identity(before_stat)
             if (
-                BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
+                BlueprintFileStore._hash_regular_file(
+                    file_path, sync_if_hash=expected_hash, raise_permission_errors=True
+                )
                 != expected_hash
             ):
                 return None, False
@@ -1399,14 +1417,17 @@ class BlueprintFileStore:
                 return None, False
         except OSError:
             return None, False
-        receipt_confirmed = token is not None and BlueprintFileStore.confirm_commit_receipt(
-            file_path, token, expected_hash
-        )
+        try:
+            receipt_confirmed = token is not None and BlueprintFileStore.confirm_commit_receipt(
+                file_path, token, expected_hash
+            )
+        except OSError:
+            return None, False
         try:
             if BlueprintFileStore._file_identity(os.lstat(file_path)) != before:
-                return before, False
+                return None, False
         except OSError:
-            return before, False
+            return None, False
         return before, receipt_confirmed
 
     @staticmethod
@@ -1425,14 +1446,18 @@ class BlueprintFileStore:
         if not stat.S_ISREG(before_stat.st_mode):
             raise FileRevisionMismatchError("Could not confirm rotated backup")
         before = BlueprintFileStore._file_identity(before_stat)
-        observed = BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
+        # Strict: a permission failure propagates as the storage error it
+        # is instead of being converted to None and misreported below.
+        observed = BlueprintFileStore._hash_regular_file(
+            file_path, sync_if_hash=expected_hash, raise_permission_errors=True
+        )
         if observed != expected_hash:
             if observed is not None:
                 raise FileRevisionMismatchError("Could not confirm rotated backup")
             # Hashing returned None for a file that was regular moments ago:
-            # a disappearance or identity change is a mismatch, while an
-            # unreadable regular file is a storage error. Probe the open to
-            # surface that error instead of misreporting a revision change.
+            # a disappearance or identity change is a mismatch. Anything
+            # else is re-hashed strictly so a transient failure surfaces
+            # as its original storage error, never as a revision change.
             try:
                 current_stat = os.lstat(file_path)
             except FileNotFoundError as err:
@@ -1441,12 +1466,11 @@ class BlueprintFileStore:
                 BlueprintFileStore._file_identity(current_stat) != before
             ):
                 raise FileRevisionMismatchError("Could not confirm rotated backup")
-            descriptor = os.open(
-                file_path,
-                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            observed = BlueprintFileStore._hash_regular_file(
+                file_path, sync_if_hash=expected_hash, raise_permission_errors=True
             )
-            os.close(descriptor)
-            raise FileRevisionMismatchError("Could not confirm rotated backup")
+            if observed != expected_hash:
+                raise FileRevisionMismatchError("Could not confirm rotated backup")
         try:
             after = BlueprintFileStore._file_identity(os.lstat(file_path))
         except FileNotFoundError as err:
@@ -1509,33 +1533,44 @@ class BlueprintFileStore:
 
     @staticmethod
     def confirm_commit_receipt(file_path: str, token: str, expected_hash: str) -> bool:
-        """Return whether the durable receipt proves this attempt committed the file."""
+        """Return whether the durable receipt proves this attempt committed the file.
+
+        Absence and content mismatches return False; temporary storage
+        failures (unreadable receipt, failed stat) raise ``OSError`` so
+        callers can retry instead of losing the announcement.
+        """
         try:
             current = os.lstat(file_path)
-            if not stat.S_ISREG(current.st_mode):
-                return False
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(current.st_mode):
+            return False
+        try:
             descriptor = os.open(
                 BlueprintFileStore._commit_receipt_path(file_path),
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             )
-        except OSError:
+        except FileNotFoundError:
             return False
         try:
-            with os.fdopen(descriptor, "rb") as receipt:
-                if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
-                    return False
-                payload = receipt.read(8192)
-                if receipt.read(1):
-                    return False
-        except OSError:
-            return False
+            stream = os.fdopen(descriptor, "rb")
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.close(descriptor)
+            raise
+        with stream as receipt:
+            if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
+                return False
+            payload = receipt.read(8192)
+            if receipt.read(1):
+                return False
         try:
             # A replacement during the receipt read must not inherit the
             # identity captured before it.
             current = os.lstat(file_path)
-            if not stat.S_ISREG(current.st_mode):
-                return False
-        except OSError:
+        except FileNotFoundError:
+            return False
+        if not stat.S_ISREG(current.st_mode):
             return False
         try:
             fields = payload.decode("ascii").splitlines()
@@ -1653,11 +1688,18 @@ class BlueprintFileStore:
         return BlueprintFileStore._hash_regular_file(file_path)
 
     @staticmethod
-    def _hash_regular_file(file_path: str, *, sync_if_hash: str | None = None) -> str | None:
+    def _hash_regular_file(
+        file_path: str,
+        *,
+        sync_if_hash: str | None = None,
+        raise_permission_errors: bool = False,
+    ) -> str | None:
         """Hash a regular file from one descriptor; None if absent or non-regular.
 
         With ``sync_if_hash``, sync a matching file and its directory before rechecking its
-        identity. An unreadable backup cannot prove a completed rotation.
+        identity. An unreadable backup cannot prove a completed rotation, so
+        permission failures then return None unless
+        ``raise_permission_errors`` asks for the original storage error.
 
         Raises:
             FileRevisionMismatchError: If the file changed while being hashed.
@@ -1669,7 +1711,9 @@ class BlueprintFileStore:
             descriptor = os.open(file_path, flags)
         except OSError as err:
             if err.errno in (errno.ENOENT, errno.ELOOP) or (
-                sync_if_hash is not None and isinstance(err, PermissionError)
+                sync_if_hash is not None
+                and not raise_permission_errors
+                and isinstance(err, PermissionError)
             ):
                 return None
             raise

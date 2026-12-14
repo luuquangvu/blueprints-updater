@@ -6153,6 +6153,116 @@ async def test_scan_retries_pending_announcement_after_stop(coordinator, tmp_pat
     fresh._fire_update_event.assert_called_once()
 
 
+async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):
+    """Observed worker success must not attribute a replacement to the worker."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    coordinator._staged_sources[ctx.rel]["worker_committed"] = True
+    _replace_same_bytes(ctx.target, ctx.new_content, ctx.installed_stat)
+
+    rows = await coordinator._async_update_data()
+
+    # Metadata recovery still seals the matching bytes.
+    assert rows[ctx.path]["source_url"] == ctx.new
+    coordinator._fire_update_event.assert_not_called()
+    coordinator._async_notify_auto_updates.assert_not_awaited()
+    assert ctx.rel not in coordinator._pending_recovered_announcements
+    assert not ctx.receipt.exists()
+
+
+async def test_scan_keeps_pending_after_temporary_identity_failure(coordinator, tmp_path):
+    """A temporary confirmation failure retries instead of retiring pending."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    with patch.object(
+        BlueprintFileStore,
+        "confirm_file_commit_identity",
+        side_effect=OSError("fsync failed"),
+    ):
+        await coordinator._async_update_data()
+    coordinator._fire_update_event.assert_not_called()
+    assert ctx.rel in coordinator._pending_recovered_announcements
+    payload = coordinator._durable_payload
+    assert payload is not None
+    assert ctx.rel in payload["pending_recovered_announcements"]
+
+    rows = await coordinator._async_update_data()
+
+    assert rows[ctx.path]["source_url"] == ctx.new
+    await asyncio.wait_for(ctx.notified.wait(), timeout=5)
+    coordinator._fire_update_event.assert_called_once()
+    assert ctx.rel not in coordinator._pending_recovered_announcements
+    assert not ctx.receipt.exists()
+
+
+@pytest.mark.parametrize("with_claim", [False, True])
+async def test_scan_retires_pending_announcement_for_deleted_blueprint(
+    coordinator, tmp_path, with_claim
+):
+    """Provable deletion retires pending; an unresolved claim keeps it retryable."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    target.write_text(
+        "blueprint:\n  name: Test\n  domain: automation\n  source_url: https://new.example/bp.yaml\n",
+        encoding="utf-8",
+    )
+    path = str(target)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._fire_update_event = MagicMock()
+    coordinator._pending_recovered_announcements[rel] = {
+        "local_file_hash": BlueprintFileStore.hash_file_if_regular(path),
+        "identity": list(BlueprintFileStore._file_identity(target.stat())),
+        "commit_token": "c" * 32,
+        "previous_hash": "previous-local",
+        "had_breaking_risks": False,
+    }
+    target.unlink()
+    if with_claim:
+        (target.parent / ".bp.yaml.Ab3dEf7h.delete").write_bytes(b"claimed")
+
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_not_called()
+    if with_claim:
+        assert rel in coordinator._pending_recovered_announcements
+    else:
+        assert rel not in coordinator._pending_recovered_announcements
+        payload = coordinator._durable_payload
+        assert payload is not None
+        assert "pending_recovered_announcements" not in payload
+        await coordinator._async_update_data()
+        assert rel not in coordinator._pending_recovered_announcements
+
+
+async def test_record_committed_unverified_preserves_commit_token(coordinator, tmp_path):
+    """The unverified overwrite keeps the attempt's receipt token."""
+    content = "blueprint:\n  name: T\n"
+    prepared = PreparedBlueprintInstall(
+        real_path=str(tmp_path / "bp.yaml"),
+        parsed=None,
+        blueprint_block=None,
+        functional_domain=FunctionalDomain.AUTOMATION,
+        current=None,
+        name="T",
+        source_url="https://example.com/bp.yaml",
+        relative_path="automation/bp.yaml",
+        content=content,
+    )
+    coordinator._staged_sources["automation/bp.yaml"] = {
+        "local_file_hash": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        "commit_token": "d" * 32,
+    }
+
+    await coordinator._async_record_committed_unverified(
+        prepared, best_effort=True, is_auto_update=True
+    )
+
+    entry = coordinator._staged_sources["automation/bp.yaml"]
+    assert entry["commit_token"] == "d" * 32
+    assert entry["worker_committed"] is True
+    assert entry["unverified"] is True
+
+
 async def test_recovery_seal_excludes_unreadable_candidate(coordinator, tmp_path):
     """One successful recovery cannot publish a sibling that failed its final read."""
     coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))

@@ -2568,6 +2568,26 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         verified_identities: dict[str, tuple[int, int, int, int, int]] = {}
         sealed_announcement_paths: dict[str, str] = {}
         receipt_confirmed: set[str] = set()
+        pending_announcements_retired = False
+
+        def _announcement_proven(
+            candidate_marker: Mapping[str, object], candidate_path: str
+        ) -> bool:
+            """Return whether worker evidence attributes the file to this attempt.
+
+            A present commit token must be backed by its durable receipt:
+            ``worker_committed`` is only an in-memory observation made
+            before finalization, so matching bytes on a replacement inode
+            must not borrow it. Without a token, the flag is the only
+            available evidence.
+            """
+            if candidate_path in receipt_confirmed:
+                return True
+            token = candidate_marker.get("commit_token")
+            return candidate_marker.get("worker_committed") is True and not (
+                isinstance(token, str) and token
+            )
+
         recovered_updates: list[tuple[str, dict[str, object], dict[str, object]]] = []
         candidates: dict[str, dict[str, object]] = {}
 
@@ -2673,12 +2693,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         # worker_committed; matching bytes alone do not prove
                         # who wrote them.
                         commit_token = marker.get("commit_token")
+                        # Always bind a present token to its receipt, even
+                        # when worker success was already observed in this
+                        # process: the flag carries no file identity.
                         receipt_token = (
-                            commit_token
-                            if marker.get("worker_committed") is not True
-                            and isinstance(commit_token, str)
-                            and commit_token
-                            else None
+                            commit_token if isinstance(commit_token, str) and commit_token else None
                         )
                         identity, receipt_ok = await self.hass.async_add_executor_job(
                             self._file_store.confirm_recovered_identity,
@@ -2780,10 +2799,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     if (
                         marker.get("is_auto_update") is not True
                         or identity is None
-                        or (
-                            marker.get("worker_committed") is not True
-                            and path not in receipt_confirmed
-                        )
+                        or not _announcement_proven(marker, path)
                     ):
                         continue
                     commit_token = marker.get("commit_token")
@@ -2864,19 +2880,33 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         path in verified_candidates
                         and marker
                         and marker.get("is_auto_update") is True
-                        and (marker.get("worker_committed") is True or path in receipt_confirmed)
+                        and _announcement_proven(marker, path)
                         and relative not in self._staged_sources
                     ):
                         recovered_updates.append((path, info, marker))
             # Retry announcements sealed by an earlier scan that stopped
             # before dispatch. The boundary recheck below re-verifies the
-            # recorded identity before anything is emitted.
+            # recorded identity before anything is emitted. A blueprint
+            # deleted or renamed after sealing can never be announced:
+            # retire its record once absence without an unresolved claim
+            # is proven, instead of persisting it on every save forever.
             recovered_paths = {path for path, _row, _marker in recovered_updates}
             for relative, record in list(self._pending_recovered_announcements.items()):
                 if relative in sealed_announcement_paths:
                     continue
                 path = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative)
-                if path in recovered_paths or path not in results or _changed_since_snapshot(path):
+                if path in recovered_paths or _changed_since_snapshot(path):
+                    continue
+                if path not in results:
+                    if (
+                        relative not in self._staged_sources
+                        and get_blueprint_relative_path(self.hass, path) == relative
+                        and await self.hass.async_add_executor_job(
+                            self._path_absent_without_unresolved_claim, path
+                        )
+                    ):
+                        self._pending_recovered_announcements.pop(relative, None)
+                        pending_announcements_retired = True
                     continue
                 recovered_updates.append((path, results[path], record))
                 recovered_paths.add(path)
@@ -2914,11 +2944,17 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self.data = results
         self._first_update_done = True
         self._mark_pending_reload_state()
-        if recovered_updates:
-            # Final identity recheck at the announcement boundary: matching
-            # bytes on a replacement inode must not be announced as the
-            # worker's install. Metadata recovery above is unaffected.
-            announced_updates: list[tuple[dict[str, object], dict[str, object]]] = []
+        if recovered_updates or pending_announcements_retired:
+            # Dispatch each announcement at its own final check: finish the
+            # awaited receipt cleanup first, then recheck identity and fire
+            # synchronously, so no replacement can land between the check
+            # and the event for this or any earlier path. Matching bytes on
+            # a replacement inode must not be announced as the worker's
+            # install; metadata recovery above is unaffected. A temporary
+            # confirmation failure keeps the pending record for the next
+            # scan (its recorded identity is the durable proof); only a
+            # confirmed mismatch or a dispatch retires it.
+            names: list[str] = []
             for path, row, marker in recovered_updates:
                 digest = verified_candidates.get(path) or marker.get("local_file_hash")
                 expected_identity = verified_identities.get(path)
@@ -2939,49 +2975,62 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                             int(raw_identity[3]),
                             int(raw_identity[4]),
                         )
-                fresh_identity = None
-                if isinstance(digest, str) and expected_identity is not None:
-                    fresh_identity = await self.hass.async_add_executor_job(
-                        self._file_store.confirm_file_commit_identity, path, digest
-                    )
                 try:
                     await self.hass.async_add_executor_job(
                         self._file_store.discard_commit_receipt, path
                     )
                 except OSError:
                     _LOGGER.warning("Could not discard commit receipt for %s", path, exc_info=True)
+                fresh_identity = None
+                unconfirmed = False
+                if isinstance(digest, str) and expected_identity is not None:
+                    try:
+                        fresh_identity = await self.hass.async_add_executor_job(
+                            self._file_store.confirm_file_commit_identity, path, digest
+                        )
+                    except OSError:
+                        _LOGGER.warning(
+                            "Could not confirm recovered announcement for %s",
+                            path,
+                            exc_info=True,
+                        )
+                        unconfirmed = True
+                if unconfirmed:
+                    continue
                 if fresh_identity is not None and fresh_identity == expected_identity:
-                    announced_updates.append((row, marker))
-            names: list[str] = []
-            for row, marker in announced_updates:
-                names.append(str(row["name"]))
-                previous_hash = marker.get("previous_hash")
-                self._fire_update_event(
-                    blueprint_name=str(row["name"]),
-                    domain=str(row["domain"]),
-                    relative_path=str(row["relative_path"]),
-                    source_url=str(row["source_url"]) if row.get("source_url") else None,
-                    previous_hash=previous_hash if isinstance(previous_hash, str) else None,
-                    new_hash=str(row["local_hash"]),
-                    is_auto_update=True,
-                    had_breaking_risks=marker.get("had_breaking_risks") is True,
-                )
+                    if _changed_since_snapshot(path):
+                        # Scan ownership moved during dispatch; retry the
+                        # announcement against the current row next scan.
+                        continue
+                    names.append(str(row["name"]))
+                    previous_hash = marker.get("previous_hash")
+                    self._fire_update_event(
+                        blueprint_name=str(row["name"]),
+                        domain=str(row["domain"]),
+                        relative_path=str(row["relative_path"]),
+                        source_url=str(row["source_url"]) if row.get("source_url") else None,
+                        previous_hash=previous_hash if isinstance(previous_hash, str) else None,
+                        new_hash=str(row["local_hash"]),
+                        is_auto_update=True,
+                        had_breaking_risks=marker.get("had_breaking_risks") is True,
+                    )
+                # Retire only after dispatch or confirmed supersession; a
+                # stop before the save below replays the announcement once.
+                self._pending_recovered_announcements.pop(str(row["relative_path"]), None)
+                pending_announcements_retired = True
             if names:
                 # The background refresh already retries the recovered reloads.
                 self.hass.async_create_background_task(
                     self._async_notify_auto_updates(names), name=f"{DOMAIN}_recovered_updates"
                 )
-            # Retire pending announcements only after dispatch; a stop
-            # before this save replays the announcement on the next scan.
-            for _path, row, _marker in recovered_updates:
-                self._pending_recovered_announcements.pop(str(row["relative_path"]), None)
-            try:
-                async with self._save_lock:
-                    await self._async_save_metadata_locked(
-                        force=True, skip_filter=True, raise_errors=True
-                    )
-            except HomeAssistantError:
-                _LOGGER.warning("Could not retire recovered announcements", exc_info=True)
+            if pending_announcements_retired:
+                try:
+                    async with self._save_lock:
+                        await self._async_save_metadata_locked(
+                            force=True, skip_filter=True, raise_errors=True
+                        )
+                except HomeAssistantError:
+                    _LOGGER.warning("Could not retire recovered announcements", exc_info=True)
         # Queue work from the reconciled rows (not the raw scan dict, whose
         # source may have been superseded by reconciliation), and keep
         # rows with a pending staged install out of background work until
@@ -6719,9 +6768,19 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             async with self._save_lock:
                 if prepared.relative_path:
                     # Require a verified scan before promotion or reload.
-                    self._staged_sources[prepared.relative_path] = self._build_staged_source_entry(
+                    # Preserve the attempt's commit token: the worker's
+                    # receipt on disk is bound to it, and the unverified
+                    # builder would otherwise drop the only durable proof
+                    # that this attempt wrote the matching bytes.
+                    entry = self._build_staged_source_entry(
                         prepared, None, None, unverified=True, is_auto_update=is_auto_update
                     )
+                    existing = self._staged_sources.get(prepared.relative_path) or {}
+                    if entry.get("local_file_hash") == existing.get("local_file_hash"):
+                        token = existing.get("commit_token")
+                        if isinstance(token, str) and token:
+                            entry["commit_token"] = token
+                    self._staged_sources[prepared.relative_path] = entry
                 self._record_pending_reload_locked(
                     prepared.functional_domain, prepared.relative_path or None
                 )

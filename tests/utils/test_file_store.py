@@ -3202,6 +3202,107 @@ def test_commit_receipt_removed_when_no_commit_lands(tmp_path: Path) -> None:
     assert not (tmp_path / ".bp.yaml.rcpt").exists()
 
 
+def test_deletion_namespace_state_rechecks_recreated_active(tmp_path: Path, monkeypatch) -> None:
+    """A recreation during the namespace scans is not reported absent."""
+    target = tmp_path / "bp.yaml"
+    real_find = BlueprintFileStore.find_backup_claims
+    created = {"done": False}
+
+    def recreate_during_scan(path):
+        """Land a recreated blueprint while the namespace is scanned."""
+        if not created["done"]:
+            created["done"] = True
+            target.write_bytes(b"recreated")
+        return real_find(path)
+
+    monkeypatch.setattr(
+        BlueprintFileStore, "find_backup_claims", staticmethod(recreate_during_scan)
+    )
+    assert BlueprintFileStore._deletion_namespace_state(str(target)) == "present"
+    target.unlink()
+    assert BlueprintFileStore._deletion_namespace_state(str(target)) == "absent"
+
+
+def test_install_rotated_backup_permission_failure_is_storage_error(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Transient permission on the rotated backup is not a revision change."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    backup = tmp_path / "bp.yaml.bak.1"
+    real_open = os.open
+    denied = {"done": False}
+
+    def deny_backup_once(path, *args, **kwargs):
+        """Deny the first read of the rotated backup, then allow it."""
+        if str(path) == str(backup) and backup.exists() and not denied["done"]:
+            denied["done"] = True
+            raise PermissionError(errno.EACCES, "backup cannot be read")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_backup_once)
+    with pytest.raises(PermissionError, match="backup cannot be read") as exc_info:
+        BlueprintFileStore.install(str(target), "new", 1, True, reviewed)
+    assert not isinstance(exc_info.value, FileRevisionMismatchError)
+    assert denied["done"]
+    assert target.read_bytes() == b"reviewed"
+
+
+def test_confirm_recovered_identity_defers_when_file_changes_during_receipt(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A replacement during receipt lookup yields no confirmed identity."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    token = "a" * 32
+    result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    identity, receipt_ok = BlueprintFileStore.confirm_recovered_identity(
+        str(target), result.content_hash, token
+    )
+    assert identity is not None
+    assert receipt_ok
+    installed_stat = target.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    os.utime(replacement, ns=(installed_stat.st_atime_ns, installed_stat.st_mtime_ns))
+    real_receipt_path = BlueprintFileStore._commit_receipt_path
+
+    def replace_on_lookup(file_path):
+        """Land the replacement during the receipt lookup."""
+        replacement.replace(target)
+        return real_receipt_path(file_path)
+
+    monkeypatch.setattr(BlueprintFileStore, "_commit_receipt_path", staticmethod(replace_on_lookup))
+    assert BlueprintFileStore.confirm_recovered_identity(
+        str(target), result.content_hash, token
+    ) == (None, False)
+
+
+def test_confirm_receipt_permission_failure_is_storage_error(tmp_path: Path, monkeypatch) -> None:
+    """An unreadable receipt raises instead of reporting no proof."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    token = "a" * 32
+    result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    real_open = os.open
+
+    def deny_receipt(path, *args, **kwargs):
+        """Deny reads of the commit receipt only."""
+        if str(path).endswith(".rcpt"):
+            raise PermissionError(errno.EACCES, "receipt cannot be read")
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", deny_receipt)
+    with pytest.raises(PermissionError, match="receipt cannot be read"):
+        BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
+    assert BlueprintFileStore.confirm_recovered_identity(
+        str(target), result.content_hash, token
+    ) == (None, False)
+
+
 def test_install_rejects_intervening_backup_revision(tmp_path: Path, monkeypatch) -> None:
     """Returning to reviewed bytes cannot legitimize a backup of another revision."""
     target = tmp_path / "bp.yaml"

@@ -3344,6 +3344,30 @@ async def test_missing_delete_rechecks_after_executor(
 
 
 @pytest.mark.asyncio
+async def test_backup_only_delete_rechecks_namespace_after_refresh(mock_repair_flow, tmp_path):
+    """A new backup after backup-only deletion requires fresh consent."""
+    bp = tmp_path / "blueprint.yaml"
+    backup = tmp_path / "blueprint.yaml.bak.1"
+    backup.write_bytes(b"backup")
+    new_backup = tmp_path / "blueprint.yaml.bak.2"
+    mock_repair_flow.path = str(bp)
+    mock_repair_flow.relative_path = "automation/blueprint.yaml"
+    mock_repair_flow.coordinator.async_request_refresh = AsyncMock(
+        side_effect=lambda: new_backup.write_bytes(b"replacement")
+    )
+
+    form = await mock_repair_flow.async_step_delete_blueprint()
+    with patch("homeassistant.helpers.issue_registry.async_delete_issue") as delete_issue:
+        result = await mock_repair_flow.async_step_delete_blueprint(
+            _form_choice(form, "confirm_delete_in_use")
+        )
+    assert result.get("errors") == {"base": "file_changed"}
+    assert new_backup.read_bytes() == b"replacement"
+    assert not backup.exists()
+    delete_issue.assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("unknown_after_sync", [False, True])
 async def test_missing_delete_failed_barrier_keeps_recovery(
     mock_repair_flow, tmp_path, unknown_after_sync, monkeypatch
