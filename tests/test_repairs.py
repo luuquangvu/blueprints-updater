@@ -3369,22 +3369,99 @@ async def test_backup_only_delete_rechecks_namespace_after_refresh(mock_repair_f
 
 @pytest.mark.asyncio
 async def test_active_delete_rechecks_namespace_after_refresh(mock_repair_flow, tmp_path):
-    """A new backup after active deletion requires fresh consent."""
+    """A new backup after active deletion requires fresh consent.
+
+    Submitting through the rendered form captures the deletion
+    precondition, so the reviewed claim path runs and the active claim
+    is retained during deletion — the case the final namespace recheck
+    must not skip.
+    """
     bp_file = tmp_path / "test_bp.yaml"
     bp_file.write_text("blueprint:\n  name: Test\n", encoding="utf-8")
     new_backup = tmp_path / "test_bp.yaml.bak.1"
     mock_repair_flow.path = str(bp_file)
+    mock_repair_flow.relative_path = "automation/test_bp.yaml"
     mock_repair_flow.coordinator.async_reconcile_reload_services = AsyncMock()
     mock_repair_flow.coordinator.async_request_refresh = AsyncMock(
         side_effect=lambda: new_backup.write_bytes(b"replacement")
     )
 
+    form = await mock_repair_flow.async_step_delete_blueprint()
+    assert mock_repair_flow._delete_precondition is not None
     with patch("homeassistant.helpers.issue_registry.async_delete_issue") as delete_issue:
-        result = await mock_repair_flow._async_execute_delete()
+        result = await mock_repair_flow.async_step_delete_blueprint(
+            _form_choice(form, "confirm_delete_in_use")
+        )
     assert result.get("errors") == {"base": "file_changed"}
     assert not bp_file.exists()
     assert new_backup.read_bytes() == b"replacement"
     delete_issue.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("presence", ["present", "unknown"])
+async def test_delete_restores_issue_when_refresh_prune_deleted_it(
+    mock_repair_flow, tmp_path, presence, monkeypatch
+):
+    """A prune-deleted issue is restored while fresh consent is pending."""
+    bp_file = tmp_path / "test_bp.yaml"
+    bp_file.write_text("blueprint:\n  name: Test\n", encoding="utf-8")
+    new_backup = tmp_path / "test_bp.yaml.bak.1"
+    rel = "automation/test_bp.yaml"
+    mock_repair_flow.path = str(bp_file)
+    mock_repair_flow.relative_path = rel
+    coordinator = mock_repair_flow.coordinator
+    coordinator.async_reconcile_reload_services = AsyncMock()
+    force_unknown = {"active": False}
+
+    async def refresh_and_prune():
+        """Simulate the refresh prune deleting the issue, then churn."""
+        coordinator._async_delete_withdrawn_issue_by_relative_path(rel, FunctionalDomain.AUTOMATION)
+        if presence == "unknown":
+            force_unknown["active"] = True
+        else:
+            new_backup.write_bytes(b"replacement")
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh_and_prune)
+    real_namespace_state = BlueprintFileStore._deletion_namespace_state
+
+    def namespace_state(path):
+        """Delegate to the real probe unless churn is forced."""
+        if force_unknown["active"]:
+            return "unknown"
+        return real_namespace_state(path)
+
+    monkeypatch.setattr(
+        BlueprintFileStore, "_deletion_namespace_state", staticmethod(namespace_state)
+    )
+    form = await mock_repair_flow.async_step_delete_blueprint()
+    assert mock_repair_flow._delete_precondition is not None
+    with (
+        patch.object(coordinator, "_async_create_withdrawn_issue") as create_issue,
+        patch("homeassistant.helpers.issue_registry.async_delete_issue") as delete_issue,
+    ):
+        result = await mock_repair_flow.async_step_delete_blueprint(
+            _form_choice(form, "confirm_delete_in_use")
+        )
+    create_issue.assert_called_once_with(
+        str(bp_file),
+        {
+            "relative_path": rel,
+            "name": mock_repair_flow.blueprint_name,
+            "source_url": mock_repair_flow.source_url,
+            "domain": FunctionalDomain.AUTOMATION,
+        },
+    )
+    # The one deletion is the simulated prune; the flow restores instead
+    # of deleting again after the probe.
+    delete_issue.assert_called_once()
+    assert not bp_file.exists()
+    if presence == "present":
+        assert result.get("errors") == {"base": "file_changed"}
+        assert new_backup.read_bytes() == b"replacement"
+    else:
+        assert result.get("type") == data_entry_flow.FlowResultType.ABORT
+        assert result.get("reason") == "deletion_unconfirmed"
 
 
 @pytest.mark.asyncio

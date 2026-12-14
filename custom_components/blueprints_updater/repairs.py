@@ -1313,10 +1313,29 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                     presence = await self.hass.async_add_executor_job(
                         BlueprintFileStore._deletion_namespace_state, self.path
                     )
-                    if presence == "present":
-                        return "file_changed"
-                    if presence == "unknown":
-                        return "deletion_unconfirmed"
+                    if presence in ("present", "unknown"):
+                        # The refresh's prune may already have deleted this
+                        # issue (the new entry can land after the prune
+                        # recheck). Keep the repair registered while it
+                        # waits for fresh consent or a retry; creating an
+                        # issue with the deterministic ID replaces an
+                        # existing one, so this is a no-op when the prune
+                        # kept it.
+                        try:
+                            self.coordinator._async_create_withdrawn_issue(
+                                self.path,
+                                {
+                                    "relative_path": self.relative_path,
+                                    "name": self.blueprint_name,
+                                    "source_url": self.source_url,
+                                    "domain": self.domain,
+                                },
+                            )
+                        except Exception:
+                            _LOGGER.exception(
+                                "Could not restore withdrawn repair issue for %s", self.path
+                            )
+                        return "file_changed" if presence == "present" else "deletion_unconfirmed"
                     ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return status
 

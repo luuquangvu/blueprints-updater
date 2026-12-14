@@ -6064,7 +6064,7 @@ async def _receipt_recovery_setup(
         new_content=new_content,
         installed_stat=target.stat(),
         notified=notified,
-        receipt=target.parent / ".bp.yaml.rcpt",
+        receipt=target.parent / f".{target.name}.rcpt",
     )
 
 
@@ -6191,6 +6191,42 @@ async def test_scan_keeps_pending_until_notification_dispatched(coordinator, tmp
     assert "pending_recovered_announcements" not in payload
     assert not ctx_a.receipt.exists()
     assert not ctx_b.receipt.exists()
+
+
+async def test_scan_keeps_pending_when_notification_dispatch_fails(coordinator, tmp_path):
+    """Failed notification dispatch keeps the record without refiring the event."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    coordinator._async_notify_auto_updates = AsyncMock(return_value=False)
+
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+    assert coordinator._pending_recovered_announcements[ctx.rel]["event_fired"] is True
+    payload = coordinator._durable_payload
+    assert payload is not None
+    assert payload["pending_recovered_announcements"][ctx.rel]["event_fired"] is True
+
+    # A fresh coordinator reloads the flag: the retry notifies again
+    # without firing the update event a second time.
+    fresh = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh._store.async_load = AsyncMock(return_value=payload)
+    fresh._store.async_save = coordinator._store.async_save
+    await fresh.async_setup()
+    assert fresh._pending_recovered_announcements[ctx.rel]["event_fired"] is True
+    fresh._start_background_refresh = MagicMock()
+    fresh._fire_update_event = MagicMock()
+    fresh._async_notify_auto_updates = AsyncMock(return_value=True)
+
+    rows = await fresh._async_update_data()
+
+    assert rows[ctx.path]["source_url"] == ctx.new
+    fresh._fire_update_event.assert_not_called()
+    fresh._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+    assert ctx.rel not in fresh._pending_recovered_announcements
+    assert "pending_recovered_announcements" not in (fresh._durable_payload or {})
 
 
 async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):

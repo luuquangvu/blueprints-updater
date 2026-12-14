@@ -1847,6 +1847,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         "previous_hash": previous_hash if isinstance(previous_hash, str) else None,
                         "had_breaking_risks": record.get("had_breaking_risks") is True,
                         "commit_token": commit_token if isinstance(commit_token, str) else None,
+                        "event_fired": record.get("event_fired") is True,
                     }
             pending_pins = storage_data.get("pending_auto_fix_pins")
             evidence = storage_data.get("pin_retirement_evidence")
@@ -2810,6 +2811,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         "commit_token": commit_token if isinstance(commit_token, str) else None,
                         "previous_hash": previous_hash if isinstance(previous_hash, str) else None,
                         "had_breaking_risks": marker.get("had_breaking_risks") is True,
+                        "event_fired": False,
                     }
                     sealed_announcement_paths[relative] = path
                 sealed = frozenset(
@@ -2957,9 +2959,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             # Records stay pending until the notification itself has been
             # dispatched below: popping them in the loop would let a
             # concurrent save during a later path's awaits durably drop a
-            # record whose notification was never queued.
+            # record whose notification was never queued. Fired records
+            # retire only on accepted dispatch; a failed notification
+            # keeps them pending with `event_fired` set on the record so
+            # the retry notifies without firing the event again.
             names: list[str] = []
-            retirable: list[str] = []
+            fired: list[str] = []
+            superseded: list[str] = []
+            pending_flag_changed = False
             for path, row, marker in recovered_updates:
                 digest = verified_candidates.get(path) or marker.get("local_file_hash")
                 expected_identity = verified_identities.get(path)
@@ -3008,28 +3015,44 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         # announcement against the current row next scan.
                         continue
                     names.append(str(row["name"]))
-                    previous_hash = marker.get("previous_hash")
-                    self._fire_update_event(
-                        blueprint_name=str(row["name"]),
-                        domain=str(row["domain"]),
-                        relative_path=str(row["relative_path"]),
-                        source_url=str(row["source_url"]) if row.get("source_url") else None,
-                        previous_hash=previous_hash if isinstance(previous_hash, str) else None,
-                        new_hash=str(row["local_hash"]),
-                        is_auto_update=True,
-                        had_breaking_risks=marker.get("had_breaking_risks") is True,
-                    )
-                # Retire only after dispatch or confirmed supersession,
-                # once the notification below has been dispatched; a stop
-                # before the save replays the announcement once.
-                retirable.append(str(row["relative_path"]))
+                    relative = str(row["relative_path"])
+                    # The flag lives on the pending record, not the loop
+                    # marker: for freshly sealed entries the marker is the
+                    # staged-source dict, which is never persisted.
+                    record = self._pending_recovered_announcements.get(relative)
+                    if record is None or record.get("event_fired") is not True:
+                        previous_hash = marker.get("previous_hash")
+                        self._fire_update_event(
+                            blueprint_name=str(row["name"]),
+                            domain=str(row["domain"]),
+                            relative_path=relative,
+                            source_url=str(row["source_url"]) if row.get("source_url") else None,
+                            previous_hash=previous_hash if isinstance(previous_hash, str) else None,
+                            new_hash=str(row["local_hash"]),
+                            is_auto_update=True,
+                            had_breaking_risks=marker.get("had_breaking_risks") is True,
+                        )
+                        if record is not None:
+                            record["event_fired"] = True
+                            pending_flag_changed = True
+                    fired.append(relative)
+                else:
+                    # Confirmed supersession retires without a notification.
+                    superseded.append(str(row["relative_path"]))
+            # Retire superseded records regardless; fired records only
+            # once dispatch was accepted. A stop before the save below
+            # replays the announcement once.
+            dispatched = True
             if names:
-                await self._async_notify_auto_updates(names)
-            if retirable:
-                for relative in retirable:
-                    self._pending_recovered_announcements.pop(relative, None)
+                dispatched = await self._async_notify_auto_updates(names) is not False
+            for relative in superseded:
+                self._pending_recovered_announcements.pop(relative, None)
                 pending_announcements_retired = True
-            if pending_announcements_retired:
+            if dispatched:
+                for relative in fired:
+                    self._pending_recovered_announcements.pop(relative, None)
+                    pending_announcements_retired = True
+            if pending_announcements_retired or pending_flag_changed:
                 try:
                     async with self._save_lock:
                         await self._async_save_metadata_locked(
@@ -5480,8 +5503,13 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         await self.async_reconcile_reload_services(domains)
         await self._async_notify_auto_updates(auto_updated_names)
 
-    async def _async_notify_auto_updates(self, auto_updated_names: list[str]) -> None:
-        """Announce confirmed automatic installations, including scan recovery."""
+    async def _async_notify_auto_updates(self, auto_updated_names: list[str]) -> bool:
+        """Announce confirmed automatic installations, including scan recovery.
+
+        Returns whether the notification dispatch was accepted, so scan
+        recovery can keep announcements pending when creation failed
+        instead of losing them after the update event already fired.
+        """
         auto_updated_names.sort()
         _LOGGER.info("Auto-updated %d blueprints: %s", len(auto_updated_names), auto_updated_names)
         try:
@@ -5502,6 +5530,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             )
         except Exception:
             _LOGGER.exception("Failed to send auto-update notification")
+            return False
+        return True
 
     @staticmethod
     def _format_validation_failure(
