@@ -6018,20 +6018,20 @@ async def test_scan_announces_only_a_worker_installed_recovery(
     assert coordinator._fire_update_event.call_count == (1 if worker_receipt else 0)
 
 
-async def _receipt_recovery_setup(coordinator, tmp_path):
+async def _receipt_recovery_setup(
+    coordinator, tmp_path, *, rel="automation/bp.yaml", name="Test", token="c" * 32
+):
     """Install reviewed bytes with a worker receipt and stage the marker."""
-    rel = "automation/bp.yaml"
     target = tmp_path / "blueprints" / rel
-    target.parent.mkdir(parents=True)
-    old = "https://old.example/bp.yaml"
-    new = "https://new.example/bp.yaml"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    old = f"https://old.example/{Path(rel).name}"
+    new = f"https://new.example/{Path(rel).name}"
     target.write_text(
-        f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {old}\n",
+        f"blueprint:\n  name: {name}\n  domain: automation\n  source_url: {old}\n",
         encoding="utf-8",
     )
     path = str(target)
-    new_content = f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {new}\n"
-    token = "c" * 32
+    new_content = f"blueprint:\n  name: {name}\n  domain: automation\n  source_url: {new}\n"
     precondition = BlueprintFileStore.capture_precondition(path)
 
     def install_with_token():
@@ -6151,6 +6151,46 @@ async def test_scan_retries_pending_announcement_after_stop(coordinator, tmp_pat
     assert "pending_recovered_announcements" not in fresh._durable_payload
     await fresh._async_update_data()
     fresh._fire_update_event.assert_called_once()
+
+
+async def test_scan_keeps_pending_until_notification_dispatched(coordinator, tmp_path):
+    """A concurrent save during dispatch cannot drop an unnotified record.
+
+    The first blueprint's event fires before the second blueprint's receipt
+    cleanup awaits. Its pending record must still be present then, so any
+    save interleaved at that point persists it for the next scan instead of
+    durably losing the notification.
+    """
+    ctx_a = await _receipt_recovery_setup(coordinator, tmp_path)
+    ctx_b = await _receipt_recovery_setup(
+        coordinator, tmp_path, rel="automation/bp2.yaml", name="Test2", token="d" * 32
+    )
+    snapshots: list[tuple[str, set[str]]] = []
+    real_discard = BlueprintFileStore.discard_commit_receipt
+
+    def discard_and_snapshot(file_path):
+        """Record pending announcements when each receipt cleanup runs."""
+        snapshots.append((file_path, set(coordinator._pending_recovered_announcements)))
+        return real_discard(file_path)
+
+    with patch.object(
+        BlueprintFileStore, "discard_commit_receipt", side_effect=discard_and_snapshot
+    ):
+        await coordinator._async_update_data()
+
+    await asyncio.wait_for(ctx_b.notified.wait(), timeout=5)
+    assert coordinator._fire_update_event.call_count == 2
+    assert set(coordinator._async_notify_auto_updates.call_args.args[0]) == {"Test", "Test2"}
+    discard_paths = [path for path, _pending in snapshots if path in {ctx_a.path, ctx_b.path}]
+    assert len(discard_paths) == 2
+    first_rel = ctx_a.rel if discard_paths[0] == ctx_a.path else ctx_b.rel
+    assert first_rel in snapshots[1][1]
+    assert not coordinator._pending_recovered_announcements
+    payload = coordinator._durable_payload
+    assert payload is not None
+    assert "pending_recovered_announcements" not in payload
+    assert not ctx_a.receipt.exists()
+    assert not ctx_b.receipt.exists()
 
 
 async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):

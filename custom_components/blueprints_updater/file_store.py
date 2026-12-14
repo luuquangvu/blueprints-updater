@@ -299,22 +299,53 @@ class BlueprintFileStore:
         backup or recoverable claim remains either; a new backup appearing
         after the active path was confirmed absent must preserve the
         repair for fresh consent instead of being orphaned.
+
+        The backup and claim scans are separate directory walks, so an
+        entry created after its own scan could otherwise be missed while
+        the final active-path recheck still reports absent. Directory
+        identity (device/inode plus size/mtime/ctime, which change on
+        entry create/delete/rename) is compared across the whole probe:
+        a change re-runs the probe, and persistent churn reports
+        ``unknown`` instead of confirming from inconsistent observations.
+        A missing directory is a stable empty namespace.
         """
-        presence = BlueprintFileStore._path_presence(file_path)
-        if presence != "absent":
-            return presence
-        try:
-            if BlueprintFileStore._backup_namespace_remaining(file_path, strict=True):
-                return "present"
-            if BlueprintFileStore.find_backup_claims(file_path):
-                return "present"
-            if BlueprintFileStore._find_orphaned_claims(file_path):
-                return "present"
-        except OSError:
-            return "unknown"
-        # Recheck after the scans: the file may have been recreated while
-        # its backup and claim namespace was being walked.
-        return BlueprintFileStore._path_presence(file_path)
+        directory = os.path.dirname(file_path) or "."
+
+        def directory_identity() -> tuple[int, int, int, int, int] | None:
+            try:
+                return BlueprintFileStore._file_identity(os.stat(directory))
+            except FileNotFoundError:
+                return None
+
+        for _attempt in range(3):
+            try:
+                before = directory_identity()
+            except OSError:
+                return "unknown"
+            presence = BlueprintFileStore._path_presence(file_path)
+            if presence != "absent":
+                return presence
+            try:
+                if BlueprintFileStore._backup_namespace_remaining(file_path, strict=True):
+                    return "present"
+                if BlueprintFileStore.find_backup_claims(file_path):
+                    return "present"
+                if BlueprintFileStore._find_orphaned_claims(file_path):
+                    return "present"
+            except OSError:
+                return "unknown"
+            # Recheck after the scans: the file may have been recreated while
+            # its backup and claim namespace was being walked.
+            final_presence = BlueprintFileStore._path_presence(file_path)
+            if final_presence != "absent":
+                return final_presence
+            try:
+                after = directory_identity()
+            except OSError:
+                return "unknown"
+            if before == after:
+                return "absent"
+        return "unknown"
 
     @staticmethod
     def _name_limit(directory: str) -> int:
@@ -1535,9 +1566,9 @@ class BlueprintFileStore:
     def confirm_commit_receipt(file_path: str, token: str, expected_hash: str) -> bool:
         """Return whether the durable receipt proves this attempt committed the file.
 
-        Absence and content mismatches return False; temporary storage
-        failures (unreadable receipt, failed stat) raise ``OSError`` so
-        callers can retry instead of losing the announcement.
+        Absence, content mismatches, and a symlink receipt return False;
+        temporary storage failures (unreadable receipt, failed stat) raise
+        ``OSError`` so callers can retry instead of losing the announcement.
         """
         try:
             current = os.lstat(file_path)
@@ -1545,13 +1576,29 @@ class BlueprintFileStore:
             return False
         if not stat.S_ISREG(current.st_mode):
             return False
+        receipt_path = BlueprintFileStore._commit_receipt_path(file_path)
         try:
             descriptor = os.open(
-                BlueprintFileStore._commit_receipt_path(file_path),
+                receipt_path,
                 os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
             )
         except FileNotFoundError:
             return False
+        except OSError as err:
+            if err.errno != errno.ELOOP:
+                raise
+            # O_NOFOLLOW refuses a symlink final component with ELOOP. That
+            # entry can never be replaced by the recovery flow, so deferring
+            # forever would strand the staged marker; treat it as the
+            # invalid proof it is. A loop in an ancestor component is a
+            # genuine storage error and stays retryable.
+            try:
+                receipt_stat = os.lstat(receipt_path)
+            except FileNotFoundError:
+                return False
+            if stat.S_ISLNK(receipt_stat.st_mode):
+                return False
+            raise
         try:
             stream = os.fdopen(descriptor, "rb")
         except Exception:
@@ -1699,7 +1746,9 @@ class BlueprintFileStore:
         With ``sync_if_hash``, sync a matching file and its directory before rechecking its
         identity. An unreadable backup cannot prove a completed rotation, so
         permission failures then return None unless
-        ``raise_permission_errors`` asks for the original storage error.
+        ``raise_permission_errors`` asks for the original storage error. In
+        that mode pathname-stat storage failures propagate too; only
+        disappearance (or an observed identity difference) is a mismatch.
 
         Raises:
             FileRevisionMismatchError: If the file changed while being hashed.
@@ -1727,6 +1776,13 @@ class BlueprintFileStore:
             try:
                 path_stat = os.stat(file_path, follow_symlinks=False)
             except OSError as err:
+                # Disappearance is a change; other stat failures are storage
+                # errors strict callers must not misreport as supersession.
+                if raise_permission_errors and err.errno not in (
+                    errno.ENOENT,
+                    errno.ENOTDIR,
+                ):
+                    raise
                 raise FileRevisionMismatchError("File changed while being hashed") from err
             if BlueprintFileStore._file_identity(path_stat) != BlueprintFileStore._file_identity(
                 before
@@ -1752,6 +1808,11 @@ class BlueprintFileStore:
                 try:
                     final_path_stat = os.stat(file_path, follow_symlinks=False)
                 except OSError as err:
+                    if raise_permission_errors and err.errno not in (
+                        errno.ENOENT,
+                        errno.ENOTDIR,
+                    ):
+                        raise
                     raise FileRevisionMismatchError("File changed while being hashed") from err
                 if BlueprintFileStore._file_identity(final_path_stat) != (
                     BlueprintFileStore._file_identity(before)

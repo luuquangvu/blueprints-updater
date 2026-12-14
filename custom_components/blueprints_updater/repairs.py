@@ -1304,20 +1304,19 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                 except Exception:
                     _LOGGER.exception("Blueprint deleted, but the immediate refresh failed")
                 if status == "removed":
-                    # The retained maps record which claims this attempt
-                    # owned, not which entries still exist: a backup-only
-                    # deletion keeps a stale backup-claims entry after
-                    # retirement, so gate only on the active claim.
-                    if not retained_active_claim:
-                        # Refresh may have discovered a newly created blueprint
-                        # or a new backup in its namespace.
-                        presence = await self.hass.async_add_executor_job(
-                            BlueprintFileStore._deletion_namespace_state, self.path
-                        )
-                        if presence == "present":
-                            return "file_changed"
-                        if presence == "unknown":
-                            return "deletion_unconfirmed"
+                    # Recheck unconditionally: both the active and any
+                    # backup claims are unlinked (and directory-synced)
+                    # before "removed" is returned, so the retained maps
+                    # only record owned claims, never entries still on
+                    # disk. Refresh may have discovered a newly created
+                    # blueprint or a new backup in the namespace.
+                    presence = await self.hass.async_add_executor_job(
+                        BlueprintFileStore._deletion_namespace_state, self.path
+                    )
+                    if presence == "present":
+                        return "file_changed"
+                    if presence == "unknown":
+                        return "deletion_unconfirmed"
                     ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return status
 

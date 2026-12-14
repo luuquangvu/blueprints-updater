@@ -3223,6 +3223,102 @@ def test_deletion_namespace_state_rechecks_recreated_active(tmp_path: Path, monk
     assert BlueprintFileStore._deletion_namespace_state(str(target)) == "absent"
 
 
+def test_deletion_namespace_state_rechecks_backup_created_mid_probe(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A backup created after the backup scan is not reported absent."""
+    target = tmp_path / "bp.yaml"
+    real_find = BlueprintFileStore.find_backup_claims
+    created = {"done": False}
+
+    def create_backup_during_scan(path):
+        """Land a numbered backup while the claim namespace is scanned."""
+        if not created["done"]:
+            created["done"] = True
+            (tmp_path / "bp.yaml.bak.1").write_bytes(b"backup")
+        return real_find(path)
+
+    monkeypatch.setattr(
+        BlueprintFileStore, "find_backup_claims", staticmethod(create_backup_during_scan)
+    )
+    assert BlueprintFileStore._deletion_namespace_state(str(target)) == "present"
+
+
+def test_deletion_namespace_state_unknown_when_directory_keeps_changing(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Persistent namespace churn during the probe cannot confirm absence."""
+    target = tmp_path / "bp.yaml"
+    real_find = BlueprintFileStore.find_backup_claims
+
+    def churn_during_scan(path):
+        """Create and remove an unrelated entry on every probe attempt."""
+        stray = tmp_path / "stray.tmp"
+        stray.write_bytes(b"x")
+        stray.unlink()
+        return real_find(path)
+
+    monkeypatch.setattr(BlueprintFileStore, "find_backup_claims", staticmethod(churn_during_scan))
+    assert BlueprintFileStore._deletion_namespace_state(str(target)) == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("fail_call", "error"),
+    [
+        (1, OSError(errno.EIO, "stat failed")),
+        (2, OSError(errno.EIO, "stat failed")),
+        (1, FileNotFoundError(errno.ENOENT, "gone")),
+    ],
+)
+def test_strict_hash_pathname_stat_failure_classification(
+    tmp_path: Path, monkeypatch, fail_call, error
+) -> None:
+    """Strict hashing propagates stat storage errors, not disappearance."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"new")
+    real_stat = os.stat
+    calls = {"count": 0}
+
+    def fail_path_stat(path, *args, **kwargs):
+        """Fail the selected pathname stat of the hashed file only."""
+        if str(path) == str(target) and kwargs.get("follow_symlinks") is False:
+            calls["count"] += 1
+            if calls["count"] == fail_call:
+                raise error
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", fail_path_stat)
+    with pytest.raises(
+        OSError, match=r"gone|stat failed|File changed while being hashed"
+    ) as exc_info:
+        BlueprintFileStore._hash_regular_file(
+            str(target), sync_if_hash="0" * 64, raise_permission_errors=True
+        )
+    if isinstance(error, FileNotFoundError):
+        assert isinstance(exc_info.value, FileRevisionMismatchError)
+    else:
+        assert not isinstance(exc_info.value, FileRevisionMismatchError)
+
+
+@pytest.mark.parametrize("link_target", ["missing", "bp.yaml"])
+def test_commit_receipt_symlink_is_invalid_proof(tmp_path: Path, link_target: str) -> None:
+    """A receipt symlink is no proof, not a forever-retryable storage error."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    token = "a" * 32
+    result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    receipt = tmp_path / ".bp.yaml.rcpt"
+    receipt.unlink()
+    receipt.symlink_to(link_target)
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
+    identity, receipt_ok = BlueprintFileStore.confirm_recovered_identity(
+        str(target), result.content_hash, token
+    )
+    assert identity is not None
+    assert not receipt_ok
+
+
 def test_install_rotated_backup_permission_failure_is_storage_error(
     tmp_path: Path, monkeypatch
 ) -> None:

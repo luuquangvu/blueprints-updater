@@ -2953,8 +2953,13 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             # install; metadata recovery above is unaffected. A temporary
             # confirmation failure keeps the pending record for the next
             # scan (its recorded identity is the durable proof); only a
-            # confirmed mismatch or a dispatch retires it.
+            # confirmed mismatch or a completed dispatch retires it.
+            # Records stay pending until the notification itself has been
+            # dispatched below: popping them in the loop would let a
+            # concurrent save during a later path's awaits durably drop a
+            # record whose notification was never queued.
             names: list[str] = []
+            retirable: list[str] = []
             for path, row, marker in recovered_updates:
                 digest = verified_candidates.get(path) or marker.get("local_file_hash")
                 expected_identity = verified_identities.get(path)
@@ -3014,15 +3019,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         is_auto_update=True,
                         had_breaking_risks=marker.get("had_breaking_risks") is True,
                     )
-                # Retire only after dispatch or confirmed supersession; a
-                # stop before the save below replays the announcement once.
-                self._pending_recovered_announcements.pop(str(row["relative_path"]), None)
-                pending_announcements_retired = True
+                # Retire only after dispatch or confirmed supersession,
+                # once the notification below has been dispatched; a stop
+                # before the save replays the announcement once.
+                retirable.append(str(row["relative_path"]))
             if names:
-                # The background refresh already retries the recovered reloads.
-                self.hass.async_create_background_task(
-                    self._async_notify_auto_updates(names), name=f"{DOMAIN}_recovered_updates"
-                )
+                await self._async_notify_auto_updates(names)
+            if retirable:
+                for relative in retirable:
+                    self._pending_recovered_announcements.pop(relative, None)
+                pending_announcements_retired = True
             if pending_announcements_retired:
                 try:
                     async with self._save_lock:
