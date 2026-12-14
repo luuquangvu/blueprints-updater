@@ -14,6 +14,7 @@ from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 import pytest
 from homeassistant import data_entry_flow
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import issue_registry as ir
 
 from custom_components.blueprints_updater.blueprint_validation import (
     diff_blueprint_texts,
@@ -3459,6 +3460,143 @@ async def test_delete_restores_issue_when_refresh_prune_deleted_it(
     if presence == "present":
         assert result.get("errors") == {"base": "file_changed"}
         assert new_backup.read_bytes() == b"replacement"
+    else:
+        assert result.get("type") == data_entry_flow.FlowResultType.ABORT
+        assert result.get("reason") == "deletion_unconfirmed"
+
+
+@pytest.fixture
+def expected_lingering_timers(request: pytest.FixtureRequest) -> bool:
+    """Allow the real issue registry's delayed-write timer in registry tests."""
+    return "real_issue_registry" in request.keywords
+
+
+def _seed_newer_withdrawn_issue(coordinator, bp_file, rel):
+    """Seed a newer (B) withdrawn issue through the real creation helper."""
+    coordinator._async_create_withdrawn_issue(
+        str(bp_file),
+        {
+            "relative_path": rel,
+            "name": "B name",
+            "source_url": "https://b.example/bp.yaml",
+            "domain": FunctionalDomain.AUTOMATION,
+        },
+        status_code=HTTPStatus.GONE,
+    )
+    issue_id = coordinator.get_withdrawn_issue_id(rel, FunctionalDomain.AUTOMATION)
+    return WithdrawnBlueprintRepairFlow(
+        coordinator,
+        issue_id,
+        {
+            "path": str(bp_file),
+            "relative_path": rel,
+            "domain": FunctionalDomain.AUTOMATION,
+            "name": "A name",
+            "source_url": "https://a.example/bp.yaml",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_issue_registry
+async def test_delete_preserves_newer_registered_issue(mock_repair_flow, tmp_path):
+    """A surviving newer issue is left untouched by the post-refresh probe."""
+    bp_file = tmp_path / "test_bp.yaml"
+    bp_file.write_text("blueprint:\n  name: B name\n", encoding="utf-8")
+    new_backup = tmp_path / "test_bp.yaml.bak.1"
+    rel = "automation/test_bp.yaml"
+    coordinator = mock_repair_flow.coordinator
+    hass = mock_repair_flow.hass
+    hass.loop = asyncio.get_running_loop()
+    issue_id = coordinator.get_withdrawn_issue_id(rel, FunctionalDomain.AUTOMATION)
+    flow = _seed_newer_withdrawn_issue(coordinator, bp_file, rel)
+    flow.hass = hass
+    coordinator.async_reconcile_reload_services = AsyncMock()
+    coordinator.async_request_refresh = AsyncMock(
+        side_effect=lambda: new_backup.write_bytes(b"replacement")
+    )
+
+    form = await flow.async_step_delete_blueprint()
+    with patch.object(
+        coordinator,
+        "_async_create_withdrawn_issue",
+        wraps=coordinator._async_create_withdrawn_issue,
+    ) as create_issue:
+        result = await flow.async_step_delete_blueprint(_form_choice(form, "confirm_delete_in_use"))
+    assert result.get("errors") == {"base": "file_changed"}
+    create_issue.assert_not_called()
+    entry = ir.async_get(hass).async_get_issue(DOMAIN, issue_id)
+    assert entry is not None
+    entry_data = entry.data
+    assert entry_data is not None
+    assert entry_data["source_url"] == "https://b.example/bp.yaml"
+    assert entry_data["name"] == "B name"
+    assert entry.translation_placeholders is not None
+    assert entry.translation_placeholders["status_code"] == "410"
+    assert entry.translation_placeholders["name"] == "B name"
+
+
+@pytest.mark.asyncio
+@pytest.mark.real_issue_registry
+@pytest.mark.parametrize("presence", ["present", "unknown"])
+async def test_delete_restores_pruned_issue_from_snapshot(
+    mock_repair_flow, tmp_path, presence, monkeypatch
+):
+    """A prune-deleted issue is restored with its registered (newer) data."""
+    bp_file = tmp_path / "test_bp.yaml"
+    bp_file.write_text("blueprint:\n  name: B name\n", encoding="utf-8")
+    new_backup = tmp_path / "test_bp.yaml.bak.1"
+    rel = "automation/test_bp.yaml"
+    coordinator = mock_repair_flow.coordinator
+    hass = mock_repair_flow.hass
+    hass.loop = asyncio.get_running_loop()
+    issue_id = coordinator.get_withdrawn_issue_id(rel, FunctionalDomain.AUTOMATION)
+    flow = _seed_newer_withdrawn_issue(coordinator, bp_file, rel)
+    flow.hass = hass
+    coordinator.async_reconcile_reload_services = AsyncMock()
+    force_unknown = {"active": False}
+
+    async def refresh_and_prune():
+        """Delete the registered issue like the prune, then churn."""
+        coordinator._async_delete_withdrawn_issue_by_relative_path(rel, FunctionalDomain.AUTOMATION)
+        if presence == "unknown":
+            force_unknown["active"] = True
+        else:
+            new_backup.write_bytes(b"replacement")
+
+    coordinator.async_request_refresh = AsyncMock(side_effect=refresh_and_prune)
+    real_namespace_state = BlueprintFileStore._deletion_namespace_state
+
+    def namespace_state(path):
+        """Delegate to the real probe unless churn is forced."""
+        if force_unknown["active"]:
+            return "unknown"
+        return real_namespace_state(path)
+
+    monkeypatch.setattr(
+        BlueprintFileStore, "_deletion_namespace_state", staticmethod(namespace_state)
+    )
+    registry = ir.async_get(hass)
+    form = await flow.async_step_delete_blueprint()
+    with patch.object(
+        coordinator,
+        "_async_create_withdrawn_issue",
+        wraps=coordinator._async_create_withdrawn_issue,
+    ) as create_issue:
+        result = await flow.async_step_delete_blueprint(_form_choice(form, "confirm_delete_in_use"))
+    create_issue.assert_called_once()
+    assert create_issue.call_args.args[1]["source_url"] == "https://b.example/bp.yaml"
+    assert create_issue.call_args.kwargs["status_code"] == HTTPStatus.GONE
+    entry = registry.async_get_issue(DOMAIN, issue_id)
+    assert entry is not None
+    entry_data = entry.data
+    assert entry_data is not None
+    assert entry_data["source_url"] == "https://b.example/bp.yaml"
+    assert entry_data["name"] == "B name"
+    assert entry.translation_placeholders is not None
+    assert entry.translation_placeholders["status_code"] == "410"
+    if presence == "present":
+        assert result.get("errors") == {"base": "file_changed"}
     else:
         assert result.get("type") == data_entry_flow.FlowResultType.ABORT
         assert result.get("reason") == "deletion_unconfirmed"

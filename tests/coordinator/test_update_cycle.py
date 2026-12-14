@@ -6229,6 +6229,53 @@ async def test_scan_keeps_pending_when_notification_dispatch_fails(coordinator, 
     assert "pending_recovered_announcements" not in (fresh._durable_payload or {})
 
 
+async def test_scan_retries_unconfirmed_event_fired_checkpoint(coordinator, tmp_path):
+    """A failed checkpoint save is retried even when the flag did not change."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    coordinator._async_notify_auto_updates = AsyncMock(return_value=False)
+    real_save = coordinator._store.async_save
+    checkpoint_attempts: list[dict] = []
+    failed = {"done": False}
+
+    async def save(payload):
+        """Fail only the first checkpoint carrying the fired flag."""
+        record = (payload.get("pending_recovered_announcements") or {}).get(ctx.rel, {})
+        if isinstance(record, dict) and record.get("event_fired") is True:
+            checkpoint_attempts.append(copy.deepcopy(payload))
+            if not failed["done"]:
+                failed["done"] = True
+                raise OSError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+
+    await coordinator._async_update_data()
+    coordinator._fire_update_event.assert_called_once()
+    assert coordinator._pending_recovered_announcements[ctx.rel]["event_fired"] is True
+    durable = coordinator._durable_payload
+    assert durable is not None
+    durable_record = durable["pending_recovered_announcements"][ctx.rel]
+    assert durable_record["event_fired"] is False
+    assert len(checkpoint_attempts) == 1
+
+    # Storage recovered but notification still fails: the checkpoint is
+    # retried from the confirmed-payload comparison, without refiring.
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    assert len(checkpoint_attempts) == 2
+    durable = coordinator._durable_payload
+    assert durable is not None
+    durable_record = durable["pending_recovered_announcements"][ctx.rel]
+    assert durable_record["event_fired"] is True
+
+    # Already durable: no further checkpoint write.
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    assert len(checkpoint_attempts) == 2
+
+
 async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):
     """Observed worker success must not attribute a replacement to the worker."""
     ctx = await _receipt_recovery_setup(coordinator, tmp_path)

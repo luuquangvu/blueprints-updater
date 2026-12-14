@@ -1293,6 +1293,44 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
 
         async def _delete_and_finalize() -> str:
             """Finish reload and issue handling even if the submitter cancels."""
+            withdrawn_issue_id = self.coordinator.get_withdrawn_issue_id(
+                self.relative_path, self.domain
+            )
+
+            def _registered_withdrawn_issue():
+                """Return the registered withdrawn issue entry, if readable."""
+                try:
+                    return ir.async_get(self.coordinator.hass).async_get_issue(
+                        DOMAIN, withdrawn_issue_id
+                    )
+                except Exception:
+                    _LOGGER.debug(
+                        "Could not read withdrawn repair issue %s",
+                        withdrawn_issue_id,
+                        exc_info=True,
+                    )
+                    return None
+
+            # Snapshot before deletion/refresh: a refresh may replace this
+            # issue with newer blueprint details under the same
+            # deterministic ID while this flow still holds its initial
+            # data, and the prune may delete it during the refresh below.
+            snapshot_entry = _registered_withdrawn_issue()
+            snapshot_data = (
+                dict(snapshot_entry.data)
+                if snapshot_entry is not None and isinstance(snapshot_entry.data, dict)
+                else None
+            )
+            snapshot_status_code: int | None = None
+            if snapshot_entry is not None and isinstance(
+                snapshot_entry.translation_placeholders, dict
+            ):
+                try:
+                    snapshot_status_code = int(
+                        snapshot_entry.translation_placeholders.get("status_code") or ""
+                    )
+                except (TypeError, ValueError):
+                    snapshot_status_code = None
             status = await _delete_locked()
             if status in ("removed", "removed_cleanup_failed"):
                 try:
@@ -1317,24 +1355,30 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                         # The refresh's prune may already have deleted this
                         # issue (the new entry can land after the prune
                         # recheck). Keep the repair registered while it
-                        # waits for fresh consent or a retry; creating an
-                        # issue with the deterministic ID replaces an
-                        # existing one, so this is a no-op when the prune
-                        # kept it.
-                        try:
-                            self.coordinator._async_create_withdrawn_issue(
-                                self.path,
-                                {
-                                    "relative_path": self.relative_path,
-                                    "name": self.blueprint_name,
-                                    "source_url": self.source_url,
-                                    "domain": self.domain,
-                                },
-                            )
-                        except Exception:
-                            _LOGGER.exception(
-                                "Could not restore withdrawn repair issue for %s", self.path
-                            )
+                        # waits for fresh consent or a retry. Leave a
+                        # surviving issue untouched: creating it again
+                        # would replace newer registered details with this
+                        # flow's initial snapshot. Recreate only a missing
+                        # issue, from the pre-deletion snapshot when
+                        # available, through the coordinator's helper.
+                        if _registered_withdrawn_issue() is None:
+                            info: Mapping[str, object] = snapshot_data or {
+                                "relative_path": self.relative_path,
+                                "name": self.blueprint_name,
+                                "source_url": self.source_url,
+                                "domain": self.domain,
+                            }
+                            try:
+                                if snapshot_status_code is not None:
+                                    self.coordinator._async_create_withdrawn_issue(
+                                        self.path, info, status_code=snapshot_status_code
+                                    )
+                                else:
+                                    self.coordinator._async_create_withdrawn_issue(self.path, info)
+                            except Exception:
+                                _LOGGER.exception(
+                                    "Could not restore withdrawn repair issue for %s", self.path
+                                )
                         return "file_changed" if presence == "present" else "deletion_unconfirmed"
                     ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return status

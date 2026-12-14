@@ -3052,7 +3052,38 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 for relative in fired:
                     self._pending_recovered_announcements.pop(relative, None)
                     pending_announcements_retired = True
-            if pending_announcements_retired or pending_flag_changed:
+            # A failed checkpoint leaves the durable flag behind the live
+            # one; compare still-pending fired records against the last
+            # confirmed payload so the next scan retries the checkpoint
+            # instead of never writing it again.
+            confirmed_announcements = (self._durable_payload or {}).get(
+                "pending_recovered_announcements"
+            )
+            pending_flag_unconfirmed = False
+            for relative, record in self._pending_recovered_announcements.items():
+                if record.get("event_fired") is not True:
+                    continue
+                confirmed = (
+                    confirmed_announcements.get(relative)
+                    if isinstance(confirmed_announcements, dict)
+                    else None
+                )
+                confirmed_identity = (
+                    confirmed.get("identity") if isinstance(confirmed, dict) else None
+                )
+                live_identity = record.get("identity")
+                if (
+                    isinstance(confirmed, dict)
+                    and confirmed.get("event_fired") is True
+                    and confirmed.get("local_file_hash") == record.get("local_file_hash")
+                    and isinstance(confirmed_identity, (list, tuple))
+                    and isinstance(live_identity, (list, tuple))
+                    and list(confirmed_identity) == list(live_identity)
+                ):
+                    continue
+                pending_flag_unconfirmed = True
+                break
+            if pending_announcements_retired or pending_flag_changed or pending_flag_unconfirmed:
                 try:
                     async with self._save_lock:
                         await self._async_save_metadata_locked(
