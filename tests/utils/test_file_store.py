@@ -2680,7 +2680,7 @@ def test_restore_shift_rechecks_planned_inode(tmp_path: Path, monkeypatch, race)
     assert second.exists() == (race == "replay")
 
 
-@pytest.mark.parametrize("scenario", ["replay", "displaced", "edited"])
+@pytest.mark.parametrize("scenario", ["replay", "displaced", "edited", "missing"])
 @pytest.mark.parametrize("barrier", ["file", "directory"])
 def test_restore_requires_durable_retained_copy(
     tmp_path: Path, monkeypatch, scenario: str, barrier: str
@@ -2700,7 +2700,10 @@ def test_restore_requires_durable_retained_copy(
         target.write_bytes(b"C")
     if scenario != "replay":
         target.unlink()
-        target.write_bytes(b"D")
+        if scenario == "missing":
+            backup.unlink()
+        else:
+            target.write_bytes(b"D")
     retained = saved.with_suffix(".edit") if scenario == "edited" else saved
     fsync = os.fsync
     synced = failed = False
@@ -2716,12 +2719,23 @@ def test_restore_requires_durable_retained_copy(
             raise OSError("sync failed")
         fsync(fd)
 
-    monkeypatch.setattr(os, "fsync", fail_barrier)
-    BlueprintFileStore.recover_discovered_orphaned_claims(str(tmp_path))
+    with monkeypatch.context() as fault:
+        fault.setattr(os, "fsync", fail_barrier)
+        BlueprintFileStore.recover_discovered_orphaned_claims(str(tmp_path))
     assert failed
     assert witness.read_bytes() == (b"C" if scenario == "edited" else b"B")
     assert saved.with_suffix(".r1").read_bytes() == b"A"
-    assert backup.read_bytes() == b"B"
+    if scenario == "missing":
+        assert target.samefile(saved.with_suffix(".r1"))
+        relinked = target.stat()
+        BlueprintFileStore.recover_discovered_orphaned_claims(str(tmp_path))
+        assert os.path.samestat(target.stat(), relinked)
+        assert saved.read_bytes() == b"B"
+        assert not witness.exists()
+        assert not saved.with_suffix(".plan").exists()
+        assert not BlueprintFileStore._find_orphaned_claims(str(target))
+    else:
+        assert backup.read_bytes() == b"B"
 
 
 @pytest.mark.parametrize("edit", ["replace", "in_place", "both"])
@@ -3068,6 +3082,74 @@ def test_rotate_backups_retries_sync_without_reshifting(tmp_path: Path, monkeypa
     assert (tmp_path / "bp.yaml.bak.1").read_text(encoding="utf-8") == "rev-B\n"
     assert (tmp_path / "bp.yaml.bak.2").read_text(encoding="utf-8") == "rev-A\n"
     assert not (tmp_path / "bp.yaml.bak.3").exists()
+
+
+def test_install_confirms_replaced_backup_after_rotation(tmp_path: Path, monkeypatch) -> None:
+    """A byte-identical replacement must be synced before claiming the active file."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    backup = tmp_path / "bp.yaml.bak.1"
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"reviewed")
+    unsynced = replacement.stat()
+    rotate = BlueprintFileStore.rotate_backups
+    fsync = os.fsync
+
+    def replace_after_rotation(path, limit):
+        """Swap in a new inode after the original backup was synced."""
+        rotate(path, limit)
+        replacement.replace(backup)
+
+    def fail_replacement_sync(fd):
+        """Reject only the replacement inode's durability barrier."""
+        if os.path.samestat(os.fstat(fd), unsynced):
+            raise OSError("sync failed")
+        fsync(fd)
+
+    monkeypatch.setattr(BlueprintFileStore, "rotate_backups", replace_after_rotation)
+    monkeypatch.setattr(os, "fsync", fail_replacement_sync)
+    with pytest.raises(FileRevisionMismatchError, match="confirm rotated backup"):
+        BlueprintFileStore.install(str(target), "new", 1, True, reviewed)
+    assert target.read_bytes() == b"reviewed"
+    assert os.path.samestat(backup.stat(), unsynced)
+
+
+def test_commit_receipt_proves_only_the_worker_install(tmp_path: Path) -> None:
+    """A receipt binds one attempt token to the exact committed inode."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    token = "a" * 32
+    result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    receipt = tmp_path / ".bp.yaml.rcpt"
+    assert receipt.is_file()
+    assert BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), "b" * 32, result.content_hash)
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), "é" * 32, result.content_hash)
+    # An in-place rewrite of identical bytes is a different file state.
+    stat_result = target.stat()
+    os.utime(target, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns + 1))
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
+    # So is a replacement inode carrying the same bytes.
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    replacement.replace(target)
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
+    assert BlueprintFileStore.discard_commit_receipt(str(target))
+    assert not receipt.exists()
+    assert not BlueprintFileStore.discard_commit_receipt(str(target))
+
+
+def test_commit_receipt_removed_when_no_commit_lands(tmp_path: Path) -> None:
+    """A rejected CAS must not leave a receipt for a later process to trust."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    stale = BlueprintFileStore.capture_precondition(str(target))
+    target.write_bytes(b"edited")
+    with pytest.raises(FileRevisionMismatchError):
+        BlueprintFileStore.install(str(target), "new", 1, True, stale, commit_token="a" * 32)
+    assert not (tmp_path / ".bp.yaml.rcpt").exists()
 
 
 def test_install_rejects_intervening_backup_revision(tmp_path: Path, monkeypatch) -> None:

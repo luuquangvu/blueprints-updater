@@ -307,21 +307,35 @@ async def test_auto_update_guard_blocks_when_compatibility_risk_present_even_wit
 
 @pytest.mark.asyncio
 async def test_inactive_incompatibility_issue_detected(coordinator: BlueprintUpdateCoordinator):
-    """Inactive non-dismissed incompatibility issues are detected for recheck."""
-    entry_obj = SimpleNamespace(active=False, dismissed_version=None)
-    registry = SimpleNamespace(issues={(DOMAIN, "issue1"): entry_obj})
-    coordinator._is_incompatible_blueprint_issue = MagicMock(return_value=True)
-    with patch(
-        "custom_components.blueprints_updater.coordinator.ir.async_get",
-        return_value=registry,
+    """A pathless issue after restart can require rechecking unchanged versions."""
+    coordinator._last_ha_version = "2026.10.0"
+    coordinator._last_integration_version = "3.0.0"
+    issue_id = coordinator.get_incompatible_issue_id("automation/test.yaml", "automation")
+    entry = SimpleNamespace(active=False, dismissed_version=None, data=None)
+    registry = SimpleNamespace(issues={(DOMAIN, issue_id): entry})
+    with (
+        patch(
+            "custom_components.blueprints_updater.coordinator.ir.async_get",
+            return_value=registry,
+        ),
+        patch(
+            "custom_components.blueprints_updater.coordinator.get_ha_version",
+            return_value="2026.10.0",
+        ),
+        patch(
+            "custom_components.blueprints_updater.coordinator.get_integration_version",
+            return_value="3.0.0",
+        ),
     ):
-        assert coordinator._has_inactive_incompatibility_issue() is True
-    entry_obj.active = True
-    with patch(
-        "custom_components.blueprints_updater.coordinator.ir.async_get",
-        return_value=registry,
-    ):
-        assert coordinator._has_inactive_incompatibility_issue() is False
+        assert await coordinator.async_check_ha_version_update() is True
+        entry.active = True
+        assert await coordinator.async_check_ha_version_update() is False
+        entry.active = False
+        entry.dismissed_version = "2026.10.0"
+        assert await coordinator.async_check_ha_version_update() is False
+        entry.dismissed_version = None
+        registry.issues = {(DOMAIN, "unrelated"): entry}
+        assert await coordinator.async_check_ha_version_update() is False
 
 
 @pytest.mark.asyncio

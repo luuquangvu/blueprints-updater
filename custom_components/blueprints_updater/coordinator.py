@@ -8,6 +8,7 @@ import logging
 import os
 import random
 import re
+import secrets
 import socket
 import stat
 import time
@@ -24,6 +25,7 @@ from collections.abc import (
 from dataclasses import dataclass, field, replace
 from datetime import timedelta
 from difflib import unified_diff
+from functools import partial
 from http import HTTPStatus
 from types import EllipsisType
 from typing import Any, Final, Literal, Self, TypedDict, TypeGuard, TypeVar
@@ -2528,6 +2530,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         # (staged-marker pops, persisted validator clearing) that the
         # checkpoint below would only mask by keeping the current row.
         verified_candidates: dict[str, str] = {}
+        receipt_confirmed: set[str] = set()
         recovered_updates: list[tuple[dict[str, object], dict[str, object]]] = []
         candidates: dict[str, dict[str, object]] = {}
 
@@ -2627,6 +2630,22 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         )
                     ):
                         verified_candidates[path] = digest
+                        # The worker's receipt survives a stop before the
+                        # coordinator could record worker_committed; matching
+                        # bytes alone do not prove who wrote them.
+                        commit_token = marker.get("commit_token")
+                        if (
+                            marker.get("worker_committed") is not True
+                            and isinstance(commit_token, str)
+                            and commit_token
+                            and await self.hass.async_add_executor_job(
+                                self._file_store.confirm_commit_receipt,
+                                path,
+                                commit_token,
+                                digest,
+                            )
+                        ):
+                            receipt_confirmed.add(path)
             if verified_candidates:
                 for path, digest in list(verified_candidates.items()):
                     info = results[path]
@@ -2728,6 +2747,17 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                                     self.data[path], candidates[relative].get("source_url")
                                 )
                             conflicts.add(path)
+                    for sealed_path in list(verified_candidates):
+                        try:
+                            await self.hass.async_add_executor_job(
+                                self._file_store.discard_commit_receipt, sealed_path
+                            )
+                        except OSError:
+                            _LOGGER.warning(
+                                "Could not discard commit receipt for %s",
+                                sealed_path,
+                                exc_info=True,
+                            )
             if getattr(self, "_shutdown_requested", False):
                 return self.data
             for path, info in results.items():
@@ -2743,7 +2773,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         path in verified_candidates
                         and marker
                         and marker.get("is_auto_update") is True
-                        and marker.get("worker_committed") is True
+                        and (marker.get("worker_committed") is True or path in receipt_confirmed)
                         and relative not in self._staged_sources
                     ):
                         recovered_updates.append((info, marker))
@@ -3786,7 +3816,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
     ) -> None:
         """Compensate an uncertain pin write while the original rows are still live."""
         pending = self._pending_auto_fix_pins.get(rel_path)
-        sealed = False
         evidence: dict[str, object] | None = None
         if expected_file is None:
             self._pending_auto_fix_pins.pop(rel_path, None)
@@ -3831,16 +3860,16 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     pin_evidence=evidence,
                 )
                 await _verify_revision(path, digest)
-                # Seal the verified decision before publishing it. Otherwise
-                # startup can mistake a later edit for an interrupted repair.
+                # The seal can race an edit too. Keep the previous pin recoverable
+                # until the post-write check accepts this revision.
                 await self._async_save_metadata_locked(
                     force=True,
                     skip_filter=True,
                     raise_errors=True,
                     candidate_overrides={rel_path: fields},
                     adopt_metadata=False,
+                    pin_evidence=evidence,
                 )
-                sealed = True
                 await _verify_revision(path, digest)
         except (HomeAssistantError, OSError) as err:
             if isinstance(err, FileRevisionMismatchError):
@@ -3854,19 +3883,19 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     force=True, skip_filter=True, raise_errors=True
                 )
             except HomeAssistantError as rollback_error:
-                if sealed:
-                    # The only confirmed durable decision is now the seal.
-                    # Keep the live view consistent with a restart.
-                    publish()
-                    _LOGGER.exception("Could not roll back sealed pin for %s", rel_path)
-                    raise err from rollback_error
                 self._durable_payload = None
                 self._load_baseline_metadata = None
+                if isinstance(err, FileRevisionMismatchError):
+                    _LOGGER.exception("Could not roll back rejected pin for %s", rel_path)
+                    raise err from rollback_error
                 raise HomeAssistantError(
                     f"{err}; rollback of pin state was not confirmed"
                 ) from rollback_error
             raise
         publish()
+        if expected_file is not None:
+            # Edits after publication must not undo an accepted repair on restart.
+            await self._async_save_metadata_locked(force=True, skip_filter=True)
 
     async def async_finalize_repair_pin(
         self,
@@ -6141,6 +6170,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         if unverified:
             entry["unverified"] = True
             entry["worker_committed"] = True
+        if is_auto_update and finalize_on_match and not unverified:
+            # Bound to the worker's durable receipt at commit time; unique
+            # per attempt so a stale receipt can never announce this one.
+            entry["commit_token"] = secrets.token_hex(16)
         if is_auto_update:
             previous = prepared.current or {}
             entry.update(
@@ -6345,14 +6378,18 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         )
                     )
             self._begin_scan_mutation(prepared.real_path)
+            commit_token = staged_entry.get("commit_token")
             concurrent_future = asyncio.get_running_loop().run_in_executor(
                 None,
-                self._file_store.install,
-                prepared.real_path,
-                prepared.content,
-                get_max_backups(self.config_entry),
-                backup,
-                file_precondition,
+                partial(
+                    self._file_store.install,
+                    prepared.real_path,
+                    prepared.content,
+                    get_max_backups(self.config_entry),
+                    backup,
+                    file_precondition,
+                    commit_token=commit_token if isinstance(commit_token, str) else None,
+                ),
             )
             wrapped_future = asyncio.wrap_future(concurrent_future)
             try:
@@ -7481,6 +7518,14 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             active_path=prepared.real_path,
             on_published=_announce_install,
         )
+        try:
+            await self.hass.async_add_executor_job(
+                self._file_store.discard_commit_receipt, prepared.real_path
+            )
+        except OSError:
+            _LOGGER.warning(
+                "Could not discard commit receipt for %s", prepared.real_path, exc_info=True
+            )
 
     def _resolve_blueprint_metadata(
         self,
@@ -9831,7 +9876,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 if self.data and path in self.data and _attempt_still_owns_row():
                     self.data[path].update(
                         {
-                            "updatable": True,
+                            "updatable": False,
                             "update_blocking_reason": BlueprintBlockingReason.SYSTEM_ERROR,
                             "auto_update_last_error": sanitize_error_detail(str(err)),
                         }

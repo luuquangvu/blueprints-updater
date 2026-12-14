@@ -392,7 +392,9 @@ class BlueprintFileStore:
             BlueprintFileStore._discard_claim_guard(probe_path)
 
     @staticmethod
-    def _link_claim_into_place(claim_path: str, file_path: str, *, owned: bool = False) -> bool:
+    def _link_claim_into_place(
+        claim_path: str, file_path: str, *, owned: bool = False, restore_slots: int | None = None
+    ) -> bool:
         """Link a claim back to its active name and retire it, durably.
 
         Returns True only when the new link was synced before the claim
@@ -437,6 +439,11 @@ class BlueprintFileStore:
         directory = os.path.dirname(file_path) or "."
         try:
             _sync_required_directory(directory)
+            if restore_slots:
+                # Keep the claim discoverable until the consumed backup is durable.
+                witness = os.path.splitext(claim_path)[0] + ".tmp"
+                if not BlueprintFileStore.path_is_absent(witness):
+                    BlueprintFileStore._preserve_restore_witness(file_path, witness, restore_slots)
             if not os.path.samestat(os.lstat(file_path), claim_stat) or not os.path.samestat(
                 os.lstat(claim_path), claim_stat
             ):
@@ -712,6 +719,14 @@ class BlueprintFileStore:
                             os.remove(witness)
                         with contextlib.suppress(FileNotFoundError):
                             os.remove(stem + ".plan")
+                        if os.path.samestat(active_recheck, claim_recheck):
+                            # A previous relink landed before preservation finished.
+                            if os.path.samestat(os.lstat(file_path), active_recheck) and (
+                                os.path.samestat(os.lstat(claim_path), claim_recheck)
+                            ):
+                                os.remove(claim_path)
+                                restored = True
+                            continue
                     except OSError:
                         _LOGGER.warning("Could not finish restore for %s", file_path, exc_info=True)
                         continue
@@ -731,14 +746,14 @@ class BlueprintFileStore:
                 except OSError:
                     _LOGGER.warning("Could not recover discard for %s", file_path, exc_info=True)
                     continue
-            if BlueprintFileStore._link_claim_into_place(claim_path, file_path):
+            if BlueprintFileStore._link_claim_into_place(
+                claim_path, file_path, restore_slots=slots
+            ):
                 restored = True
                 if slots:
                     try:
-                        witness = stem + ".tmp"
-                        if not BlueprintFileStore.path_is_absent(witness):
-                            BlueprintFileStore._preserve_restore_witness(file_path, witness, slots)
-                            os.remove(witness)
+                        with contextlib.suppress(FileNotFoundError):
+                            os.remove(stem + ".tmp")
                         with contextlib.suppress(FileNotFoundError):
                             os.remove(stem + ".plan")
                     except OSError:
@@ -1206,6 +1221,7 @@ class BlueprintFileStore:
         *,
         backup_hashes: Mapping[str, str] | None = None,
         retained_backups: Iterable[str] = (),
+        rollback_sync_pending: bool = False,
     ) -> None:
         """Permanently remove reviewed file or backup claims after acceptance."""
         normalized_backup_hashes = {
@@ -1249,7 +1265,10 @@ class BlueprintFileStore:
         try:
             _sync_required_directory(os.path.dirname(file_path) or ".")
         except OSError as err:
-            raise FileDeletionSyncError(str(err)) from err
+            # The rollback link's mandatory barrier covers both unlinks.
+            # Still verify absence and the backup namespace on this pass.
+            if not rollback_sync_pending:
+                raise FileDeletionSyncError(str(err)) from err
         if not BlueprintFileStore.path_is_absent(file_path):
             raise FileDeletionSyncError(f"Could not confirm absence of {file_path}")
         try:
@@ -1308,6 +1327,110 @@ class BlueprintFileStore:
             )
         except OSError:
             return False
+
+    @staticmethod
+    def _commit_receipt_path(file_path: str) -> str:
+        """Return the durable worker-commit receipt path for one blueprint."""
+        directory = os.path.dirname(file_path) or "."
+        return os.path.join(directory, f".{os.path.basename(file_path)}.rcpt")
+
+    @staticmethod
+    def _write_commit_receipt(
+        file_path: str, token: str, digest: str, staged_stat: os.stat_result
+    ) -> bool:
+        """Persist one attempt's commit receipt before the file is committed.
+
+        The receipt binds the attempt token to the staged inode identity.
+        The atomic commit links that same inode into place, so a later
+        process can distinguish the worker's install from independently
+        written matching bytes. Returns False only when the receipt name
+        cannot fit this filesystem; other failures raise before commit.
+        """
+        directory = os.path.dirname(file_path) or "."
+        receipt_name = f".{os.path.basename(file_path)}.rcpt"
+        if len(os.fsencode(receipt_name)) > BlueprintFileStore._name_limit(directory):
+            _LOGGER.debug("Commit receipt name too long for %s; skipping receipt", file_path)
+            return False
+        payload = "\n".join(
+            (
+                token,
+                digest,
+                str(staged_stat.st_dev),
+                str(staged_stat.st_ino),
+                str(staged_stat.st_size),
+                str(staged_stat.st_mtime_ns),
+            )
+        ).encode("ascii")
+        descriptor, temp_path = BlueprintFileStore._new_temp_path(file_path)
+        try:
+            try:
+                stream = os.fdopen(descriptor, "wb")
+            except Exception:
+                with contextlib.suppress(OSError):
+                    os.close(descriptor)
+                raise
+            with stream as receipt:
+                receipt.write(payload)
+                receipt.flush()
+                os.fsync(receipt.fileno())
+            os.replace(temp_path, BlueprintFileStore._commit_receipt_path(file_path))
+            _sync_required_directory(directory)
+        except Exception:
+            with contextlib.suppress(FileNotFoundError):
+                os.remove(temp_path)
+            raise
+        return True
+
+    @staticmethod
+    def confirm_commit_receipt(file_path: str, token: str, expected_hash: str) -> bool:
+        """Return whether the durable receipt proves this attempt committed the file."""
+        try:
+            current = os.lstat(file_path)
+            if not stat.S_ISREG(current.st_mode):
+                return False
+            descriptor = os.open(
+                BlueprintFileStore._commit_receipt_path(file_path),
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+        except OSError:
+            return False
+        try:
+            with os.fdopen(descriptor, "rb") as receipt:
+                if not stat.S_ISREG(os.fstat(receipt.fileno()).st_mode):
+                    return False
+                payload = receipt.read(8192)
+                if receipt.read(1):
+                    return False
+        except OSError:
+            return False
+        try:
+            fields = payload.decode("ascii").splitlines()
+            identity = tuple(int(field) for field in fields[2:])
+            token_bytes = token.encode("ascii")
+        except (UnicodeDecodeError, UnicodeEncodeError, ValueError):
+            return False
+        return (
+            len(fields) == 6
+            and secrets.compare_digest(fields[0].encode("ascii"), token_bytes)
+            and fields[1] == expected_hash
+            and identity
+            == (
+                current.st_dev,
+                current.st_ino,
+                current.st_size,
+                current.st_mtime_ns,
+            )
+        )
+
+    @staticmethod
+    def discard_commit_receipt(file_path: str) -> bool:
+        """Remove the commit receipt and sync its directory entry."""
+        try:
+            os.remove(BlueprintFileStore._commit_receipt_path(file_path))
+        except FileNotFoundError:
+            return False
+        _sync_required_directory(os.path.dirname(file_path) or ".")
+        return True
 
     @staticmethod
     def _new_temp_path(file_path: str) -> tuple[int, str]:
@@ -1962,6 +2085,7 @@ class BlueprintFileStore:
         precondition: FileRevisionPrecondition | None = None,
         *,
         restoring: bool = False,
+        commit_token: str | None = None,
     ) -> FileTransactionResult:
         """Atomically install content if the target still has the expected revision.
 
@@ -1981,6 +2105,12 @@ class BlueprintFileStore:
         excluded with portable filesystem APIs. Without a precondition
         the replace is unconditional and only best-effort against
         non-cooperating writers.
+
+        When ``commit_token`` is given, a durable receipt binding the
+        token to the staged inode is synced before the commit link, so a
+        later process can prove with ``confirm_commit_receipt`` that this
+        attempt wrote the active file. Callers discard the receipt after
+        they finalize the install.
 
         Raises:
             FileRevisionMismatchError: Pre-commit CAS rejection; the target
@@ -2004,6 +2134,12 @@ class BlueprintFileStore:
             staged_stat = os.lstat(temp_path)
             if BlueprintFileStore.hash_file_if_regular(temp_path) != expected_hash:
                 raise OSError("Installed blueprint verification failed")
+            if commit_token is not None:
+                # Durable before commit: the link below publishes this inode,
+                # so a crash afterwards still proves who wrote the file.
+                BlueprintFileStore._write_commit_receipt(
+                    file_path, commit_token, expected_hash, staged_stat
+                )
             BlueprintFileStore._verify_current_revision(file_path, precondition)
             if precondition is not None and precondition.must_exist:
                 # Retrying an already committed install must not rotate the
@@ -2041,13 +2177,21 @@ class BlueprintFileStore:
             ):
                 BlueprintFileStore.rotate_backups(file_path, max_backups)
             BlueprintFileStore._verify_current_revision(file_path, precondition)
+            if (
+                precondition is not None
+                and precondition.must_exist
+                and create_backup
+                and not restoring
+                and max_backups > 0
+            ):
+                # Rotation may have observed an intervening revision
+                # even if the active path now matches the review again.
+                backup_digest = precondition.content_hash
+                if not backup_digest or not BlueprintFileStore.confirm_file_commit(
+                    BlueprintFileStore.backup_path(file_path, 1), backup_digest
+                ):
+                    raise FileRevisionMismatchError("Could not confirm rotated backup")
             if precondition is not None and precondition.must_exist:
-                if create_backup and not restoring and max_backups > 0:
-                    # Rotation may have observed an intervening revision
-                    # even if the active path now matches the review again.
-                    BlueprintFileStore._verify_current_revision(
-                        BlueprintFileStore.backup_path(file_path, 1), precondition
-                    )
                 if restoring and create_backup and max_backups > 0:
                     # Pair the prior bytes with the temporary replacement by token.
                     candidate_claim = os.path.splitext(temp_path)[0] + f".r{max_backups}"
@@ -2225,6 +2369,10 @@ class BlueprintFileStore:
                         ) from err
             raise
         finally:
+            if commit_token is not None and not committed:
+                # Nothing landed; the attempt's receipt must not outlive it.
+                with contextlib.suppress(OSError):
+                    os.remove(BlueprintFileStore._commit_receipt_path(file_path))
             try:
                 # Keep the inode witness until interrupted rotation can resume.
                 if not (

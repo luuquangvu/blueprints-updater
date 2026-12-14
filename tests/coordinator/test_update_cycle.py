@@ -5707,7 +5707,10 @@ async def test_auto_update_committed_failure_retries_finalization(coordinator, t
 
 
 @pytest.mark.asyncio
-async def test_auto_update_committed_unverified_is_not_success(coordinator, tmp_path):
+@pytest.mark.parametrize("prior_remote_hash", [None, "original-remote-hash"])
+async def test_auto_update_committed_unverified_is_not_success(
+    coordinator, tmp_path, prior_remote_hash
+):
     """Committed without a verified result keeps recovery, stamps nothing."""
     bp_file = tmp_path / "bp.yaml"
     bp_file.write_text("blueprint:\n  name: Old\n  domain: automation\n", encoding="utf-8")
@@ -5718,7 +5721,7 @@ async def test_auto_update_committed_unverified_is_not_success(coordinator, tmp_
         "relative_path": "automation/bp.yaml",
         "source_url": "https://example.com/bp.yaml",
         "local_file_hash": "old-hash",
-        "remote_hash": "original-remote-hash",
+        "remote_hash": prior_remote_hash,
         "updatable": True,
     }
     coordinator.data = {path: info}
@@ -5749,7 +5752,10 @@ async def test_auto_update_committed_unverified_is_not_success(coordinator, tmp_
 
     assert handled is True
     coordinator.async_reconcile_reload_services.assert_awaited_once()
-    assert info["remote_hash"] == "original-remote-hash"
+    assert info["updatable"] is False
+    assert info["update_blocking_reason"] == BlueprintBlockingReason.SYSTEM_ERROR
+    assert info["auto_update_last_error"]
+    assert info["remote_hash"] == prior_remote_hash
     assert info["local_file_hash"] == "old-hash"
     assert results_to_notify == []
     assert updated_domains == set()
@@ -5948,6 +5954,68 @@ async def test_scan_waits_for_recovery_save(coordinator, tmp_path, publishing):
     # Matching bytes and a saved intent alone do not identify the writer.
     coordinator._fire_update_event.assert_not_called()
     coordinator._async_notify_auto_updates.assert_not_called()
+
+
+@pytest.mark.parametrize("worker_receipt", [True, False])
+async def test_scan_announces_only_a_worker_installed_recovery(
+    coordinator, tmp_path, worker_receipt
+):
+    """A durable receipt announces a worker install lost before recording it."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    old = "https://old.example/bp.yaml"
+    new = "https://new.example/bp.yaml"
+    target.write_text(
+        f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {old}\n",
+        encoding="utf-8",
+    )
+    path = str(target)
+    new_content = f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {new}\n"
+    token = "c" * 32
+    if worker_receipt:
+        precondition = BlueprintFileStore.capture_precondition(path)
+
+        def install_with_token():
+            """Commit through the same worker boundary as an auto-update."""
+            return BlueprintFileStore.install(
+                path, new_content, 1, True, precondition, commit_token=token
+            )
+
+        await coordinator.hass.async_add_executor_job(install_with_token)
+    else:
+        target.write_text(new_content, encoding="utf-8")
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._fire_update_event = MagicMock()
+    notified = asyncio.Event()
+    coordinator._async_notify_auto_updates = AsyncMock(side_effect=lambda _: notified.set())
+    coordinator._persisted_metadata[rel] = {"source_url": old, "local_file_hash": "old"}
+    coordinator._staged_sources[rel] = {
+        "source_url": new,
+        "local_file_hash": BlueprintFileStore.hash_file_if_regular(path),
+        "finalize_on_match": True,
+        "is_auto_update": True,
+        "previous_hash": "previous-local",
+        "had_breaking_risks": False,
+        "commit_token": token,
+    }
+
+    rows = await coordinator._async_update_data()
+
+    assert rows[path]["source_url"] == new
+    receipt = target.parent / ".bp.yaml.rcpt"
+    if worker_receipt:
+        await asyncio.wait_for(notified.wait(), timeout=5)
+        coordinator._fire_update_event.assert_called_once()
+        assert coordinator._fire_update_event.call_args.kwargs["is_auto_update"] is True
+        coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+        assert not receipt.exists()
+    else:
+        coordinator._fire_update_event.assert_not_called()
+        coordinator._async_notify_auto_updates.assert_not_awaited()
+    await coordinator._async_update_data()
+    assert coordinator._fire_update_event.call_count == (1 if worker_receipt else 0)
 
 
 async def test_recovery_seal_excludes_unreadable_candidate(coordinator, tmp_path):

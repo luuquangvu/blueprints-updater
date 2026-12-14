@@ -3293,11 +3293,17 @@ async def test_delete_initial_save_failure_with_missing_file(mock_repair_flow, t
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("checkpoint", "suffix"),
-    [("_confirm_delete_ready", ""), ("_confirm_delete_ready", ".bak.1"), ("confirm_deletion", "")],
+    ("checkpoint", "occurrence", "suffix"),
+    [
+        ("_confirm_delete_ready", 1, ""),
+        ("_confirm_delete_ready", 2, ""),
+        ("_confirm_delete_ready", 1, ".bak.1"),
+        ("confirm_deletion", 1, ""),
+        ("refresh", 1, ""),
+    ],
 )
 async def test_missing_delete_rechecks_after_executor(
-    mock_repair_flow, tmp_path, checkpoint, suffix
+    mock_repair_flow, tmp_path, checkpoint, occurrence, suffix
 ):
     """A new file or backup after an absence check needs new consent."""
     bp = tmp_path / "blueprint.yaml"
@@ -3305,11 +3311,19 @@ async def test_missing_delete_rechecks_after_executor(
     mock_repair_flow.path = str(bp)
     form = await mock_repair_flow.async_step_delete_blueprint()
     executor = mock_repair_flow.hass.async_add_executor_job
+    if checkpoint == "refresh":
+        mock_repair_flow.coordinator.async_request_refresh.side_effect = lambda: (
+            replacement.write_bytes(b"replacement")
+        )
 
     async def reappear(job, *args):
         """Simulate an editor saving before the executor result is delivered."""
+        nonlocal occurrence
         result = await executor(job, *args)
         if getattr(job, "__name__", None) == checkpoint:
+            occurrence -= 1
+            if occurrence:
+                return result
             if checkpoint == "confirm_deletion":
                 assert result is True
             replacement.write_bytes(b"replacement")
@@ -4226,6 +4240,8 @@ async def test_installed_repair_pin_finalization(
         "candidate_source_file_hash": reviewed.content_hash,
     }
     coordinator._persisted_metadata[rel] = {"pinned": fork_switch}
+    # A scanned live row carries the same pin snapshot as persisted metadata.
+    coordinator.data = {path: {"pinned": fork_switch}}
     entry_id = coordinator.config_entry.entry_id
     coordinators = {entry_id: coordinator}
     coordinator.hass.data[DOMAIN] = {"coordinators": coordinators}
@@ -4471,8 +4487,8 @@ async def test_installed_repair_pin_finalization(
     elif failure == "seal_edit":
         assert result.get("reason") == "file_changed"
         assert len(accepted) == 3
-        assert bool(coordinator._persisted_metadata[rel].get("pinned")) != fork_switch
-        assert bool(coordinator.data[path].get("pinned")) != fork_switch
+        assert bool(coordinator._persisted_metadata[rel].get("pinned")) == fork_switch
+        assert bool(coordinator.data[path].get("pinned")) == fork_switch
         fresh = BlueprintUpdateCoordinator(
             coordinator.hass, coordinator.config_entry, timedelta(hours=24)
         )
@@ -4480,6 +4496,13 @@ async def test_installed_repair_pin_finalization(
         fresh._store.async_load = AsyncMock(return_value=accepted[-1])
         await fresh.async_setup()
         assert fresh._current_pin_snapshot(rel) == coordinator._current_pin_snapshot(rel)
+        monkeypatch.setattr(coordinator._store, "async_save", save)
+        save.reset_mock()
+        await coordinator._async_save_metadata(skip_filter=True)
+        save.assert_awaited_once()
+        retried = save.call_args.args[0]
+        assert "pin_retirement_evidence" not in retried
+        assert bool(retried["metadata"][rel].get("pinned")) == fork_switch
     elif failure in ("edit", "final_edit", "seal_revert"):
         assert result.get("reason") == "file_changed"
         assert bool(coordinator._persisted_metadata[rel].get("pinned")) == fork_switch
@@ -4936,6 +4959,7 @@ async def test_delete_failed_cleanup_late_consumer_restores_reviewed(
         "active_verification_failure",
         "verification_failure",
         "edited_backup_at_retirement",
+        "active_sync_retried",
         "active_sync_unconfirmed",
         "replacement_during_backup_sync",
         "attached_during_unlink",
@@ -5021,7 +5045,13 @@ async def test_delete_change_at_final_record_preserves_backups(mock_repair_flow,
     first_retirement = True
 
     def edit_before_retirement(
-        file_path, claims, active_revision=None, *, backup_hashes=None, retained_backups=()
+        file_path,
+        claims,
+        active_revision=None,
+        *,
+        backup_hashes=None,
+        retained_backups=(),
+        rollback_sync_pending=False,
     ):
         """An editor may still have the claimed inode open when retirement starts."""
         nonlocal first_retirement
@@ -5029,7 +5059,11 @@ async def test_delete_change_at_final_record_preserves_backups(mock_repair_flow,
         def retire_active():
             """Retire only the active claim, leaving this repair's backups intact."""
             return retire_claims(
-                file_path, claims, active_revision, retained_backups=retained_backups
+                file_path,
+                claims,
+                active_revision,
+                retained_backups=retained_backups,
+                rollback_sync_pending=rollback_sync_pending,
             )
 
         if change == "attached_during_unlink" and active_revision is not None:
@@ -5043,7 +5077,10 @@ async def test_delete_change_at_final_record_preserves_backups(mock_repair_flow,
 
             with patch.object(os, "remove", side_effect=attach_after_remove):
                 return retire_active()
-        if change == "active_sync_unconfirmed" and first_retirement:
+        if active_revision is not None and (
+            change == "active_sync_unconfirmed"
+            or (change == "active_sync_retried" and first_retirement)
+        ):
             first_retirement = False
             with patch(
                 "custom_components.blueprints_updater.file_store._fsync_dir", return_value=None
@@ -5094,6 +5131,7 @@ async def test_delete_change_at_final_record_preserves_backups(mock_repair_flow,
             active_revision,
             backup_hashes=backup_hashes,
             retained_backups=retained_backups,
+            rollback_sync_pending=rollback_sync_pending,
         )
 
     with (
@@ -5121,10 +5159,13 @@ async def test_delete_change_at_final_record_preserves_backups(mock_repair_flow,
         assert (mock_repair_flow.relative_path in payload.get("pending_deletions", [])) == (
             change == "active_sync_unconfirmed"
         )
-    if change == "attached_after_backup_retirement":
+    if change in ("attached_after_backup_retirement", "active_sync_retried"):
         assert result.get("type") == data_entry_flow.FlowResultType.CREATE_ENTRY
         assert not bp_file.exists()
         assert not (tmp_path / "blueprint.yaml.bak.1").exists()
+        assert not BlueprintFileStore.find_backup_claims(str(bp_file))
+        mock_repair_flow.coordinator.async_reconcile_reload_services.assert_awaited_once()
+        mock_repair_flow.coordinator.async_request_refresh.assert_awaited_once()
         delete_issue.assert_called_once()
         return
     if change == "replacement_during_backup_sync":

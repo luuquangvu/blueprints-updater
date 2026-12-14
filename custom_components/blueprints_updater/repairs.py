@@ -1193,6 +1193,13 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                         return await _restore_deletion(changed)
                     if not confirmed:
                         return "deletion_unconfirmed"
+                    presence = await self.hass.async_add_executor_job(
+                        BlueprintFileStore._path_presence, self.path
+                    )
+                    if presence == "present":
+                        return await _restore_deletion("file_changed")
+                    if presence == "unknown":
+                        return "deletion_unconfirmed"
                 if status := _usage_status(
                     get_blueprint_usage_entities(
                         self.hass, self.domain, self._delete_blueprint_id()
@@ -1203,7 +1210,7 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                 # Keep a durable link through the active unlink's executor handoff.
                 if retained_active_claim:
 
-                    async def _retire_active(claim: str) -> bool:
+                    async def _retire_active(claim: str, *, rollback_sync_pending: bool) -> bool:
                         """Verify and retire one link while preserving the backup claims."""
                         try:
                             await self.hass.async_add_executor_job(
@@ -1213,6 +1220,7 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                                     {self.path: claim},
                                     precondition,
                                     retained_backups=tuple(retained_backup_claims.values()),
+                                    rollback_sync_pending=rollback_sync_pending,
                                 )
                             )
                         except FileDeletionSyncError:
@@ -1227,13 +1235,15 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                         rollback_claim = await self.hass.async_add_executor_job(
                             BlueprintFileStore.retain_deletion_rollback, self.path, active_claim
                         )
-                        confirmed = await _retire_active(active_claim)
+                        confirmed = await _retire_active(active_claim, rollback_sync_pending=True)
                         usage = get_blueprint_usage_entities(
                             self.hass, self.domain, self._delete_blueprint_id()
                         )
                         if status := _usage_status(usage):
                             return await _restore_deletion(status)
-                        rollback_confirmed = await _retire_active(rollback_claim)
+                        rollback_confirmed = await _retire_active(
+                            rollback_claim, rollback_sync_pending=False
+                        )
                         confirmed = confirmed and rollback_confirmed
                     except FileRevisionMismatchError:
                         return await _restore_deletion("file_changed")
@@ -1294,6 +1304,15 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                 except Exception:
                     _LOGGER.exception("Blueprint deleted, but the immediate refresh failed")
                 if status == "removed":
+                    if not retained_active_claim and not retained_backup_claims:
+                        # Refresh may have discovered a newly created blueprint.
+                        presence = await self.hass.async_add_executor_job(
+                            BlueprintFileStore._path_presence, self.path
+                        )
+                        if presence == "present":
+                            return "file_changed"
+                        if presence == "unknown":
+                            return "deletion_unconfirmed"
                     ir.async_delete_issue(self.hass, DOMAIN, self.issue_id)
             return status
 
