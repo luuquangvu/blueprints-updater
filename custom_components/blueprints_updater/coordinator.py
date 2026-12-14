@@ -1366,6 +1366,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._pending_reloads: dict[str, _PendingReload] = {}
         self._pending_deletions: set[str] = set()
         self._pending_auto_fix_pins: dict[str, dict[str, object]] = {}
+        self._pending_recovered_announcements: dict[str, dict[str, object]] = {}
         self._startup_pin_retries: dict[str, dict[str, object]] = {}
         # Monotonic generations; survive rollback pop/restore.
         self._pending_reload_generations: dict[str, int] = {}
@@ -1818,6 +1819,35 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             self.hass.config.path(BLUEPRINTS_DATA_DIR),
         )
         if isinstance(storage_data, dict):
+            # Load pending recovered announcements before any startup save
+            # below can rewrite storage without them.
+            pending_announcements = storage_data.get("pending_recovered_announcements")
+            if isinstance(pending_announcements, dict):
+                for rel, record in pending_announcements.items():
+                    if not isinstance(rel, str) or not isinstance(record, dict):
+                        continue
+                    digest = record.get("local_file_hash")
+                    identity = record.get("identity")
+                    if (
+                        not isinstance(digest, str)
+                        or not digest
+                        or not isinstance(identity, list)
+                        or len(identity) != 5
+                        or any(
+                            not isinstance(value, int) or isinstance(value, bool)
+                            for value in identity
+                        )
+                    ):
+                        continue
+                    previous_hash = record.get("previous_hash")
+                    commit_token = record.get("commit_token")
+                    self._pending_recovered_announcements[rel] = {
+                        "local_file_hash": digest,
+                        "identity": list(identity),
+                        "previous_hash": previous_hash if isinstance(previous_hash, str) else None,
+                        "had_breaking_risks": record.get("had_breaking_risks") is True,
+                        "commit_token": commit_token if isinstance(commit_token, str) else None,
+                    }
             pending_pins = storage_data.get("pending_auto_fix_pins")
             evidence = storage_data.get("pin_retirement_evidence")
             if isinstance(evidence, dict):
@@ -2451,6 +2481,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if self._requires_commit_proof(marker)
             and not should_include_blueprint(rel, filter_mode, selected_set)
         }
+        hidden_recoveries.update(
+            rel
+            for rel in self._pending_recovered_announcements
+            if not should_include_blueprint(rel, filter_mode, selected_set)
+        )
         if hidden_recoveries:
             selected = sorted(selected_set ^ hidden_recoveries)
         self.invalidate_custom_template_paths_cache()
@@ -2530,8 +2565,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         # (staged-marker pops, persisted validator clearing) that the
         # checkpoint below would only mask by keeping the current row.
         verified_candidates: dict[str, str] = {}
+        verified_identities: dict[str, tuple[int, int, int, int, int]] = {}
+        sealed_announcement_paths: dict[str, str] = {}
         receipt_confirmed: set[str] = set()
-        recovered_updates: list[tuple[dict[str, object], dict[str, object]]] = []
+        recovered_updates: list[tuple[str, dict[str, object], dict[str, object]]] = []
         candidates: dict[str, dict[str, object]] = {}
 
         def _recheck_staged_candidates() -> dict[str, str | None]:
@@ -2630,21 +2667,30 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         )
                     ):
                         verified_candidates[path] = digest
-                        # The worker's receipt survives a stop before the
-                        # coordinator could record worker_committed; matching
-                        # bytes alone do not prove who wrote them.
+                        # Capture the verified identity and receipt proof in
+                        # one synchronous pass. The worker's receipt survives
+                        # a stop before the coordinator could record
+                        # worker_committed; matching bytes alone do not prove
+                        # who wrote them.
                         commit_token = marker.get("commit_token")
-                        if (
-                            marker.get("worker_committed") is not True
+                        receipt_token = (
+                            commit_token
+                            if marker.get("worker_committed") is not True
                             and isinstance(commit_token, str)
                             and commit_token
-                            and await self.hass.async_add_executor_job(
-                                self._file_store.confirm_commit_receipt,
-                                path,
-                                commit_token,
-                                digest,
-                            )
-                        ):
+                            else None
+                        )
+                        identity, receipt_ok = await self.hass.async_add_executor_job(
+                            self._file_store.confirm_recovered_identity,
+                            path,
+                            digest,
+                            receipt_token,
+                        )
+                        if identity is None:
+                            del verified_candidates[path]
+                            continue
+                        verified_identities[path] = identity
+                        if receipt_ok:
                             receipt_confirmed.add(path)
             if verified_candidates:
                 for path, digest in list(verified_candidates.items()):
@@ -2661,6 +2707,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         )
                     ):
                         del verified_candidates[path]
+                        verified_identities.pop(path, None)
+                        receipt_confirmed.discard(path)
                         continue
                     candidates[relative] = {
                         "local_file_hash": digest,
@@ -2684,6 +2732,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 except HomeAssistantError:
                     _LOGGER.warning("Staged blueprint recovery save failed", exc_info=True)
                     verified_candidates.clear()
+                    verified_identities.clear()
+                    receipt_confirmed.clear()
                     break
                 if not verified_candidates:
                     break
@@ -2691,6 +2741,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 rejected = False
                 for path, observed in changed.items():
                     del verified_candidates[path]
+                    verified_identities.pop(path, None)
+                    receipt_confirmed.discard(path)
                     info = results[path]
                     relative = str(info["relative_path"])
                     # Never carry a failed candidate into another path's seal.
@@ -2719,6 +2771,31 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if verified_candidates:
                 # Seal the batch together: a later restart must not roll a
                 # published source back on a subsequent, unrelated body edit.
+                # Record recoverable announcements in the same sealed write
+                # so a stop before dispatch can retry them after restart.
+                for path, digest in list(verified_candidates.items()):
+                    relative = str(results[path]["relative_path"])
+                    marker = self._staged_sources.get(relative) or {}
+                    identity = verified_identities.get(path)
+                    if (
+                        marker.get("is_auto_update") is not True
+                        or identity is None
+                        or (
+                            marker.get("worker_committed") is not True
+                            and path not in receipt_confirmed
+                        )
+                    ):
+                        continue
+                    commit_token = marker.get("commit_token")
+                    previous_hash = marker.get("previous_hash")
+                    self._pending_recovered_announcements[relative] = {
+                        "local_file_hash": digest,
+                        "identity": list(identity),
+                        "commit_token": commit_token if isinstance(commit_token, str) else None,
+                        "previous_hash": previous_hash if isinstance(previous_hash, str) else None,
+                        "had_breaking_risks": marker.get("had_breaking_risks") is True,
+                    }
+                    sealed_announcement_paths[relative] = path
                 sealed = frozenset(
                     str(results[path]["relative_path"]) for path in verified_candidates
                 )
@@ -2732,7 +2809,12 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     )
                 except HomeAssistantError:
                     _LOGGER.warning("Could not seal recovered blueprint sources", exc_info=True)
+                    for relative in sealed_announcement_paths:
+                        self._pending_recovered_announcements.pop(relative, None)
+                    sealed_announcement_paths.clear()
                     verified_candidates.clear()
+                    verified_identities.clear()
+                    receipt_confirmed.clear()
                 else:
                     changed = await self.hass.async_add_executor_job(_recheck_staged_candidates)
                     for path in verified_candidates:
@@ -2742,12 +2824,21 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         if path in changed:
                             relative = str(results[path]["relative_path"])
                             self._staged_sources.pop(relative, None)
+                            self._pending_recovered_announcements.pop(relative, None)
+                            sealed_announcement_paths.pop(relative, None)
+                            verified_identities.pop(path, None)
+                            receipt_confirmed.discard(path)
                             if path in self.data:
                                 self._invalidate_sealed_row(
                                     self.data[path], candidates[relative].get("source_url")
                                 )
                             conflicts.add(path)
                     for sealed_path in list(verified_candidates):
+                        sealed_relative = str(results[sealed_path]["relative_path"])
+                        if sealed_relative in sealed_announcement_paths:
+                            # Retired at the announcement boundary, after the
+                            # final identity recheck.
+                            continue
                         try:
                             await self.hass.async_add_executor_job(
                                 self._file_store.discard_commit_receipt, sealed_path
@@ -2776,7 +2867,19 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                         and (marker.get("worker_committed") is True or path in receipt_confirmed)
                         and relative not in self._staged_sources
                     ):
-                        recovered_updates.append((info, marker))
+                        recovered_updates.append((path, info, marker))
+            # Retry announcements sealed by an earlier scan that stopped
+            # before dispatch. The boundary recheck below re-verifies the
+            # recorded identity before anything is emitted.
+            recovered_paths = {path for path, _row, _marker in recovered_updates}
+            for relative, record in list(self._pending_recovered_announcements.items()):
+                if relative in sealed_announcement_paths:
+                    continue
+                path = self.hass.config.path(BLUEPRINTS_DATA_DIR, relative)
+                if path in recovered_paths or path not in results or _changed_since_snapshot(path):
+                    continue
+                recovered_updates.append((path, results[path], record))
+                recovered_paths.add(path)
 
         for scanned_path in list(results):
             if _changed_since_snapshot(scanned_path):
@@ -2812,8 +2915,45 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._first_update_done = True
         self._mark_pending_reload_state()
         if recovered_updates:
+            # Final identity recheck at the announcement boundary: matching
+            # bytes on a replacement inode must not be announced as the
+            # worker's install. Metadata recovery above is unaffected.
+            announced_updates: list[tuple[dict[str, object], dict[str, object]]] = []
+            for path, row, marker in recovered_updates:
+                digest = verified_candidates.get(path) or marker.get("local_file_hash")
+                expected_identity = verified_identities.get(path)
+                if expected_identity is None:
+                    raw_identity = marker.get("identity")
+                    if (
+                        isinstance(raw_identity, (list, tuple))
+                        and len(raw_identity) == 5
+                        and all(
+                            isinstance(value, int) and not isinstance(value, bool)
+                            for value in raw_identity
+                        )
+                    ):
+                        expected_identity = (
+                            int(raw_identity[0]),
+                            int(raw_identity[1]),
+                            int(raw_identity[2]),
+                            int(raw_identity[3]),
+                            int(raw_identity[4]),
+                        )
+                fresh_identity = None
+                if isinstance(digest, str) and expected_identity is not None:
+                    fresh_identity = await self.hass.async_add_executor_job(
+                        self._file_store.confirm_file_commit_identity, path, digest
+                    )
+                try:
+                    await self.hass.async_add_executor_job(
+                        self._file_store.discard_commit_receipt, path
+                    )
+                except OSError:
+                    _LOGGER.warning("Could not discard commit receipt for %s", path, exc_info=True)
+                if fresh_identity is not None and fresh_identity == expected_identity:
+                    announced_updates.append((row, marker))
             names: list[str] = []
-            for row, marker in recovered_updates:
+            for row, marker in announced_updates:
                 names.append(str(row["name"]))
                 previous_hash = marker.get("previous_hash")
                 self._fire_update_event(
@@ -2826,10 +2966,22 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     is_auto_update=True,
                     had_breaking_risks=marker.get("had_breaking_risks") is True,
                 )
-            # The background refresh already retries the recovered reloads.
-            self.hass.async_create_background_task(
-                self._async_notify_auto_updates(names), name=f"{DOMAIN}_recovered_updates"
-            )
+            if names:
+                # The background refresh already retries the recovered reloads.
+                self.hass.async_create_background_task(
+                    self._async_notify_auto_updates(names), name=f"{DOMAIN}_recovered_updates"
+                )
+            # Retire pending announcements only after dispatch; a stop
+            # before this save replays the announcement on the next scan.
+            for _path, row, _marker in recovered_updates:
+                self._pending_recovered_announcements.pop(str(row["relative_path"]), None)
+            try:
+                async with self._save_lock:
+                    await self._async_save_metadata_locked(
+                        force=True, skip_filter=True, raise_errors=True
+                    )
+            except HomeAssistantError:
+                _LOGGER.warning("Could not retire recovered announcements", exc_info=True)
         # Queue work from the reconciled rows (not the raw scan dict, whose
         # source may have been superseded by reconciliation), and keep
         # rows with a pending staged install out of background work until
@@ -3689,6 +3841,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             save_payload["pending_deletions"] = sorted(self._pending_deletions)
         if self._pending_auto_fix_pins:
             save_payload["pending_auto_fix_pins"] = copy.deepcopy(self._pending_auto_fix_pins)
+        if self._pending_recovered_announcements:
+            save_payload["pending_recovered_announcements"] = copy.deepcopy(
+                self._pending_recovered_announcements
+            )
         if pin_evidence is not None:
             save_payload["pin_retirement_evidence"] = pin_evidence
         staged_sources = {
@@ -3871,6 +4027,20 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     pin_evidence=evidence,
                 )
                 await _verify_revision(path, digest)
+                # Acceptance seal: clear the rollback evidence only in a
+                # confirmed write, and publish the live pin only after that
+                # write and a final revision check pass. A failed seal
+                # therefore leaves the previous live pin in place so the
+                # repair stays retryable instead of reporting success that
+                # a later edit and restart could still undo.
+                await self._async_save_metadata_locked(
+                    force=True,
+                    skip_filter=True,
+                    raise_errors=True,
+                    candidate_overrides={rel_path: fields},
+                    adopt_metadata=False,
+                )
+                await _verify_revision(path, digest)
         except (HomeAssistantError, OSError) as err:
             if isinstance(err, FileRevisionMismatchError):
                 self._pending_auto_fix_pins.pop(rel_path, None)
@@ -3893,9 +4063,6 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 ) from rollback_error
             raise
         publish()
-        if expected_file is not None:
-            # Edits after publication must not undo an accepted repair on restart.
-            await self._async_save_metadata_locked(force=True, skip_filter=True)
 
     async def async_finalize_repair_pin(
         self,
@@ -4019,7 +4186,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         """Return the pin fields currently recorded for one blueprint."""
         persisted = self._persisted_metadata.get(rel_path, {})
         return {
-            "pinned": persisted.get("pinned"),
+            # An explicit False and an absent field both mean unpinned;
+            # canonicalize so a rollback save that drops the field still
+            # matches the snapshot taken before the attempt.
+            "pinned": persisted.get("pinned") or None,
             "pinned_reason": persisted.get("pinned_reason"),
             "pinned_at": persisted.get("pinned_at"),
             "upstream_incompatible_hash": persisted.get("upstream_incompatible_hash"),

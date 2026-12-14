@@ -1194,7 +1194,7 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                     if not confirmed:
                         return "deletion_unconfirmed"
                     presence = await self.hass.async_add_executor_job(
-                        BlueprintFileStore._path_presence, self.path
+                        BlueprintFileStore._deletion_namespace_state, self.path
                     )
                     if presence == "present":
                         return await _restore_deletion("file_changed")
@@ -1305,9 +1305,10 @@ class WithdrawnBlueprintRepairFlow(RepairsFlow):
                     _LOGGER.exception("Blueprint deleted, but the immediate refresh failed")
                 if status == "removed":
                     if not retained_active_claim and not retained_backup_claims:
-                        # Refresh may have discovered a newly created blueprint.
+                        # Refresh may have discovered a newly created blueprint
+                        # or a new backup in its namespace.
                         presence = await self.hass.async_add_executor_job(
-                            BlueprintFileStore._path_presence, self.path
+                            BlueprintFileStore._deletion_namespace_state, self.path
                         )
                         if presence == "present":
                             return "file_changed"

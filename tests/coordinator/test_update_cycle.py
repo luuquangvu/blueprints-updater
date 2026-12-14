@@ -6018,6 +6018,141 @@ async def test_scan_announces_only_a_worker_installed_recovery(
     assert coordinator._fire_update_event.call_count == (1 if worker_receipt else 0)
 
 
+async def _receipt_recovery_setup(coordinator, tmp_path):
+    """Install reviewed bytes with a worker receipt and stage the marker."""
+    rel = "automation/bp.yaml"
+    target = tmp_path / "blueprints" / rel
+    target.parent.mkdir(parents=True)
+    old = "https://old.example/bp.yaml"
+    new = "https://new.example/bp.yaml"
+    target.write_text(
+        f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {old}\n",
+        encoding="utf-8",
+    )
+    path = str(target)
+    new_content = f"blueprint:\n  name: Test\n  domain: automation\n  source_url: {new}\n"
+    token = "c" * 32
+    precondition = BlueprintFileStore.capture_precondition(path)
+
+    def install_with_token():
+        """Commit through the same worker boundary as an auto-update."""
+        return BlueprintFileStore.install(
+            path, new_content, 1, True, precondition, commit_token=token
+        )
+
+    await coordinator.hass.async_add_executor_job(install_with_token)
+    coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    coordinator._start_background_refresh = MagicMock()
+    coordinator._fire_update_event = MagicMock()
+    notified = asyncio.Event()
+    coordinator._async_notify_auto_updates = AsyncMock(side_effect=lambda _: notified.set())
+    coordinator._persisted_metadata[rel] = {"source_url": old, "local_file_hash": "old"}
+    coordinator._staged_sources[rel] = {
+        "source_url": new,
+        "local_file_hash": BlueprintFileStore.hash_file_if_regular(path),
+        "finalize_on_match": True,
+        "is_auto_update": True,
+        "previous_hash": "previous-local",
+        "had_breaking_risks": False,
+        "commit_token": token,
+    }
+    return SimpleNamespace(
+        rel=rel,
+        target=target,
+        path=path,
+        new=new,
+        new_content=new_content,
+        installed_stat=target.stat(),
+        notified=notified,
+        receipt=target.parent / ".bp.yaml.rcpt",
+    )
+
+
+def _replace_same_bytes(target: Path, content: str, installed_stat) -> None:
+    """Replace the target with identical bytes on a new inode at the same time."""
+    replacement = target.parent / "replacement"
+    replacement.write_text(content, encoding="utf-8")
+    os.utime(replacement, ns=(installed_stat.st_atime_ns, installed_stat.st_mtime_ns))
+    assert replacement.stat().st_ino != installed_stat.st_ino
+    replacement.replace(target)
+
+
+@pytest.mark.parametrize("intervene_at", ["seal", "boundary"])
+async def test_scan_skips_announcement_for_replacement_inode(coordinator, tmp_path, intervene_at):
+    """Identical bytes on a new inode after receipt proof must not announce."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    if intervene_at == "seal":
+        real_save = coordinator._store.async_save
+        replaced = {"done": False}
+
+        async def save_and_replace(payload):
+            """Land the replacement right after the sealed write."""
+            await real_save(payload)
+            if not replaced["done"] and "pending_recovered_announcements" in payload:
+                replaced["done"] = True
+                _replace_same_bytes(ctx.target, ctx.new_content, ctx.installed_stat)
+
+        coordinator._store.async_save = AsyncMock(side_effect=save_and_replace)
+        rows = await coordinator._async_update_data()
+    else:
+        real_merge = coordinator._merge_previous_row
+
+        def merge_and_replace(path_arg, info_arg, *, staged_verified=False):
+            """Replace the file after its row is merged, before dispatch."""
+            real_merge(path_arg, info_arg, staged_verified=staged_verified)
+            if path_arg == ctx.path:
+                _replace_same_bytes(ctx.target, ctx.new_content, ctx.installed_stat)
+
+        coordinator._merge_previous_row = merge_and_replace
+        rows = await coordinator._async_update_data()
+    # Metadata recovery is independent of the skipped announcement.
+    assert rows[ctx.path]["source_url"] == ctx.new
+    coordinator._fire_update_event.assert_not_called()
+    coordinator._async_notify_auto_updates.assert_not_awaited()
+    assert ctx.rel not in coordinator._pending_recovered_announcements
+    assert not ctx.receipt.exists()
+
+
+async def test_scan_retries_pending_announcement_after_stop(coordinator, tmp_path):
+    """A stop before dispatch leaves a durable pending announcement to retry."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    real_save = coordinator._store.async_save
+    with (
+        patch.object(
+            BlueprintFileStore, "discard_commit_receipt", side_effect=RuntimeError("stopped")
+        ),
+        pytest.raises(RuntimeError, match="stopped"),
+    ):
+        await coordinator._async_update_data()
+    coordinator._fire_update_event.assert_not_called()
+    payload = coordinator._durable_payload
+    assert payload is not None
+    assert ctx.rel in payload["pending_recovered_announcements"]
+    assert ctx.receipt.exists()
+
+    fresh = BlueprintUpdateCoordinator(
+        coordinator.hass, coordinator.config_entry, timedelta(hours=24)
+    )
+    fresh._store.async_load = AsyncMock(return_value=payload)
+    fresh._store.async_save = real_save
+    await fresh.async_setup()
+    fresh._start_background_refresh = MagicMock()
+    fresh._fire_update_event = MagicMock()
+    notified = asyncio.Event()
+    fresh._async_notify_auto_updates = AsyncMock(side_effect=lambda _: notified.set())
+
+    rows = await fresh._async_update_data()
+
+    assert rows[ctx.path]["source_url"] == ctx.new
+    await asyncio.wait_for(notified.wait(), timeout=5)
+    fresh._fire_update_event.assert_called_once()
+    assert not ctx.receipt.exists()
+    assert fresh._durable_payload is not None
+    assert "pending_recovered_announcements" not in fresh._durable_payload
+    await fresh._async_update_data()
+    fresh._fire_update_event.assert_called_once()
+
+
 async def test_recovery_seal_excludes_unreadable_candidate(coordinator, tmp_path):
     """One successful recovery cannot publish a sibling that failed its final read."""
     coordinator.hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))

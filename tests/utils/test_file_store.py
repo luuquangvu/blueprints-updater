@@ -3109,10 +3109,30 @@ def test_install_confirms_replaced_backup_after_rotation(tmp_path: Path, monkeyp
 
     monkeypatch.setattr(BlueprintFileStore, "rotate_backups", replace_after_rotation)
     monkeypatch.setattr(os, "fsync", fail_replacement_sync)
+    with pytest.raises(OSError, match="sync failed") as exc_info:
+        BlueprintFileStore.install(str(target), "new", 1, True, reviewed)
+    assert not isinstance(exc_info.value, FileRevisionMismatchError)
+    assert target.read_bytes() == b"reviewed"
+    assert os.path.samestat(backup.stat(), unsynced)
+
+
+def test_install_rejects_rotated_backup_with_other_bytes(tmp_path: Path, monkeypatch) -> None:
+    """A digest mismatch in the rotated backup is a revision mismatch."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    backup = tmp_path / "bp.yaml.bak.1"
+    rotate = BlueprintFileStore.rotate_backups
+
+    def replace_after_rotation(path, limit):
+        """Swap in different bytes after rotation."""
+        rotate(path, limit)
+        backup.write_bytes(b"intervening")
+
+    monkeypatch.setattr(BlueprintFileStore, "rotate_backups", replace_after_rotation)
     with pytest.raises(FileRevisionMismatchError, match="confirm rotated backup"):
         BlueprintFileStore.install(str(target), "new", 1, True, reviewed)
     assert target.read_bytes() == b"reviewed"
-    assert os.path.samestat(backup.stat(), unsynced)
 
 
 def test_commit_receipt_proves_only_the_worker_install(tmp_path: Path) -> None:
@@ -3122,6 +3142,7 @@ def test_commit_receipt_proves_only_the_worker_install(tmp_path: Path) -> None:
     reviewed = BlueprintFileStore.capture_precondition(str(target))
     token = "a" * 32
     result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    installed_stat = target.stat()
     receipt = tmp_path / ".bp.yaml.rcpt"
     assert receipt.is_file()
     assert BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
@@ -3131,14 +3152,43 @@ def test_commit_receipt_proves_only_the_worker_install(tmp_path: Path) -> None:
     stat_result = target.stat()
     os.utime(target, ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns + 1))
     assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
-    # So is a replacement inode carrying the same bytes.
+    # So is a replacement inode carrying the same bytes at the same time.
     replacement = tmp_path / "replacement"
     replacement.write_bytes(b"new")
+    os.utime(
+        replacement,
+        ns=(installed_stat.st_atime_ns, installed_stat.st_mtime_ns),
+    )
+    assert replacement.stat().st_ino != installed_stat.st_ino
     replacement.replace(target)
+    assert target.stat().st_ino != installed_stat.st_ino
+    assert target.stat().st_mtime_ns == installed_stat.st_mtime_ns
     assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
     assert BlueprintFileStore.discard_commit_receipt(str(target))
     assert not receipt.exists()
     assert not BlueprintFileStore.discard_commit_receipt(str(target))
+
+
+def test_commit_receipt_rejects_replacement_during_read(tmp_path: Path, monkeypatch) -> None:
+    """A replacement landing while the receipt is read must not confirm."""
+    target = tmp_path / "bp.yaml"
+    target.write_bytes(b"reviewed")
+    reviewed = BlueprintFileStore.capture_precondition(str(target))
+    token = "a" * 32
+    result = BlueprintFileStore.install(str(target), "new", 1, True, reviewed, commit_token=token)
+    installed_stat = target.stat()
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"new")
+    os.utime(replacement, ns=(installed_stat.st_atime_ns, installed_stat.st_mtime_ns))
+    real_receipt_path = BlueprintFileStore._commit_receipt_path
+
+    def replace_on_lookup(file_path):
+        """Land the replacement after the first stat, during receipt lookup."""
+        replacement.replace(target)
+        return real_receipt_path(file_path)
+
+    monkeypatch.setattr(BlueprintFileStore, "_commit_receipt_path", staticmethod(replace_on_lookup))
+    assert not BlueprintFileStore.confirm_commit_receipt(str(target), token, result.content_hash)
 
 
 def test_commit_receipt_removed_when_no_commit_lands(tmp_path: Path) -> None:

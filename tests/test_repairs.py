@@ -3298,8 +3298,10 @@ async def test_delete_initial_save_failure_with_missing_file(mock_repair_flow, t
         ("_confirm_delete_ready", 1, ""),
         ("_confirm_delete_ready", 2, ""),
         ("_confirm_delete_ready", 1, ".bak.1"),
+        ("_confirm_delete_ready", 2, ".bak.1"),
         ("confirm_deletion", 1, ""),
         ("refresh", 1, ""),
+        ("refresh", 1, ".bak.1"),
     ],
 )
 async def test_missing_delete_rechecks_after_executor(
@@ -4218,6 +4220,8 @@ async def test_auto_fix_pin_recovery_isolates_failures(coordinator, tmp_path, fa
         (False, "final_edit"),
         (False, "final_rollback"),
         (False, "restart_sync"),
+        (False, "seal_failure"),
+        (True, "seal_failure"),
     ],
 )
 async def test_installed_repair_pin_finalization(
@@ -4258,6 +4262,13 @@ async def test_installed_repair_pin_finalization(
             failure == "seal_edit" and len(accepted) == 3
         ):
             raise OSError("rollback rejected")
+        if (
+            failure == "seal_failure"
+            and len(accepted) == 3
+            and "pin_retirement_evidence" not in payload
+            and bool(payload["metadata"].get(rel, {}).get("pinned")) != fork_switch
+        ):
+            raise OSError("seal rejected")
         await save(payload)
         accepted.append(copy.deepcopy(payload))
         if (
@@ -4507,6 +4518,17 @@ async def test_installed_repair_pin_finalization(
         assert result.get("reason") == "file_changed"
         assert bool(coordinator._persisted_metadata[rel].get("pinned")) == fork_switch
         assert bool(coordinator._durable_payload["metadata"][rel].get("pinned")) == fork_switch
+    elif failure == "seal_failure":
+        if fork_switch:
+            assert result.get("reason") == "finalize_failed"
+            assert "seal rejected" in (result.get("description_placeholders") or {})["error"]
+        else:
+            assert result.get("step_id") == "retry_pin"
+        assert bool(coordinator._persisted_metadata[rel].get("pinned")) == fork_switch
+        assert bool(coordinator.data[path].get("pinned")) == fork_switch
+        assert len(accepted) == 4
+        assert "pin_retirement_evidence" not in accepted[-1]
+        assert bool(accepted[-1]["metadata"][rel].get("pinned")) == fork_switch
     elif failure == "storage":
         assert result.get("reason") == "finalize_failed"
         assert "disk full" in (result.get("description_placeholders") or {})["error"]

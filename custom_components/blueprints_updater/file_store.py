@@ -290,6 +290,31 @@ class BlueprintFileStore:
         return BlueprintFileStore._path_presence(file_path) == "absent"
 
     @staticmethod
+    def _deletion_namespace_state(
+        file_path: str,
+    ) -> Literal["present", "absent", "unknown"]:
+        """Classify the active path plus its backup and claim namespace.
+
+        An already-missing deletion is only complete when no numbered
+        backup or recoverable claim remains either; a new backup appearing
+        after the active path was confirmed absent must preserve the
+        repair for fresh consent instead of being orphaned.
+        """
+        presence = BlueprintFileStore._path_presence(file_path)
+        if presence != "absent":
+            return presence
+        try:
+            if BlueprintFileStore._backup_namespace_remaining(file_path, strict=True):
+                return "present"
+            if BlueprintFileStore.find_backup_claims(file_path):
+                return "present"
+            if BlueprintFileStore._find_orphaned_claims(file_path):
+                return "present"
+        except OSError:
+            return "unknown"
+        return "absent"
+
+    @staticmethod
     def _name_limit(directory: str) -> int:
         """Return the filesystem's component limit in bytes."""
         try:
@@ -1329,6 +1354,107 @@ class BlueprintFileStore:
             return False
 
     @staticmethod
+    def confirm_file_commit_identity(
+        file_path: str, expected_hash: str
+    ) -> tuple[int, int, int, int, int] | None:
+        """Confirm a file commit and return its stable identity, or None."""
+        try:
+            before_stat = os.lstat(file_path)
+            if not stat.S_ISREG(before_stat.st_mode):
+                return None
+            before = BlueprintFileStore._file_identity(before_stat)
+            if (
+                BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
+                != expected_hash
+            ):
+                return None
+            after = BlueprintFileStore._file_identity(os.lstat(file_path))
+        except OSError:
+            return None
+        return before if after == before else None
+
+    @staticmethod
+    def confirm_recovered_identity(
+        file_path: str, expected_hash: str, token: str | None
+    ) -> tuple[tuple[int, int, int, int, int] | None, bool]:
+        """Confirm a recovered commit in one pass, optionally via its receipt.
+
+        Returns the stable file identity (or None) and whether the worker
+        receipt proved that this attempt committed the file. Hash, receipt,
+        and final identity are checked in one synchronous pass so a
+        replacement between checks cannot mix one writer's bytes with
+        another's receipt or identity.
+        """
+        try:
+            before_stat = os.lstat(file_path)
+            if not stat.S_ISREG(before_stat.st_mode):
+                return None, False
+            before = BlueprintFileStore._file_identity(before_stat)
+            if (
+                BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
+                != expected_hash
+            ):
+                return None, False
+            if BlueprintFileStore._file_identity(os.lstat(file_path)) != before:
+                return None, False
+        except OSError:
+            return None, False
+        receipt_confirmed = token is not None and BlueprintFileStore.confirm_commit_receipt(
+            file_path, token, expected_hash
+        )
+        try:
+            if BlueprintFileStore._file_identity(os.lstat(file_path)) != before:
+                return before, False
+        except OSError:
+            return before, False
+        return before, receipt_confirmed
+
+    @staticmethod
+    def _confirm_backup_commit(file_path: str, expected_hash: str) -> None:
+        """Confirm a rotated backup, preserving storage errors.
+
+        Raises:
+            FileRevisionMismatchError: The backup is missing, non-regular,
+                carries different bytes, or changed identity.
+            OSError: The backup bytes match but cannot be read or synced.
+        """
+        try:
+            before_stat = os.lstat(file_path)
+        except FileNotFoundError as err:
+            raise FileRevisionMismatchError("Could not confirm rotated backup") from err
+        if not stat.S_ISREG(before_stat.st_mode):
+            raise FileRevisionMismatchError("Could not confirm rotated backup")
+        before = BlueprintFileStore._file_identity(before_stat)
+        observed = BlueprintFileStore._hash_regular_file(file_path, sync_if_hash=expected_hash)
+        if observed != expected_hash:
+            if observed is not None:
+                raise FileRevisionMismatchError("Could not confirm rotated backup")
+            # Hashing returned None for a file that was regular moments ago:
+            # a disappearance or identity change is a mismatch, while an
+            # unreadable regular file is a storage error. Probe the open to
+            # surface that error instead of misreporting a revision change.
+            try:
+                current_stat = os.lstat(file_path)
+            except FileNotFoundError as err:
+                raise FileRevisionMismatchError("Could not confirm rotated backup") from err
+            if not stat.S_ISREG(current_stat.st_mode) or (
+                BlueprintFileStore._file_identity(current_stat) != before
+            ):
+                raise FileRevisionMismatchError("Could not confirm rotated backup")
+            descriptor = os.open(
+                file_path,
+                os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0),
+            )
+            os.close(descriptor)
+            raise FileRevisionMismatchError("Could not confirm rotated backup")
+        try:
+            after = BlueprintFileStore._file_identity(os.lstat(file_path))
+        except FileNotFoundError as err:
+            raise FileRevisionMismatchError("Could not confirm rotated backup") from err
+        if after != before:
+            raise FileRevisionMismatchError("Could not confirm rotated backup")
+
+    @staticmethod
     def _commit_receipt_path(file_path: str) -> str:
         """Return the durable worker-commit receipt path for one blueprint."""
         directory = os.path.dirname(file_path) or "."
@@ -1401,6 +1527,14 @@ class BlueprintFileStore:
                 payload = receipt.read(8192)
                 if receipt.read(1):
                     return False
+        except OSError:
+            return False
+        try:
+            # A replacement during the receipt read must not inherit the
+            # identity captured before it.
+            current = os.lstat(file_path)
+            if not stat.S_ISREG(current.st_mode):
+                return False
         except OSError:
             return False
         try:
@@ -2186,11 +2320,14 @@ class BlueprintFileStore:
             ):
                 # Rotation may have observed an intervening revision
                 # even if the active path now matches the review again.
+                # A sync failure rejects the install as a storage error;
+                # only a digest or identity mismatch is a revision change.
                 backup_digest = precondition.content_hash
-                if not backup_digest or not BlueprintFileStore.confirm_file_commit(
-                    BlueprintFileStore.backup_path(file_path, 1), backup_digest
-                ):
+                if not backup_digest:
                     raise FileRevisionMismatchError("Could not confirm rotated backup")
+                BlueprintFileStore._confirm_backup_commit(
+                    BlueprintFileStore.backup_path(file_path, 1), backup_digest
+                )
             if precondition is not None and precondition.must_exist:
                 if restoring and create_backup and max_backups > 0:
                     # Pair the prior bytes with the temporary replacement by token.
