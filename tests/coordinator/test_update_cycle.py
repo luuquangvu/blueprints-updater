@@ -6342,6 +6342,84 @@ async def test_scan_retries_checkpoint_when_scan_conflicts(coordinator, tmp_path
         assert ctx.rel not in coordinator._pending_recovered_announcements
 
 
+async def test_scan_retries_failed_announcement_retirement(coordinator, tmp_path):
+    """A failed retirement write is retried even with no live record left."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    real_save = coordinator._store.async_save
+    retirement_attempts: list[dict] = []
+    failed = {"done": False}
+
+    async def save(payload):
+        """Fail only the first retirement save after dispatch."""
+        pending = payload.get("pending_recovered_announcements") or {}
+        if ctx.rel not in pending and coordinator._fire_update_event.called:
+            retirement_attempts.append(copy.deepcopy(payload))
+            if not failed["done"]:
+                failed["done"] = True
+                raise OSError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+    assert ctx.rel not in coordinator._pending_recovered_announcements
+    durable = coordinator._durable_payload
+    assert durable is not None
+    assert ctx.rel in (durable.get("pending_recovered_announcements") or {})
+    assert len(retirement_attempts) == 1
+
+    # Storage recovered: the next scan confirms the removal without
+    # firing the event or dispatching the notification again.
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+    assert len(retirement_attempts) == 2
+    durable = coordinator._durable_payload
+    assert durable is not None
+    assert ctx.rel not in (durable.get("pending_recovered_announcements") or {})
+
+    # Removal confirmed: no further retirement write.
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    assert len(retirement_attempts) == 2
+
+
+async def test_scan_skips_checkpoint_after_shutdown_under_lock(coordinator, tmp_path):
+    """Shutdown landing before the checkpoint lock blocks the write."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    post_fire_saves: list[dict] = []
+    real_save = coordinator._store.async_save
+
+    async def save(payload):
+        """Record every save attempted after the event fired."""
+        if coordinator._fire_update_event.called:
+            post_fire_saves.append(copy.deepcopy(payload))
+        await real_save(payload)
+
+    async def notify_and_shutdown(_names):
+        """Complete unload between dispatch and the checkpoint lock."""
+        coordinator._shutdown_requested = True
+        coordinator.setup_complete = False
+        return True
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    coordinator._async_notify_auto_updates = AsyncMock(side_effect=notify_and_shutdown)
+
+    await coordinator._async_update_data()
+
+    coordinator._fire_update_event.assert_called_once()
+    assert ctx.rel not in coordinator._pending_recovered_announcements
+    assert post_fire_saves == []
+    durable = coordinator._durable_payload
+    assert durable is not None
+    assert ctx.rel in (durable.get("pending_recovered_announcements") or {})
+
+
 async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):
     """Observed worker success must not attribute a replacement to the worker."""
     ctx = await _receipt_recovery_setup(coordinator, tmp_path)

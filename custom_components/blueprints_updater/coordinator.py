@@ -3083,12 +3083,26 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 continue
             pending_flag_unconfirmed = True
             break
-        if pending_announcements_retired or pending_flag_changed or pending_flag_unconfirmed:
+        # A retirement write that failed after the live record was popped
+        # leaves the key durable; retry it on the next scan even though
+        # no live record remains to compare.
+        retirement_unconfirmed = isinstance(confirmed_announcements, dict) and bool(
+            set(confirmed_announcements) - set(self._pending_recovered_announcements)
+        )
+        if (
+            pending_announcements_retired
+            or pending_flag_changed
+            or pending_flag_unconfirmed
+            or retirement_unconfirmed
+        ):
             try:
                 async with self._save_lock:
-                    await self._async_save_metadata_locked(
-                        force=True, skip_filter=True, raise_errors=True
-                    )
+                    # Shutdown may have completed while this scan waited
+                    # for the lock; a replaced coordinator must not write.
+                    if not getattr(self, "_shutdown_requested", False) and self.setup_complete:
+                        await self._async_save_metadata_locked(
+                            force=True, skip_filter=True, raise_errors=True
+                        )
             except HomeAssistantError:
                 _LOGGER.warning("Could not retire recovered announcements", exc_info=True)
         # Queue work from the reconciled rows (not the raw scan dict, whose
