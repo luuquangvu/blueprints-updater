@@ -240,7 +240,9 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-_EXTERNAL_YAML_INPUT: Final = re.compile(r"!(?:include|env_var|secret)|%TAG|!<")
+_EXTERNAL_YAML_INPUT: Final = re.compile(r"!(?:include|env_var|secret|<|[a-z_]*%)|%TAG")
+_SHA256_HEX: Final = re.compile(r"[0-9a-f]{64}")
+_TRAILING_ACTION_INDEX: Final = re.compile(r"\[\d+\]$")
 _ACTION_SEQUENCE_PATH: Final = re.compile(
     r"(?:action|actions|sequence)"
     r"(?:(?:\[\d+\])?\.(?:then|else|default|repeat\.sequence|"
@@ -283,6 +285,47 @@ class BlueprintMetadata(ParsedBlueprintData):
     backups_count: int
 
 
+class _CachedBlueprint(TypedDict):
+    """Parsed fields bound to a verified file revision by a checksum."""
+
+    name: str
+    domain: str
+    source_url: str
+    local_hash: str
+    checksum: str
+
+
+def _valid_cache_entry(row: object) -> TypeGuard[_CachedBlueprint]:
+    """Reject malformed storage rows before using them in the scanner."""
+    return (
+        isinstance(row, dict)
+        and isinstance(row.get("name"), str)
+        and bool(row["name"].strip())
+        and isinstance(row.get("domain"), str)
+        and row["domain"] in ALLOWED_RELOAD_DOMAINS
+        and isinstance(row.get("source_url"), str)
+        and isinstance(row.get("local_hash"), str)
+        and _SHA256_HEX.fullmatch(row["local_hash"]) is not None
+        and isinstance(row.get("checksum"), str)
+    )
+
+
+def _scan_checksum(relative_path: str, data: ParsedBlueprintData) -> str:
+    """Bind cached fields to the path and freshly computed raw SHA-256."""
+    return hashlib.sha256(
+        orjson.dumps(
+            (
+                relative_path,
+                data["local_file_hash"],
+                data["name"],
+                data["domain"],
+                data["source_url"],
+                data["local_hash"],
+            )
+        )
+    ).hexdigest()
+
+
 @dataclass(frozen=True)
 class GitDiffResult:
     """Structure for git diff generation results."""
@@ -298,7 +341,7 @@ class _ScannedBlueprints(dict[str, BlueprintMetadata]):
         """Start an empty scan."""
         super().__init__()
         self.conflicts: set[str] = set()
-        self.semantic_hashes: dict[str, str] = {}
+        self.scan_cache: dict[str, _CachedBlueprint] = {}
 
 
 @dataclass(frozen=True)
@@ -311,8 +354,8 @@ class BlueprintScanContext:
     selected_set: set[str]
     max_backups: int
     conflicts: set[str] = field(default_factory=set)
-    previous_hashes: Mapping[str, str] = field(default_factory=dict)
-    semantic_hashes: dict[str, str] = field(default_factory=dict)
+    previous_cache: Mapping[str, _CachedBlueprint] = field(default_factory=dict)
+    scan_cache: dict[str, _CachedBlueprint] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1365,8 +1408,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DATA, atomic_writes=True)
         self._persisted_metadata: dict[str, dict[str, object]] = {}
         self._scan_cache_version: str | None = None
-        self._scan_hashes: dict[str, str] = {}
-        self._saved_scan_hashes: dict[str, str] = {}
+        self._scan_cache: dict[str, _CachedBlueprint] = {}
+        self._saved_scan_cache: dict[str, _CachedBlueprint] = {}
         # Detached load copy; never compare against the live mutated dict.
         self._load_baseline_metadata: dict[str, dict[str, object]] | None = None
         self._persisted_hash_algorithm_version: int | None = CURRENT_HASH_ALGORITHM_VERSION
@@ -1671,21 +1714,19 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             hash_version_matches = (
                 self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
             )
-            cached = storage_data.get("scan_hashes")
+            cached = storage_data.get("scan_cache")
             if (
                 hash_version_matches
                 and self._scan_cache_version
                 and storage_data.get("scan_cache_version") == self._scan_cache_version
                 and isinstance(cached, dict)
             ):
-                self._scan_hashes = {
+                self._scan_cache = {
                     key: value
                     for key, value in cached.items()
-                    if isinstance(key, str)
-                    and isinstance(value, str)
-                    and re.fullmatch(r"[0-9a-f]{64}", value)
+                    if isinstance(key, str) and _valid_cache_entry(value)
                 }
-                self._saved_scan_hashes = self._scan_hashes
+                self._saved_scan_cache = self._scan_cache
 
             deletions = storage_data.get("pending_deletions")
             if isinstance(deletions, list):
@@ -2214,7 +2255,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             validated[storage_field] = val
         return validated
 
-    async def _async_prune_stale_metadata(self, scanned_paths: set[str]) -> None:
+    async def _async_prune_stale_metadata(
+        self, scanned_paths: set[str], *, verified_relative_paths: set[str] | None = None
+    ) -> None:
         """Remove metadata for blueprints that no longer exist on disk.
 
         This method synchronizes in-memory metadata with the latest scan
@@ -2225,15 +2268,15 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         performed in the executor.
 
         Args:
-            scanned_paths: Set of absolute paths found on disk during
-                the latest scan.
+            scanned_paths: Absolute paths still needing resolution.
+            verified_relative_paths: Paths already resolved by the scan executor.
 
         """
         old_count = len(self._persisted_metadata)
         pruned_recovery = False
         blueprints_root = self.hass.config.path(BLUEPRINTS_DATA_DIR)
 
-        scanned_relative_paths: set[str] = set()
+        scanned_relative_paths = verified_relative_paths or set()
         for path in scanned_paths:
             try:
                 if rel := get_blueprint_relative_path(self.hass, path):
@@ -2359,10 +2402,13 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             A results dictionary indexed by path.
 
         """
-        scanned_paths = set(blueprints)
         if isinstance(blueprints, _ScannedBlueprints):
-            scanned_paths.update(blueprints.conflicts)
-        await self._async_prune_stale_metadata(scanned_paths)
+            await self._async_prune_stale_metadata(
+                blueprints.conflicts,
+                verified_relative_paths={row["relative_path"] for row in blueprints.values()},
+            )
+        else:
+            await self._async_prune_stale_metadata(set(blueprints))
         if getattr(self, "_shutdown_requested", False):
             return {}
         hash_version_matches = (
@@ -2526,13 +2572,18 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         try:
             max_backups = get_max_backups(self.config_entry)
+            scan_started = time.monotonic()
             blueprints = await self.hass.async_add_executor_job(
                 self.scan_blueprints,
                 self.hass,
                 filter_mode,
                 selected,
                 max_backups,
-                self._scan_hashes,
+                self._scan_cache,
+            )
+            _LOGGER.debug(
+                "Local scan including executor wait: %.1f ms",
+                (time.monotonic() - scan_started) * 1000,
             )
         except Exception as err:
             _LOGGER.exception("Blueprint scan failed: %s", err)
@@ -2549,10 +2600,22 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         # dropped entirely) and are not handed to background refresh.
         def _changed_since_snapshot(candidate_path: str) -> bool:
             """Return whether one path changed or is in flight since the snapshot."""
+            if candidate_path in conflicts:
+                return True
+            # No path can match an empty mutation history. Recheck live state
+            # at every checkpoint, including after recovery awaits.
+            if not (
+                inflight_snapshot
+                or self._inflight_counts
+                or mutation_epochs_snapshot
+                or self._scan_mutation_epochs
+                or revisions_snapshot
+                or self._file_revisions
+            ):
+                return False
             real_candidate = os.path.realpath(candidate_path)
             return (
-                candidate_path in conflicts
-                or real_candidate in inflight_snapshot
+                real_candidate in inflight_snapshot
                 or real_candidate in self._inflight_counts
                 or self._scan_mutation_epochs.get(real_candidate)
                 != mutation_epochs_snapshot.get(real_candidate)
@@ -2972,7 +3035,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self.data = results
         if isinstance(blueprints, _ScannedBlueprints) and self._scan_cache_version:
             # Replace rather than mutate: concurrent scans and saves own their snapshots.
-            self._scan_hashes = blueprints.semantic_hashes
+            self._scan_cache = blueprints.scan_cache
         self._first_update_done = True
         self._mark_pending_reload_state()
         pending_flag_changed = False
@@ -3989,10 +4052,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             },
             STORAGE_KEY_HASH_ALGORITHM_VERSION: CURRENT_HASH_ALGORITHM_VERSION,
         }
-        scan_hashes = self._scan_hashes
-        if scan_hashes:
+        scan_cache = self._scan_cache
+        if scan_cache:
             save_payload["scan_cache_version"] = self._scan_cache_version
-            save_payload["scan_hashes"] = scan_hashes
+            save_payload["scan_cache"] = scan_cache
         if self._pending_deletions:
             save_payload["pending_deletions"] = sorted(self._pending_deletions)
         if self._pending_auto_fix_pins:
@@ -4061,7 +4124,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 self._durable_payload is None
                 and self._load_baseline_metadata is not None
                 and final_metadata == self._load_baseline_metadata
-                and scan_hashes == self._saved_scan_hashes
+                and scan_cache == self._saved_scan_cache
                 and not self._pending_reloads
                 and not self._pending_deletions
                 and not self._staged_sources
@@ -4110,7 +4173,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             for rel in candidate_overrides:
                 self._staged_sources[rel] = staged_sources[rel]
         self._durable_payload = copy.deepcopy(save_payload)
-        self._saved_scan_hashes = scan_hashes
+        self._saved_scan_cache = scan_cache
         self._unconfirmed_withdrawals.clear()
         self._load_baseline_metadata = copy.deepcopy(final_metadata)
         # The guard adopts its stamp only after checking the publishing write.
@@ -4955,14 +5018,11 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 try:
                     await _await_owned_task(save_task)
                 except BaseException as err:
-                    # Settle first: confirmed retires, otherwise the live
-                    # records stay untouched and retryable.
-                    confirmed = (
+                    if _ := (
                         save_task.done()
                         and not save_task.cancelled()
                         and save_task.exception() is None
-                    )
-                    if confirmed:
+                    ):
                         for domain, pending in candidates.items():
                             if self._pending_reloads.get(domain) is pending:
                                 self._pending_reloads.pop(domain, None)
@@ -5853,7 +5913,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
 
         if isinstance(value, Mapping):
             initializer = path.endswith(".variables") and _ACTION_SEQUENCE_PATH.fullmatch(
-                re.sub(r"\[\d+\]$", "", path.removesuffix(".variables"))
+                _TRAILING_ACTION_INDEX.sub("", path.removesuffix(".variables"))
             )
             segments = [part.partition("[")[0] for part in path.split(".")]
             action_context = segments[0] in (
@@ -6087,8 +6147,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         content so an edited or multi-file Gist cannot assign the wrong name
         to the downloaded blueprint.
         """
-        filename = cls._gist_filename_from_url(fetched_url, files)
-        if filename:
+        if filename := cls._gist_filename_from_url(fetched_url, files):
             return filename
 
         normalized_content = normalize_content(fetched_content)
@@ -6182,7 +6241,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             parsed_url = urlparse(url)
             hostname = _normalize_hostname(parsed_url.hostname)
             gist_path_parts = [part for part in parsed_url.path.split("/") if part]
-            is_bare_gist = hostname == SourceDomain.GIST and len(gist_path_parts) in (1, 2)
+            is_bare_gist = hostname == SourceDomain.GIST and len(gist_path_parts) in {1, 2}
             if is_bare_gist:
                 gist_metadata_url = f"https://api.github.com/gists/{gist_path_parts[-1]}"
                 try:
@@ -7344,9 +7403,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             else None
         )
         current_source = parsed.get("source_url") if parsed else None
-        discard_confirmed = bool(
-            isinstance(current_source, str)
-            and not registry.are_same_source(current_source, expected_source_url)
+        discard_confirmed = isinstance(current_source, str) and not registry.are_same_source(
+            current_source, expected_source_url
         )
         async with self._save_lock:
             if discard_confirmed:
@@ -11015,6 +11073,24 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         refresh logic.
 
         """
+        if scan is not None and relative_path and file_hash:
+            cached = scan.previous_cache.get(relative_path)
+            if cached is not None and cached["domain"] == relative_path.partition("/")[0]:
+                restored: ParsedBlueprintData = {
+                    "name": cached["name"],
+                    "domain": cached["domain"],
+                    "source_url": cached["source_url"],
+                    "local_hash": cached["local_hash"],
+                    "local_file_hash": file_hash,
+                }
+                if (
+                    _scan_checksum(relative_path, restored) == cached["checksum"]
+                    and BlueprintUpdateCoordinator._scan_source_url(path, cached["source_url"])
+                    == cached["source_url"]
+                ):
+                    scan.scan_cache[relative_path] = cached
+                    return restored
+
         bp_info = get_blueprint_block(path, content)
         if bp_info is None:
             return None
@@ -11037,30 +11113,33 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if len(parts) >= 2 and parts[0] in ALLOWED_RELOAD_DOMAINS:
                 domain = parts[0]
 
-        # Only memoize the expensive canonicalization. External YAML inputs
-        # can change independently of the verified file bytes.
-        cache_key = None
-        if scan is not None and file_hash and not _EXTERNAL_YAML_INPUT.search(content):
-            cache_key = hashlib.sha256(
-                orjson.dumps((relative_path, file_hash, clean_source_url, domain))
-            ).hexdigest()
-        local_hash = scan.previous_hashes.get(cache_key) if scan and cache_key else None
-        if local_hash is None:
-            local_hash = hash_content(content, clean_source_url, expected_domain=domain)
-        if scan and cache_key:
-            scan.semantic_hashes[cache_key] = local_hash
-
-        return {
+        parsed: ParsedBlueprintData = {
             "name": name,
             "domain": domain,
             "source_url": clean_source_url,
-            "local_hash": local_hash,
+            "local_hash": hash_content(content, clean_source_url, expected_domain=domain),
             "local_file_hash": (
                 file_hash
                 if file_hash is not None
                 else hashlib.sha256(content.encode("utf-8")).hexdigest()
             ),
         }
+        # External inputs can change without changing the file digest. Only
+        # cache self-contained revisions, so hits need no further YAML scan.
+        if (
+            scan is not None
+            and relative_path
+            and file_hash
+            and not _EXTERNAL_YAML_INPUT.search(content)
+        ):
+            scan.scan_cache[relative_path] = {
+                "name": name,
+                "domain": domain,
+                "source_url": clean_source_url,
+                "local_hash": parsed["local_hash"],
+                "checksum": _scan_checksum(relative_path, parsed),
+            }
+        return parsed
 
     @staticmethod
     def _read_blueprint_file(full_path: str) -> tuple[str, str]:
@@ -11145,9 +11224,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         filter_mode: FilterMode,
         selected_blueprints: list[str],
         max_backups: int = DEFAULT_MAX_BACKUPS,
-        previous_hashes: Mapping[str, str] | None = None,
+        previous_cache: Mapping[str, _CachedBlueprint] | None = None,
     ) -> dict[str, BlueprintMetadata]:
         """Scan the blueprints directory for YAML files with source_url."""
+        started = time.monotonic()
         blueprint_path: str = hass.config.path(BLUEPRINTS_DATA_DIR)
         found_blueprints = _ScannedBlueprints()
 
@@ -11166,8 +11246,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             selected_set=selected_set,
             max_backups=max_backups,
             conflicts=found_blueprints.conflicts,
-            previous_hashes=previous_hashes or {},
-            semantic_hashes=found_blueprints.semantic_hashes,
+            previous_cache=previous_cache or {},
+            scan_cache=found_blueprints.scan_cache,
         )
 
         for domain in ALLOWED_RELOAD_DOMAINS:
@@ -11187,6 +11267,18 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                     ):
                         found_blueprints[full_path] = metadata
 
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            hits = sum(
+                row is context.previous_cache.get(rel) for rel, row in context.scan_cache.items()
+            )
+            _LOGGER.debug(
+                "Local scan worker: %.1f ms, %d tracked, cache hits=%d, misses=%d, bypassed=%d",
+                (time.monotonic() - started) * 1000,
+                len(found_blueprints),
+                hits,
+                len(context.scan_cache) - hits,
+                len(found_blueprints) - len(context.scan_cache),
+            )
         return found_blueprints
 
     @staticmethod

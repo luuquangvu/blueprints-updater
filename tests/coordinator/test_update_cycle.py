@@ -21,6 +21,7 @@ from homeassistant.helpers.entity_component import EntityComponent
 
 from custom_components.blueprints_updater.blueprint_validation import (
     ensure_source_url,
+    get_blueprint_block,
     hash_content,
 )
 from custom_components.blueprints_updater.const import (
@@ -127,7 +128,7 @@ async def test_scan_blueprints(coordinator, tmp_path):
     assert blueprints[path_temp]["name"] == "Temp"
 
 
-async def test_restart_reuses_only_unchanged_semantic_hashes(coordinator, tmp_path):
+async def test_restart_reuses_only_unchanged_blueprint_metadata(coordinator, tmp_path):
     """Detect offline edits even when size and mtime match the cached revision."""
     hass = coordinator.hass
     hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
@@ -140,7 +141,8 @@ async def test_restart_reuses_only_unchanged_semantic_hashes(coordinator, tmp_pa
     )
     edited = root / "edited.yaml"
     edited.write_text(content, encoding="utf-8")
-    (root / "unchanged.yaml").write_text(content, encoding="utf-8")
+    unchanged = root / "unchanged.yaml"
+    unchanged.write_text(content, encoding="utf-8")
     module = "custom_components.blueprints_updater.coordinator"
     coordinator._store = MagicMock(
         async_load=AsyncMock(return_value=None), async_save=AsyncMock(), last_write_succeeded=True
@@ -154,15 +156,24 @@ async def test_restart_reuses_only_unchanged_semantic_hashes(coordinator, tmp_pa
         await coordinator._async_save_metadata()
         stored = coordinator._store.async_save.call_args.args[0]
         stat = edited.stat()
-        edited.write_text(content.replace("single", "queued"), encoding="utf-8")
+        edited.write_text(
+            content.replace("single", "queued").replace("Test", "Edit"), encoding="utf-8"
+        )
         os.utime(edited, ns=(stat.st_atime_ns, stat.st_mtime_ns))
 
         restarted = BlueprintUpdateCoordinator(hass, coordinator.config_entry, timedelta(hours=24))
         restarted._store = MagicMock(async_load=AsyncMock(return_value=stored))
         await restarted.async_setup()
-        with patch(f"{module}.hash_content", wraps=hash_content) as compute:
+        with (
+            patch(f"{module}.hash_content", wraps=hash_content) as compute,
+            patch(f"{module}.get_blueprint_block", wraps=get_blueprint_block) as parse,
+        ):
             after = await restarted._async_update_data()
+        parse.assert_called_once_with(str(edited), edited.read_text(encoding="utf-8"))
         assert compute.call_count == 1
+        assert after[str(edited)]["name"] == "Edit"
+        for key in ("name", "source_url", "domain", "local_hash", "local_file_hash"):
+            assert after[str(unchanged)][key] == before[str(unchanged)][key]
         assert after[str(edited)]["local_hash"] != before[str(edited)]["local_hash"]
         assert len(after) == 2
 
@@ -173,6 +184,44 @@ async def test_restart_reuses_only_unchanged_semantic_hashes(coordinator, tmp_pa
         with patch(f"{module}.hash_content", wraps=hash_content) as compute:
             await upgraded._async_update_data()
         assert compute.call_count == 2
+
+
+async def test_scan_cache_rejects_corrupt_metadata_and_external_inputs(coordinator, tmp_path):
+    """A damaged cache cannot redirect a source or hide changes to external inputs."""
+    hass = coordinator.hass
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    root = tmp_path / "blueprints" / "automation"
+    root.mkdir(parents=True)
+    content = (
+        "blueprint:\n  name: Test\n  domain: automation\n"
+        "  source_url: https://example.com/test.yaml\ntriggers: []\nactions: []\n"
+    )
+    for filename in ("damaged.yaml", "invalid.yaml", "external.yaml"):
+        suffix = "# !include extra.yaml\n" if filename == "external.yaml" else ""
+        (root / filename).write_text(content + suffix, encoding="utf-8")
+    module = "custom_components.blueprints_updater.coordinator"
+    coordinator._store = MagicMock(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock(), last_write_succeeded=True
+    )
+    with (
+        patch(f"{module}.get_integration_version", return_value="1.0"),
+        patch.object(BlueprintUpdateCoordinator, "_start_background_refresh"),
+    ):
+        await coordinator.async_setup()
+        await coordinator._async_update_data()
+        await coordinator._async_save_metadata()
+        stored = copy.deepcopy(coordinator._store.async_save.call_args.args[0])
+        cache = stored["scan_cache"]
+        assert "automation/external.yaml" not in cache
+        cache["automation/damaged.yaml"]["source_url"] = "https://example.org/other.yaml"
+        cache["automation/invalid.yaml"]["name"] = None
+        restarted = BlueprintUpdateCoordinator(hass, coordinator.config_entry, timedelta(hours=24))
+        restarted._store = MagicMock(async_load=AsyncMock(return_value=stored))
+        await restarted.async_setup()
+        after = await restarted._async_update_data()
+        assert len(after) == 3
+        assert all(row["source_url"] == "https://example.com/test.yaml" for row in after.values())
+        assert all(row["name"] == "Test" for row in after.values())
 
 
 def test_scan_blueprints_skips_non_utf8_file(hass, tmp_path):
