@@ -2779,9 +2779,12 @@ def _verified_folded_offsets(text: str, expected: Mapping[int, str]) -> set[int]
     return verified
 
 
+_RE_YAML_LINE_BREAK: Final[re.Pattern[str]] = re.compile(r"\r\n|[\r\n\x85\u2028\u2029]")
+
+
 def _block_scalar_body_start(raw: str) -> int | None:
     """Return the offset after the first YAML line break."""
-    terminator = re.search(r"\r\n|[\r\n\x85\u2028\u2029]", raw)
+    terminator = _RE_YAML_LINE_BREAK.search(raw)
     return terminator.end() if terminator else None
 
 
@@ -3110,6 +3113,9 @@ _RE_YAML_PATH_SEGMENT: Final[re.Pattern[str]] = re.compile(r"([^.\[\]]+)|\[(\d+)
 """Pattern matching dot-and-bracket YAML path components."""
 
 _RE_IDENTIFIER_TOKEN: Final[re.Pattern[str]] = re.compile(r"[a-zA-Z0-9_.-]+")
+_RE_UNAVAILABLE_NAME: Final[re.Pattern[str]] = re.compile(
+    r"'([A-Za-z_][A-Za-z0-9_]*)(\(\))?' is not available"
+)
 """Pattern extracting isolated alphanumeric tokens from validation error messages."""
 
 
@@ -4715,7 +4721,7 @@ class _TemplateScopeWalker:
                 callee_id: int = macro_id,
             ) -> bool:
                 """Return whether every applicable call definitely binds the flagged name."""
-                match = re.search(r"'([A-Za-z_][A-Za-z0-9_]*)(\(\))?' is not available", error)
+                match = _RE_UNAVAILABLE_NAME.search(error)
                 name = match.group(1) if match else None
                 if name is None or not applicable:
                     return False
