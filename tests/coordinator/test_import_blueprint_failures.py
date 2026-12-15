@@ -511,7 +511,7 @@ async def test_async_fetch_import_data_uses_guarded_gist_response_metadata(
             author,
             name,
             fetched_response,
-        ) = await coordinator.async_fetch_import_data(url)
+        ) = await coordinator._async_fetch_import_data(url)
 
     assert content == IMPORTED_BLUEPRINT
     assert author == expected_author
@@ -614,7 +614,7 @@ async def test_async_fetch_import_data_matches_gist_filename_to_content(
             return_value=IMPORTED_BLUEPRINT,
         ),
     ):
-        _, _, _, name, _ = await coordinator.async_fetch_import_data(
+        _, _, _, name, _ = await coordinator._async_fetch_import_data(
             "https://gist.github.com/example-user/gist123"
         )
 
@@ -662,7 +662,7 @@ async def test_async_fetch_import_data_ignores_metadata_from_different_gist_revi
             return_value=IMPORTED_BLUEPRINT,
         ),
     ):
-        _, _, _, name, _ = await coordinator.async_fetch_import_data(
+        _, _, _, name, _ = await coordinator._async_fetch_import_data(
             "https://gist.github.com/example-user/gist123"
         )
 

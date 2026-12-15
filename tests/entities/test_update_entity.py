@@ -555,7 +555,7 @@ async def test_entity_release_notes_usage_error_handled(coordinator):
         patch.object(utils_module, "automations_with_blueprint", side_effect=HomeAssistantError),
         patch("custom_components.blueprints_updater.utils._LOGGER") as mock_logger,
     ):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
         assert notes is not None
         assert "affect" not in notes
         mock_logger.warning.assert_called_once()
@@ -580,7 +580,7 @@ async def test_entity_release_notes_usage_error_unhandled(coordinator):
         patch.object(utils_module, "automations_with_blueprint", side_effect=TypeError),
         pytest.raises(TypeError),
     ):
-        await entity.async_generate_release_notes()
+        await entity.async_release_notes()
 
 
 @pytest.mark.asyncio
@@ -758,7 +758,7 @@ async def test_entity_release_notes_git_diff(coordinator):
         diff_text="-condition: []", is_semantic_sync=False
     )
     with patch("builtins.open", mock_open(read_data=local_content)):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     assert notes is not None
     assert "```diff" in notes
@@ -787,7 +787,7 @@ async def test_entity_release_notes_git_diff_missing_remote(coordinator):
         diff_text="-  name: Old\n+  name: New", is_semantic_sync=False
     )
     with patch("builtins.open", mock_open(read_data="local")):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     coordinator.async_get_git_diff.assert_called_once_with("/config/blueprints/test.yaml")
     assert notes is not None
@@ -820,7 +820,7 @@ async def test_entity_release_notes_git_diff_source_url_normalization(coordinato
         diff_text="", is_semantic_sync=False
     )
     with patch("builtins.open", mock_open(read_data=local_content)):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     assert notes is not None
     assert "<summary>git_diff_title</summary>" not in notes
@@ -849,7 +849,7 @@ async def test_entity_release_notes_git_diff_cached(coordinator):
     entity.hass = coordinator.hass
 
     with patch("builtins.open", mock_open(read_data="local")):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     assert notes is not None
     assert f"```diff\n{cached_diff}\n```" in notes
@@ -887,7 +887,7 @@ async def test_async_install_bypass_protection(coordinator):
         ),
         patch("builtins.open", mock_open(read_data="local")),
     ):
-        await entity.async_generate_release_notes()
+        await entity.async_release_notes()
 
     assert info.get("remote_content") is None
     with pytest.raises(HomeAssistantError):
@@ -918,7 +918,7 @@ async def test_async_install_unsafe_url_protection(coordinator):
         patch.object(coordinator, "_is_safe_url", AsyncMock(return_value=False)),
         patch("builtins.open", mock_open(read_data="local")),
     ):
-        await entity.async_generate_release_notes()
+        await entity.async_release_notes()
 
     assert info.get("remote_content") is None
     assert f"unsafe_url{ERROR_SEPARATOR}" in str(info.get("last_error") or "")
@@ -949,7 +949,7 @@ async def test_entity_release_notes_git_diff_with_backticks(coordinator):
     entity.hass = coordinator.hass
 
     with patch("builtins.open", mock_open(read_data="local")):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     assert notes is not None
     assert "````diff\nsome diff\n```\nbackticks here\n```\n````" in notes
@@ -978,7 +978,7 @@ async def test_entity_release_notes_semantic_sync_notice(coordinator):
     )
 
     with patch("builtins.open", mock_open(read_data="local")):
-        notes = await entity.async_generate_release_notes()
+        notes = await entity.async_release_notes()
 
     coordinator.async_translate.assert_any_call("semantic_sync_notice")
     assert notes is not None

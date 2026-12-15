@@ -16,6 +16,8 @@ from custom_components.blueprints_updater.coordinator import (
     BlueprintUpdateCoordinator,
 )
 
+from .utils import merge_previous_rows
+
 
 @pytest.fixture
 def mock_makedirs() -> Generator[MagicMock]:
@@ -169,10 +171,10 @@ async def test_handle_source_url_change_invalidates_on_different_source(
     assert path not in coordinator._persisted_metadata
 
 
-def test_merge_previous_data_startup_matching_and_mismatching(
+def test_merge_previous_rows_startup_matching_and_mismatching(
     coordinator: BlueprintUpdateCoordinator,
 ) -> None:
-    """Test that startup _merge_previous_data preserves ETags on match and flags on mismatch."""
+    """Test that startup row merging preserves ETags on match and flags on mismatch."""
     coordinator.data = {}
     coordinator._persisted_metadata = {
         "automation/match.yaml": {
@@ -216,7 +218,7 @@ def test_merge_previous_data_startup_matching_and_mismatching(
         },
     }
 
-    coordinator._merge_previous_data(results)
+    merge_previous_rows(coordinator, results)
 
     match_info = results["automation/match.yaml"]
     assert match_info["updatable"] is False

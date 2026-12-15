@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import contextvars
 import importlib
+from collections.abc import Awaitable, Callable
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+from homeassistant.helpers.storage import Store as HAStore
+
+from .const import CURRENT_HASH_ALGORITHM_VERSION, STORAGE_KEY_HASH_ALGORITHM_VERSION
 
 
 def _import_first(*module_names: str) -> ModuleType:
@@ -54,4 +60,79 @@ else:
     httpx, httpcore = _active_http_libraries()
     vol = _import_first("probatio", "voluptuous")
 
-__all__ = ["httpcore", "httpx", "vol"]
+# Per-task write confirmation for Store saves. A plain instance flag is
+# shared by every concurrent save, so one save finishing could make a
+# sibling save that never reached the backend look confirmed (or vice
+# versa). A ContextVar is copied per task, keeping each caller's outcome
+# attributable to its own ``async_save``.
+_STORE_WRITE_SUCCEEDED: contextvars.ContextVar[bool | None] = contextvars.ContextVar(
+    "blueprints_updater_store_write_succeeded", default=None
+)
+
+
+class Store(HAStore[dict[str, object]]):
+    """Store with migration support and confirmed-write tracking."""
+
+    @property
+    def last_write_succeeded(self) -> bool | None:
+        """Return whether this task's most recent save reached the backend."""
+        return _STORE_WRITE_SUCCEEDED.get()
+
+    @last_write_succeeded.setter
+    def last_write_succeeded(self, value: bool | None) -> None:
+        """Record the current task's write outcome."""
+        _STORE_WRITE_SUCCEEDED.set(value)
+
+    async def _async_write_data(
+        self, data: dict[str, object] | str, legacy_data: dict[str, object] | None = None
+    ) -> None:
+        """Record whether the storage backend actually completed a write."""
+        self.last_write_succeeded = False
+        if isinstance(data, str):
+            if legacy_data is None:
+                raise TypeError("Missing legacy Home Assistant storage payload")
+            # Older Core versions pass the path before the payload.
+            legacy_write = cast(
+                "Callable[[str, dict[str, object]], Awaitable[None]]",
+                super()._async_write_data,
+            )
+            await legacy_write(data, legacy_data)
+        else:
+            await super()._async_write_data(data)
+        self.last_write_succeeded = True
+
+    async def async_save(self, data: dict[str, object]) -> None:
+        """Save data and expose whether the write completed."""
+        self.last_write_succeeded = None
+        await super().async_save(data)
+
+    async def _async_migrate_func(
+        self,
+        old_major_version: int,
+        old_minor_version: int,
+        old_data: dict[str, object],
+    ) -> dict[str, object]:
+        """Migrate storage data to newer versions.
+
+        Args:
+            old_major_version: The major version of the stored data.
+            old_minor_version: The minor version of the stored data.
+            old_data: The stored data dictionary.
+
+        Returns:
+            The migrated storage data dictionary.
+
+        """
+        if old_major_version < 2:
+            metadata = old_data.get("metadata")
+            if isinstance(metadata, dict):
+                for entry in metadata.values():
+                    if isinstance(entry, dict):
+                        entry.pop("remote_hash", None)
+                        entry.pop("etag", None)
+                        entry.pop("last_modified", None)
+            old_data[STORAGE_KEY_HASH_ALGORITHM_VERSION] = CURRENT_HASH_ALGORITHM_VERSION
+        return old_data
+
+
+__all__ = ["Store", "httpcore", "httpx", "vol"]

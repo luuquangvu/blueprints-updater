@@ -20,8 +20,9 @@ from custom_components.blueprints_updater.const import (
 )
 from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoordinator
 from custom_components.blueprints_updater.ha_compat import httpx
+from custom_components.blueprints_updater.utils import format_diff_block
 
-from .utils import mock_bounded_response
+from .utils import merge_previous_rows, mock_bounded_response
 
 
 @pytest.fixture
@@ -79,20 +80,22 @@ def test_extract_inputs_schema_exception(coordinator):
 
 
 @pytest.mark.asyncio
-async def test_merge_previous_data_edge_cases(coordinator):
+async def test_merge_previous_rows_edge_cases(coordinator):
     """Test merge_previous_data with malformed previous data."""
-    results = {"path1": {"local_hash": "A", "remote_hash": "B", "updatable": True}}
+    results: dict[str, dict[str, object]] = {
+        "path1": {"local_hash": "A", "remote_hash": "B", "updatable": True}
+    }
 
     coordinator.data = {}
-    coordinator._merge_previous_data(results)
+    merge_previous_rows(coordinator, results)
     assert results["path1"]["updatable"] is True
     results = {"path1": {"local_hash": "A", "remote_hash": "A", "updatable": False}}
-    coordinator._merge_previous_data(results)
+    merge_previous_rows(coordinator, results)
     assert results["path1"]["updatable"] is False
 
     # Test startup URL change invalidates remote_hash and clears updatable
     coordinator.data = {}
-    results_url_change = {
+    results_url_change: dict[str, dict[str, object]] = {
         "path1": {
             "source_url": "https://new.url",
             "persisted_source_url": "https://old.url",
@@ -104,14 +107,14 @@ async def test_merge_previous_data_edge_cases(coordinator):
         }
     }
     coordinator._persisted_metadata = {"path1": {"etag": "stale_etag", "remote_hash": "remote_xyz"}}
-    coordinator._merge_previous_data(results_url_change)
+    merge_previous_rows(coordinator, results_url_change)
     assert results_url_change["path1"].get("remote_hash") is None
     assert results_url_change["path1"].get("updatable") is False
     assert results_url_change["path1"].get("etag") is None
 
     # Test startup URL change with matching hashes (no mismatch) still clears etag and last_modified
     coordinator.data = {}
-    results_url_change_same_hash = {
+    results_url_change_same_hash: dict[str, dict[str, object]] = {
         "path1": {
             "source_url": "https://new.url",
             "persisted_source_url": "https://old.url",
@@ -123,7 +126,7 @@ async def test_merge_previous_data_edge_cases(coordinator):
         }
     }
     coordinator._persisted_metadata = {"path1": {"etag": "stale_etag", "remote_hash": "same_hash"}}
-    coordinator._merge_previous_data(results_url_change_same_hash)
+    merge_previous_rows(coordinator, results_url_change_same_hash)
     assert results_url_change_same_hash["path1"].get("remote_hash") is None
     assert results_url_change_same_hash["path1"].get("updatable") is False
     assert results_url_change_same_hash["path1"].get("etag") is None
@@ -131,7 +134,7 @@ async def test_merge_previous_data_edge_cases(coordinator):
 
     # Test startup URL change when remote_hash is None
     coordinator.data = {}
-    results_url_change_no_remote_hash = {
+    results_url_change_no_remote_hash: dict[str, dict[str, object]] = {
         "path1": {
             "relative_path": "path1",
             "source_url": "https://new.url",
@@ -146,14 +149,14 @@ async def test_merge_previous_data_edge_cases(coordinator):
     coordinator._persisted_metadata = {
         "path1": {"etag": "stale_etag", "source_url": "https://old.url"}
     }
-    coordinator._merge_previous_data(results_url_change_no_remote_hash)
+    merge_previous_rows(coordinator, results_url_change_no_remote_hash)
     assert results_url_change_no_remote_hash["path1"].get("remote_hash") is None
     assert results_url_change_no_remote_hash["path1"].get("etag") is None
     assert "path1" not in coordinator._persisted_metadata
 
     coordinator.data = {"path1": "not a dict"}
     results = {"path1": {"local_hash": "A", "remote_hash": "B", "updatable": True}}
-    coordinator._merge_previous_data(results)
+    merge_previous_rows(coordinator, results)
     assert results["path1"]["updatable"] is True
 
 
@@ -333,9 +336,18 @@ async def test_background_refresh_replaces_obsolete_generation(hass, coordinator
         }
     )
 
+    started = asyncio.Event()
+    release = asyncio.Event()
+
     async def mock_refresh(*_args, **_kwargs):
-        """Mock mock_refresh."""
-        await asyncio.sleep(10)
+        """Hold the superseded refresh in its cancellation cleanup."""
+        first = not started.is_set()
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            if first:
+                await release.wait()
 
     def side_effect(coro, name=None):
         """Mock side_effect."""
@@ -349,6 +361,7 @@ async def test_background_refresh_replaces_obsolete_generation(hass, coordinator
         await coordinator._async_update_data()
         task1: Any = coordinator._background_task
         assert task1 is not None
+        await started.wait()
 
         await coordinator._async_update_data()
         task2 = coordinator._background_task
@@ -358,7 +371,15 @@ async def test_background_refresh_replaces_obsolete_generation(hass, coordinator
         assert not task2.done()
         assert not task2.cancelled()
 
-        await coordinator.async_shutdown()
+        shutdown = asyncio.create_task(coordinator.async_shutdown())
+        try:
+            await asyncio.wait_for(asyncio.wait({task2}), timeout=10)
+            assert task2.cancelled()
+            assert not shutdown.done()
+        finally:
+            release.set()
+        await shutdown
+        assert task1.cancelled()
 
 
 @pytest.mark.asyncio
@@ -389,6 +410,8 @@ async def test_background_refresh_shutdown(hass, coordinator):
 
     assert task.cancelled()
     assert coordinator._background_task is None
+    # HA base shutdown engages so later refresh requests are no-ops.
+    assert coordinator._shutdown_requested is True
 
 
 def test_update_error_state_clears_state_and_etag(coordinator):
@@ -447,23 +470,22 @@ def test_update_error_state_clears_state_and_keeps_etag(coordinator):
     assert "\n" not in entry["last_error"]
 
 
-@pytest.mark.asyncio
-async def test_async_format_diff_block(coordinator):
-    """Test async_format_diff_block handles empty and valid diff inputs with fencing."""
-    coordinator.async_translate = AsyncMock(return_value="Code Changes (Git Diff)")
+def test_format_diff_block():
+    """Test format_diff_block handles empty and valid diff inputs with fencing."""
+    title = "Code Changes (Git Diff)"
 
     # None and empty strings return empty string
-    assert await coordinator.async_format_diff_block(None) == ""
-    assert await coordinator.async_format_diff_block("") == ""
-    assert await coordinator.async_format_diff_block("   \n\t  ") == ""
+    assert format_diff_block(None, title) == ""
+    assert format_diff_block("", title) == ""
+    assert format_diff_block("   \n\t  ", title) == ""
 
     # Normal diff
-    res = await coordinator.async_format_diff_block("--- a\n+++ b\n")
+    res = format_diff_block("--- a\n+++ b\n", title)
     assert "<summary>Code Changes (Git Diff)</summary>" in res
     assert "```diff\n--- a\n+++ b\n```" in res
 
     # Diff containing backticks
-    res_fences = await coordinator.async_format_diff_block("--- a\n+++ b\n+```\n+code\n+```\n")
+    res_fences = format_diff_block("--- a\n+++ b\n+```\n+code\n+```\n", title)
     assert "````diff" in res_fences
     assert "````\n</details>" in res_fences
 

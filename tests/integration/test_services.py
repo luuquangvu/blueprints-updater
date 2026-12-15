@@ -12,6 +12,7 @@ from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.service import async_register_admin_service
 
+from custom_components.blueprints_updater import file_store
 from custom_components.blueprints_updater.const import (
     DOMAIN,
 )
@@ -19,6 +20,7 @@ from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoor
 from custom_components.blueprints_updater.ha_compat import httpx
 from tests.compat import async_call_service_compat
 from tests.ha_test_harness import MockConfigEntry
+from tests.integration.utils import wait_coordinator_done
 
 
 async def _call_restore_for_failure(hass: HomeAssistant, entity_id: str) -> None:
@@ -76,7 +78,7 @@ async def test_update_all_service(
     await hass.async_block_till_done()
 
     coordinator = hass.data[DOMAIN]["coordinators"][entry.entry_id]
-    await coordinator.async_wait_until_done()
+    await wait_coordinator_done(coordinator)
 
     blueprint_path = str(Path(hass.config.path("blueprints")) / "automation/test.yaml")
     assert coordinator.data[blueprint_path]["updatable"] is True
@@ -98,13 +100,15 @@ async def test_update_all_service(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("fail_sync", [False, True])
 async def test_restore_blueprint_service(
     hass: HomeAssistant,
     entity_registry: er.EntityRegistry,
     create_blueprint: Callable[[str, str], str],
     setup_integration_entry,
+    fail_sync: bool,
 ) -> None:
-    """Test the restore_blueprint service."""
+    """Only a verified replacement should produce a successful service response."""
     relative_path = "automation/restore.yaml"
     content = "blueprint:\n  name: Original\n  domain: automation\n  source_url: https://example.com/bp.yaml\n"
     bp_path = create_blueprint(relative_path, content)
@@ -120,10 +124,29 @@ async def test_restore_blueprint_service(
         Path(bp_path).write_text("CORRUPTED", encoding="utf-8")
 
         unique_id = BlueprintUpdateCoordinator.generate_unique_id(entry.entry_id, relative_path)
-        await coordinator.async_wait_until_done()
+        await wait_coordinator_done(coordinator)
 
         entity_id = entity_registry.async_get_entity_id("update", DOMAIN, unique_id)
         assert entity_id is not None
+
+        if fail_sync:
+            sync = file_store._fsync_dir
+            target = Path(bp_path)
+
+            def interrupt_commit(directory):
+                """Fail the directory barrier after the backup becomes active."""
+                if target.exists() and target.read_text(encoding="utf-8") == content:
+                    raise OSError("directory sync failed")
+                return sync(directory)
+
+            with (
+                patch.object(file_store, "_fsync_dir", side_effect=interrupt_commit),
+                pytest.raises(ServiceValidationError) as exc_info,
+            ):
+                await _call_restore_for_failure(hass, entity_id)
+            assert exc_info.value.translation_key == "restore_verification_pending"
+            assert target.read_text(encoding="utf-8") == content
+            return
 
         response = await async_call_service_compat(
             hass,

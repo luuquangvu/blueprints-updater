@@ -670,7 +670,7 @@ action:
   - variables:
       val: "{% from 'my_lib/helpers.jinja' import test %}"
 """
-    with patch.object(coordinator, "_async_validate_substituted_domain_config"):
+    with patch.object(coordinator, "_async_run_domain_validator"):
         risks = await coordinator._async_validate_blueprint_consumers(relative_path, content, {})
     assert len(risks) == 0
 
