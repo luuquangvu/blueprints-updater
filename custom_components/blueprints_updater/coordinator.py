@@ -240,6 +240,7 @@ from .utils import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+_EXTERNAL_YAML_INPUT: Final = re.compile(r"!(?:include|env_var|secret)|%TAG|!<")
 _ACTION_SEQUENCE_PATH: Final = re.compile(
     r"(?:action|actions|sequence)"
     r"(?:(?:\[\d+\])?\.(?:then|else|default|repeat\.sequence|"
@@ -297,6 +298,7 @@ class _ScannedBlueprints(dict[str, BlueprintMetadata]):
         """Start an empty scan."""
         super().__init__()
         self.conflicts: set[str] = set()
+        self.semantic_hashes: dict[str, str] = {}
 
 
 @dataclass(frozen=True)
@@ -309,6 +311,8 @@ class BlueprintScanContext:
     selected_set: set[str]
     max_backups: int
     conflicts: set[str] = field(default_factory=set)
+    previous_hashes: Mapping[str, str] = field(default_factory=dict)
+    semantic_hashes: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -1360,6 +1364,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._pacing_lock = asyncio.Lock()
         self._store = Store(hass, STORAGE_VERSION, STORAGE_KEY_DATA, atomic_writes=True)
         self._persisted_metadata: dict[str, dict[str, object]] = {}
+        self._scan_cache_version: str | None = None
+        self._scan_hashes: dict[str, str] = {}
+        self._saved_scan_hashes: dict[str, str] = {}
         # Detached load copy; never compare against the live mutated dict.
         self._load_baseline_metadata: dict[str, dict[str, object]] | None = None
         self._persisted_hash_algorithm_version: int | None = CURRENT_HASH_ALGORITHM_VERSION
@@ -1651,6 +1658,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         to restore the state between restarts.
         """
         storage_data = await self._store.async_load()
+        integration_version = await get_integration_version(self.hass)
+        if integration_version != UNKNOWN_VERSION:
+            self._scan_cache_version = f"{get_ha_version(self.hass)}:{integration_version}"
         self.setup_complete = True
 
         if isinstance(storage_data, dict) and storage_data:
@@ -1661,6 +1671,21 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             hash_version_matches = (
                 self._persisted_hash_algorithm_version == CURRENT_HASH_ALGORITHM_VERSION
             )
+            cached = storage_data.get("scan_hashes")
+            if (
+                hash_version_matches
+                and self._scan_cache_version
+                and storage_data.get("scan_cache_version") == self._scan_cache_version
+                and isinstance(cached, dict)
+            ):
+                self._scan_hashes = {
+                    key: value
+                    for key, value in cached.items()
+                    if isinstance(key, str)
+                    and isinstance(value, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", value)
+                }
+                self._saved_scan_hashes = self._scan_hashes
 
             deletions = storage_data.get("pending_deletions")
             if isinstance(deletions, list):
@@ -2507,6 +2532,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 filter_mode,
                 selected,
                 max_backups,
+                self._scan_hashes,
             )
         except Exception as err:
             _LOGGER.exception("Blueprint scan failed: %s", err)
@@ -2944,6 +2970,9 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         self._refresh_generation += 1
         generation = self._refresh_generation
         self.data = results
+        if isinstance(blueprints, _ScannedBlueprints) and self._scan_cache_version:
+            # Replace rather than mutate: concurrent scans and saves own their snapshots.
+            self._scan_hashes = blueprints.semantic_hashes
         self._first_update_done = True
         self._mark_pending_reload_state()
         pending_flag_changed = False
@@ -3960,6 +3989,10 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             },
             STORAGE_KEY_HASH_ALGORITHM_VERSION: CURRENT_HASH_ALGORITHM_VERSION,
         }
+        scan_hashes = self._scan_hashes
+        if scan_hashes:
+            save_payload["scan_cache_version"] = self._scan_cache_version
+            save_payload["scan_hashes"] = scan_hashes
         if self._pending_deletions:
             save_payload["pending_deletions"] = sorted(self._pending_deletions)
         if self._pending_auto_fix_pins:
@@ -4028,6 +4061,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
                 self._durable_payload is None
                 and self._load_baseline_metadata is not None
                 and final_metadata == self._load_baseline_metadata
+                and scan_hashes == self._saved_scan_hashes
                 and not self._pending_reloads
                 and not self._pending_deletions
                 and not self._staged_sources
@@ -4076,6 +4110,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             for rel in candidate_overrides:
                 self._staged_sources[rel] = staged_sources[rel]
         self._durable_payload = copy.deepcopy(save_payload)
+        self._saved_scan_hashes = scan_hashes
         self._unconfirmed_withdrawals.clear()
         self._load_baseline_metadata = copy.deepcopy(final_metadata)
         # The guard adopts its stamp only after checking the publishing write.
@@ -10969,6 +11004,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         content: str,
         relative_path: str | None = None,
         file_hash: str | None = None,
+        scan: BlueprintScanContext | None = None,
     ) -> ParsedBlueprintData | None:
         """Parse raw YAML content and extract blueprint metadata if valid.
 
@@ -11001,11 +11037,24 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             if len(parts) >= 2 and parts[0] in ALLOWED_RELOAD_DOMAINS:
                 domain = parts[0]
 
+        # Only memoize the expensive canonicalization. External YAML inputs
+        # can change independently of the verified file bytes.
+        cache_key = None
+        if scan is not None and file_hash and not _EXTERNAL_YAML_INPUT.search(content):
+            cache_key = hashlib.sha256(
+                orjson.dumps((relative_path, file_hash, clean_source_url, domain))
+            ).hexdigest()
+        local_hash = scan.previous_hashes.get(cache_key) if scan and cache_key else None
+        if local_hash is None:
+            local_hash = hash_content(content, clean_source_url, expected_domain=domain)
+        if scan and cache_key:
+            scan.semantic_hashes[cache_key] = local_hash
+
         return {
             "name": name,
             "domain": domain,
             "source_url": clean_source_url,
-            "local_hash": hash_content(content, clean_source_url, expected_domain=domain),
+            "local_hash": local_hash,
             "local_file_hash": (
                 file_hash
                 if file_hash is not None
@@ -11055,21 +11104,18 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             return None
 
         relative_path = get_blueprint_relative_path(context.hass, full_path)
-        if not relative_path:
+        if not relative_path or not should_include_blueprint(
+            relative_path, context.filter_mode, context.selected_set
+        ):
             return None
 
         try:
             content, file_hash = BlueprintUpdateCoordinator._read_blueprint_file(full_path)
 
             parsed_data = BlueprintUpdateCoordinator._parse_blueprint_data(
-                full_path, content, relative_path, file_hash=file_hash
+                full_path, content, relative_path, file_hash=file_hash, scan=context
             )
             if not parsed_data:
-                return None
-
-            if not should_include_blueprint(
-                relative_path, context.filter_mode, context.selected_set
-            ):
                 return None
 
             backups_count = BlueprintFileStore.count_backups(real_full_path, context.max_backups)
@@ -11099,6 +11145,7 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
         filter_mode: FilterMode,
         selected_blueprints: list[str],
         max_backups: int = DEFAULT_MAX_BACKUPS,
+        previous_hashes: Mapping[str, str] | None = None,
     ) -> dict[str, BlueprintMetadata]:
         """Scan the blueprints directory for YAML files with source_url."""
         blueprint_path: str = hass.config.path(BLUEPRINTS_DATA_DIR)
@@ -11119,6 +11166,8 @@ class BlueprintUpdateCoordinator(DataUpdateCoordinator[dict[str, dict[str, objec
             selected_set=selected_set,
             max_backups=max_backups,
             conflicts=found_blueprints.conflicts,
+            previous_hashes=previous_hashes or {},
+            semantic_hashes=found_blueprints.semantic_hashes,
         )
 
         for domain in ALLOWED_RELOAD_DOMAINS:

@@ -127,6 +127,54 @@ async def test_scan_blueprints(coordinator, tmp_path):
     assert blueprints[path_temp]["name"] == "Temp"
 
 
+async def test_restart_reuses_only_unchanged_semantic_hashes(coordinator, tmp_path):
+    """Detect offline edits even when size and mtime match the cached revision."""
+    hass = coordinator.hass
+    hass.config.path.side_effect = lambda *parts: str(tmp_path.joinpath(*parts))
+    root = tmp_path / "blueprints" / "automation"
+    root.mkdir(parents=True)
+    content = (
+        "blueprint:\n  name: Test\n  domain: automation\n"
+        "  source_url: https://example.com/test.yaml\n"
+        "triggers: []\nactions: []\nmode: single\n"
+    )
+    edited = root / "edited.yaml"
+    edited.write_text(content, encoding="utf-8")
+    (root / "unchanged.yaml").write_text(content, encoding="utf-8")
+    module = "custom_components.blueprints_updater.coordinator"
+    coordinator._store = MagicMock(
+        async_load=AsyncMock(return_value=None), async_save=AsyncMock(), last_write_succeeded=True
+    )
+    with (
+        patch(f"{module}.get_integration_version", return_value="1.0"),
+        patch.object(BlueprintUpdateCoordinator, "_start_background_refresh"),
+    ):
+        await coordinator.async_setup()
+        before = await coordinator._async_update_data()
+        await coordinator._async_save_metadata()
+        stored = coordinator._store.async_save.call_args.args[0]
+        stat = edited.stat()
+        edited.write_text(content.replace("single", "queued"), encoding="utf-8")
+        os.utime(edited, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+
+        restarted = BlueprintUpdateCoordinator(hass, coordinator.config_entry, timedelta(hours=24))
+        restarted._store = MagicMock(async_load=AsyncMock(return_value=stored))
+        await restarted.async_setup()
+        with patch(f"{module}.hash_content", wraps=hash_content) as compute:
+            after = await restarted._async_update_data()
+        assert compute.call_count == 1
+        assert after[str(edited)]["local_hash"] != before[str(edited)]["local_hash"]
+        assert len(after) == 2
+
+        hass.config.version = "different"
+        upgraded = BlueprintUpdateCoordinator(hass, coordinator.config_entry, timedelta(hours=24))
+        upgraded._store = MagicMock(async_load=AsyncMock(return_value=stored))
+        await upgraded.async_setup()
+        with patch(f"{module}.hash_content", wraps=hash_content) as compute:
+            await upgraded._async_update_data()
+        assert compute.call_count == 2
+
+
 def test_scan_blueprints_skips_non_utf8_file(hass, tmp_path):
     """One invalidly encoded YAML file does not hide valid blueprints."""
     blueprint_root = tmp_path / "blueprints"
@@ -2306,7 +2354,7 @@ async def test_async_update_data_uses_current_options(coordinator, mock_makedirs
         patch.object(coordinator, "_async_save_metadata"),
     ):
         await coordinator._async_update_data()
-        mock_scan.assert_called_once_with(ANY, "whitelist", ["test.yaml"], ANY)
+        mock_scan.assert_called_once_with(ANY, "whitelist", ["test.yaml"], ANY, {})
 
 
 @pytest.mark.asyncio
