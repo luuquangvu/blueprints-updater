@@ -6276,6 +6276,72 @@ async def test_scan_retries_unconfirmed_event_fired_checkpoint(coordinator, tmp_
     assert len(checkpoint_attempts) == 2
 
 
+async def test_scan_retries_checkpoint_when_scan_conflicts(coordinator, tmp_path):
+    """An unconfirmed fired flag checkpoints even if the scan conflicts."""
+    ctx = await _receipt_recovery_setup(coordinator, tmp_path)
+    coordinator._async_notify_auto_updates = AsyncMock(return_value=False)
+    real_save = coordinator._store.async_save
+    checkpoint_attempts: list[dict] = []
+    failed = {"done": False}
+
+    async def save(payload):
+        """Fail only the first checkpoint carrying the fired flag."""
+        record = (payload.get("pending_recovered_announcements") or {}).get(ctx.rel, {})
+        if isinstance(record, dict) and record.get("event_fired") is True:
+            checkpoint_attempts.append(copy.deepcopy(payload))
+            if not failed["done"]:
+                failed["done"] = True
+                raise OSError("disk full")
+        await real_save(payload)
+
+    coordinator._store.async_save = AsyncMock(side_effect=save)
+    real_scan = coordinator.scan_blueprints
+    bump = {"active": False}
+
+    def scan_with_bump(*args, **kwargs):
+        """Bump the file revision mid-scan while active, like a conflict."""
+        if bump["active"]:
+            coordinator._bump_file_revision(os.path.realpath(ctx.path))
+        return real_scan(*args, **kwargs)
+
+    with patch.object(coordinator, "scan_blueprints", side_effect=scan_with_bump):
+        await coordinator._async_update_data()
+        coordinator._fire_update_event.assert_called_once()
+        assert coordinator._pending_recovered_announcements[ctx.rel]["event_fired"] is True
+        durable = coordinator._durable_payload
+        assert durable is not None
+        assert durable["pending_recovered_announcements"][ctx.rel]["event_fired"] is False
+        assert len(checkpoint_attempts) == 1
+
+        # The blueprint changed during the next scans, so it stays out of
+        # dispatch entirely; the checkpoint still retries and confirms.
+        bump["active"] = True
+        await coordinator._async_update_data()
+
+        coordinator._fire_update_event.assert_called_once()
+        coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+        assert ctx.rel in coordinator._pending_recovered_announcements
+        assert len(checkpoint_attempts) == 2
+        durable = coordinator._durable_payload
+        assert durable is not None
+        assert durable["pending_recovered_announcements"][ctx.rel]["event_fired"] is True
+
+        # Already durable: a conflicted scan writes nothing more.
+        await coordinator._async_update_data()
+
+        coordinator._fire_update_event.assert_called_once()
+        assert len(checkpoint_attempts) == 2
+
+        # A healthy scan retires the record without refiring the event.
+        bump["active"] = False
+        coordinator._async_notify_auto_updates = AsyncMock(return_value=True)
+        await coordinator._async_update_data()
+
+        coordinator._fire_update_event.assert_called_once()
+        coordinator._async_notify_auto_updates.assert_awaited_once_with(["Test"])
+        assert ctx.rel not in coordinator._pending_recovered_announcements
+
+
 async def test_scan_worker_committed_token_still_requires_receipt(coordinator, tmp_path):
     """Observed worker success must not attribute a replacement to the worker."""
     ctx = await _receipt_recovery_setup(coordinator, tmp_path)
