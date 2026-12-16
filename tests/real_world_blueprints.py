@@ -1,15 +1,14 @@
 """Deterministic snapshots for real-world blueprint integration tests.
 
 The real-world tests exercise compatibility and install parity against popular
-upstream blueprints. Fetching those sources on every test run makes the suite
-depend on third-party availability and lets an upstream edit change the content
-between two network requests. Snapshots are recorded once, committed to the
-repository, and replayed by default so the tests stay representative and
-deterministic.
+upstream blueprints. All tests replay committed snapshots from the repository
+fixture so the suite stays deterministic and independent of third-party
+availability or upstream edits.
 
-Set ``BLUEPRINTS_UPDATER_LIVE_REAL_WORLD=1`` to fetch the sources live. Combine
-it with ``BLUEPRINTS_UPDATER_RECORD_REAL_WORLD=1`` to refresh the committed
-snapshot file (run with ``-n 0`` to avoid concurrent writers).
+To refresh the committed snapshots explicitly, set
+``BLUEPRINTS_UPDATER_RECORD_REAL_WORLD=1`` and run only the marked
+``test_update_real_world_blueprint_snapshots`` test with ``-n 0`` to avoid
+concurrent writers. That test is the only one allowed to access the network.
 """
 
 from __future__ import annotations
@@ -35,7 +34,6 @@ from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoor
 from custom_components.blueprints_updater.ha_compat import httpx
 
 SNAPSHOT_PATH = Path(__file__).parent / "fixtures" / "real_world_blueprints.json.gz"
-LIVE_ENV = "BLUEPRINTS_UPDATER_LIVE_REAL_WORLD"
 RECORD_ENV = "BLUEPRINTS_UPDATER_RECORD_REAL_WORLD"
 SNAPSHOT_VERSION = 1
 MAX_FETCH_ATTEMPTS = 4
@@ -71,9 +69,9 @@ def _env_enabled(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in {"1", "true", "yes"}
 
 
-def live_mode_enabled() -> bool:
-    """Return whether tests should fetch real-world sources live."""
-    return _env_enabled(LIVE_ENV)
+def record_mode_enabled() -> bool:
+    """Return whether explicit real-world snapshot updating was requested."""
+    return _env_enabled(RECORD_ENV)
 
 
 def _snapshot_key(url: str) -> str:
@@ -110,7 +108,7 @@ def _load_snapshots() -> dict[str, BlueprintSnapshot]:
     if not SNAPSHOT_PATH.is_file():
         raise FileNotFoundError(
             f"Real-world blueprint snapshots are missing: {SNAPSHOT_PATH}. "
-            f"Run the suite with {LIVE_ENV}=1 and {RECORD_ENV}=1 to create them."
+            f"Run the snapshot-update test with {RECORD_ENV}=1 to create them."
         )
 
     try:
@@ -118,8 +116,8 @@ def _load_snapshots() -> dict[str, BlueprintSnapshot]:
     except (OSError, EOFError, zlib.error, json.JSONDecodeError, UnicodeDecodeError) as err:
         raise ValueError(
             f"Real-world blueprint snapshot file is unreadable or corrupt: "
-            f"{SNAPSHOT_PATH} ({err}). Re-record it with "
-            f"{LIVE_ENV}=1 and {RECORD_ENV}=1."
+            f"{SNAPSHOT_PATH} ({err}). Re-record it with the snapshot-update test and "
+            f"{RECORD_ENV}=1."
         ) from err
     if not isinstance(raw, dict):
         raise ValueError("Real-world snapshot file must contain an object")
@@ -142,7 +140,7 @@ def load_snapshot(url: str) -> BlueprintSnapshot:
     if snapshot is None or snapshot.url != url:
         raise FileNotFoundError(
             f"No real-world blueprint snapshot for {url!r}. "
-            f"Run the suite with {LIVE_ENV}=1 and {RECORD_ENV}=1 to record it."
+            f"Run the snapshot-update test with {RECORD_ENV}=1 to record it."
         )
     return snapshot
 
@@ -298,50 +296,25 @@ async def get_snapshot(
     coordinator: BlueprintUpdateCoordinator,
     url: str,
 ) -> BlueprintSnapshot:
-    """Return a snapshot, fetching live only when explicitly requested."""
-    if not live_mode_enabled():
-        return load_snapshot(url)
-
-    snapshot = await fetch_live_snapshot(coordinator, url)
-    if _env_enabled(RECORD_ENV):
-        _save_snapshot(snapshot)
-    return snapshot
+    """Return the committed snapshot for a source URL."""
+    del coordinator
+    return load_snapshot(url)
 
 
 async def get_blueprint_content(
     coordinator: BlueprintUpdateCoordinator,
     url: str,
 ) -> str:
-    """Return blueprint content for compatibility validation."""
-    if not live_mode_enabled():
-        return load_snapshot(url).content
+    """Return committed blueprint content for compatibility validation."""
+    del coordinator
+    return load_snapshot(url).content
 
-    if _env_enabled(RECORD_ENV):
-        try:
-            existing = load_snapshot(url)
-        except FileNotFoundError:
-            existing = None
-        snapshot = await _fetch_integration_snapshot(coordinator, url)
-        expected_core_filename = f"{snapshot.author}/{snapshot.name}"
-        if (
-            existing is None
-            or existing.content != snapshot.content
-            or existing.core_suggested_filename != expected_core_filename
-        ):
-            # Content is new or changed, or the recorded Core filename no longer
-            # matches the integration metadata: fetch fresh Core metadata before
-            # it can be committed. Reuse the integration fetch to avoid a second
-            # gist/API request.
-            snapshot = await fetch_live_snapshot(
-                coordinator,
-                url,
-                integration_snapshot=snapshot,
-            )
-        _save_snapshot(snapshot)
-        return snapshot.content
 
-    content, _, _, _, _ = await _retry_fetch(
-        lambda: coordinator._async_fetch_import_data(url),
-        f"compatibility fetch for {url}",
-    )
-    return content
+async def update_snapshot(
+    coordinator: BlueprintUpdateCoordinator,
+    url: str,
+) -> BlueprintSnapshot:
+    """Fetch one source live and persist its committed snapshot."""
+    snapshot = await fetch_live_snapshot(coordinator, url)
+    _save_snapshot(snapshot)
+    return snapshot

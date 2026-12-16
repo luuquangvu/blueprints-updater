@@ -76,7 +76,7 @@ addopts = [
   "--strict-markers",
 ]
 markers = [
-  "real_network: tests that may access real network sources or replay committed snapshots",
+  "real_network: snapshot-update tests that may access real network sources",
   "real_issue_registry: tests that write to the real Home Assistant issue registry and may linger its delayed-write timer",
 ]
 
