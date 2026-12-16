@@ -98,10 +98,11 @@ from custom_components.blueprints_updater.utils import (
 
 from .ha_test_harness import async_test_home_assistant
 from .real_world_blueprints import (
-    LIVE_ENV,
     RECORD_ENV,
     get_blueprint_content,
     get_snapshot,
+    record_mode_enabled,
+    update_snapshot,
 )
 
 
@@ -7810,7 +7811,6 @@ async def test_representative_blueprint_compatibility_validation(
     assert report.warnings == []
 
 
-@pytest.mark.real_network
 @pytest.mark.parametrize("url", REAL_WORLD_BLUEPRINT_URLS)
 async def test_real_world_blueprint_compatibility_validation(
     real_world_coordinator: BlueprintUpdateCoordinator, url: str
@@ -7865,8 +7865,25 @@ REAL_WORLD_PARITY_BLUEPRINT_URLS = [
     ("https://community.home-assistant.io/t/send-camera-snapshot-notification-on-motion/254565"),
 ]
 
+REAL_WORLD_SNAPSHOT_UPDATE_URLS = list(
+    dict.fromkeys([*REAL_WORLD_BLUEPRINT_URLS, *REAL_WORLD_PARITY_BLUEPRINT_URLS])
+)
+
 
 @pytest.mark.real_network
+@pytest.mark.skipif(
+    not record_mode_enabled(),
+    reason=f"Set {RECORD_ENV}=1 to refresh committed real-world snapshots",
+)
+@pytest.mark.parametrize("url", REAL_WORLD_SNAPSHOT_UPDATE_URLS)
+async def test_update_real_world_blueprint_snapshots(
+    real_world_coordinator: BlueprintUpdateCoordinator, url: str
+) -> None:
+    """Fetch one live blueprint source and persist its committed snapshot."""
+    snapshot = await update_snapshot(real_world_coordinator, url)
+    assert snapshot.url == url
+
+
 @pytest.mark.parametrize("url", REAL_WORLD_PARITY_BLUEPRINT_URLS)
 async def test_real_world_blueprint_install_parity_with_ha_core(
     real_world_coordinator: BlueprintUpdateCoordinator,
@@ -8158,12 +8175,9 @@ trigger: []
 action: []
 """
     test_url = "https://example.com/test_future_blueprint.yaml"
-    monkeypatch.setenv(LIVE_ENV, "1")
-    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.setattr(
-        real_world_coordinator,
-        "_async_fetch_import_data",
-        AsyncMock(return_value=(future_blueprint, "2099.1.0", None, None, None)),
+        "tests.test_ha_update_compatibility.get_blueprint_content",
+        AsyncMock(return_value=future_blueprint),
     )
 
     with pytest.raises(pytest.skip.Exception):
