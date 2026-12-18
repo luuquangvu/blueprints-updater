@@ -109,7 +109,7 @@ jobs:
         run: uv lock
 
       - name: Create release pull request
-        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03
         with:
           token: ${{ github.token }}
           base: ${{ github.event.repository.default_branch }}
