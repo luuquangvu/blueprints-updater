@@ -1,0 +1,368 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Konfiguratu Blueprints Updater",
+        "description": "Blueprints Updater konfiguratu nahi duzu? Zure blueprint lokalak eskaneatuko ditu eta eguneratzeak bilatuko ditu.",
+        "data": {
+          "auto_update": "Gaitu eguneratze automatikoa",
+          "check_compatibility": "Egiaztatu blueprinten bateragarritasuna",
+          "update_interval": "Eguneratze-tartea (orduak)",
+          "filter_mode": "Iragazki-modua",
+          "selected_blueprints": "Blueprintak (aukerakoa)",
+          "max_backups": "Babeskopia-bertsioen gehieneko kopurua"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Blueprints Updater-en instantzia bakarra onartzen da."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ezarpenak",
+        "description": "Konfiguratu Blueprints Updater-en portaera eta ezarpenak.",
+        "data": {
+          "auto_update": "Gaitu eguneratze automatikoa",
+          "check_compatibility": "Egiaztatu blueprinten bateragarritasuna",
+          "update_interval": "Eguneratze-tartea (orduak)",
+          "filter_mode": "Iragazki-modua",
+          "selected_blueprints": "Hautatutako blueprintak",
+          "max_backups": "Babeskopia-bertsioen gehieneko kopurua"
+        }
+      }
+    }
+  },
+  "selector": {
+    "filter_mode": {
+      "options": {
+        "all": "Eguneratu guztiak",
+        "whitelist": "Zerrenda zuria (eguneratu hautatutako blueprintak soilik)",
+        "blacklist": "Zerrenda beltza (ez eguneratu hautatutako blueprintak)"
+      }
+    },
+    "repair_risk_action": {
+      "options": {
+        "proceed": "Jarraitu eguneratzearekin (sortu babeskopia)",
+        "different_url": "Sartu beste URL bat",
+        "stop_tracking": "Utzi eta amaitu jarraipena"
+      }
+    },
+    "repair_incompatible_action": {
+      "options": {
+        "auto_fix": "Berrikusi eta aplikatu modernizazio-adabakia (Auto Fix)",
+        "acknowledge": "Onartu eta baztertu abisua",
+        "change_url": "Aldatu jarraipena komunitatearen fork batera",
+        "unpin": "Desainguratu blueprinta eta berrekin jatorrizko iturriaren jarraipenari"
+      }
+    },
+    "repair_fork_action": {
+      "options": {
+        "proceed": "Jarraitu forkeko eguneratzearekin",
+        "auto_fix": "Aldatu fork honetara eta aplikatu Auto Fix",
+        "different_url": "Sartu beste URL bat"
+      }
+    }
+  },
+  "entity": {
+    "update": {
+      "blueprint": {
+        "name": "{name}"
+      }
+    }
+  },
+  "services": {
+    "reload": {
+      "name": "Birkargatu blueprintak",
+      "description": "Blueprint lokal guztiak eskaneatzen ditu fitxategi berrien bila, eta berehala egiaztatzen du eguneratzerik dagoen."
+    },
+    "restore_blueprint": {
+      "name": "Leheneratu blueprinta",
+      "description": "Blueprint bat leheneratzen du zenbakidun babeskopia-fitxategi batetik (.bak.1, .bak.2, etab.), erabilgarri badago.",
+      "fields": {
+        "entity_id": {
+          "name": "Blueprint-entitatea",
+          "description": "Leheneratu nahi duzun blueprintaren eguneratze-entitatea."
+        },
+        "version": {
+          "name": "Babeskopiaren bertsioa",
+          "description": "Leheneratu beharreko babeskopiaren bertsioa (1 = berriena, 2 = zaharragoa, etab.)"
+        }
+      }
+    },
+    "update_all": {
+      "name": "Eguneratu blueprint guztiak",
+      "description": "Blueprinten eguneratze erabilgarri guztiak automatikoki eta aldi berean deskargatzen eta instalatzen ditu.",
+      "fields": {
+        "backup": {
+          "name": "Sortu babeskopia",
+          "description": "Sortu zenbakidun babeskopia-fitxategiak eguneratutako blueprint guztientzat, gainidatzi aurretik."
+        }
+      }
+    },
+    "import_blueprint": {
+      "name": "Inportatu blueprinta",
+      "description": "Blueprint bat deskargatu eta instalatzen du URL batetik.",
+      "fields": {
+        "url": {
+          "name": "Blueprintaren URLa",
+          "description": "Blueprintaren URLa. YAML esteka zuzenak edo hornitzaileen URLak onartzen ditu (GitHub, GitHub Gist, Home Assistant Community, GitLab, Codeberg, Bitbucket)."
+        },
+        "confirm": {
+          "name": "Berretsi kanpoko iturria",
+          "description": "Kanpoko/egiaztatu gabeko iturrietatik inportatzea onartzeko beharrezkoa."
+        }
+      }
+    }
+  },
+  "issues": {
+    "withdrawn_blueprint": {
+      "title": "Blueprintaren iturria ez dago erabilgarri jada: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Konpondu erretiratutako blueprinta",
+            "description": "{name} blueprinta ({path}) {source_url} iturritik erretiratu da. Zer egin nahi duzu?",
+            "menu_options": {
+              "change_url": "Eguneratu iturriaren URLa",
+              "stop_tracking": "Mantendu kopia lokala eta amaitu jarraipena",
+              "delete_blueprint": "Ezabatu blueprinta"
+            }
+          },
+          "change_url": {
+            "title": "Eguneratu iturriaren URLa",
+            "description": "Sartu iturri-URL berri bat {name} ({path}) blueprintarentzat.",
+            "data": {
+              "url": "Blueprintaren URL berria"
+            }
+          },
+          "confirm_risks": {
+            "title": "Berrikusi aldaketak",
+            "description": "Berrikusi {name} blueprintaren aldaketak:\n\n{risk_report}\n\nNola jarraitu nahi duzu?",
+            "data": {
+              "risk_action": "Ekintza"
+            }
+          },
+          "delete_blueprint": {
+            "title": "Ezabatu blueprinta",
+            "description": "Ziur {name} ({path}) ezabatu nahi duzula?\n\nUne honetan {usage_count} entitatek erabiltzen dute: {entities}.{take_control_tip}",
+            "data": {
+              "confirm_delete_in_use": "Ezabatzeak zerrendatutako entitateen funtzionamendua eten dezake. Aurkitutako erabilera berri orok beste berrespen bat behar du."
+            }
+          }
+        },
+        "error": {
+          "missing_url": "URLa beharrezkoa da.",
+          "invalid_url": "Blueprintaren URLa baliogabea da edo ezin da atzitu.",
+          "confirmation_required": "Berrespena behar da blueprint hau ezabatzeko.",
+          "usage_discovery_failed": "Ezin izan da blueprintaren erabilera zehaztu. Saiatu berriro.",
+          "backup_recovery_failed": "Ezin izan dira blueprintaren babeskopia batzuk leheneratu. Sakatu Bidali berreskuratzen berriro saiatzeko.",
+          "revision_capture_failed": "Ezin izan da blueprint-fitxategia irakurri berrikusteko. Saiatu berriro.",
+          "file_changed": "Blueprint-fitxategia aldatu egin da. Berrikusi uneko fitxategia eta berretsi berriro."
+        },
+        "abort": {
+          "missing_issue_data": "Blueprintaren arazoari buruzko derrigorrezko datuak falta dira.",
+          "patch_failed": "Ezin izan da blueprintaren iturri-URLa eguneratu: {error}",
+          "file_changed": "Blueprint-fitxategia aldatu egin da konponketa amaitu aurretik: {error}",
+          "delete_failed": "Ezin izan da blueprinta ezabatu: {path}",
+          "deletion_unconfirmed": "Baliteke blueprinta dagoeneko ezabatuta egotea, baina ezin izan da ezabaketa berretsi: {path}",
+          "backup_verification_failed": "Ezabaketa gelditu egin da, ezin izan direlako {path} fitxategiaren babeskopiak egiaztatu. Saiatu berriro.",
+          "delete_recovery_failed": "Ezabaketaren ondorengo berreskurapenak huts egin du, eta blueprint-fitxategia falta da oraindik: {path}",
+          "delete_recovery_unknown": "Ezin izan da berretsi blueprint-fitxategia leheneratu denik. Egiaztatu fitxategia hemen: {path}.",
+          "delete_recovery_failed_preserved": "Ezin izan da {path} fitxategia berriro kargatzeko eskaera gorde. Egiaztatu blueprint-fitxategia.",
+          "delete_cleanup_failed": "Blueprinta ezabatu da, baina ezin izan da babeskopien garbiketa berretsi: {path}",
+          "backup_cleanup_failed": "Ezin izan da babeskopien garbiketa berretsi. Baliteke babeskopia batzuk dagoeneko ezabatuta egotea: {path}",
+          "replacement_unverified": "Ezin izan da ordezkapena egiaztatu. Begiratu uneko blueprint-fitxategia: {error}",
+          "finalize_failed": "Blueprint-fitxategia instalatu da, baina ezin izan da konponketa osatu: {error}"
+        }
+      }
+    },
+    "incompatible_blueprint": {
+      "title": "Blueprinta ez da Home Assistant-ekin bateragarria: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Konpondu blueprint bateraezina",
+            "description": "**{name}** blueprinta (`{path}`) ez da guztiz bateragarria Home Assistant {ha_version} bertsioarekin.\n\n**Arazoaren xehetasunak:**\n{error_summary}\n\n**Eragindako entitateak:**\n{affected_entities}\n\n**Baliabideak:**\n{resource_links}\n\n**Diagnostiko-txostena:**\n```markdown\n{diagnostic_snippet}\n```\n\nNola jarraitu nahi duzu?",
+            "menu_options": {
+              "auto_fix": "Berrikusi eta aplikatu modernizazio-adabakia (Auto Fix)",
+              "acknowledge": "Onartu eta baztertu abisua",
+              "change_url": "Aldatu jarraipena komunitatearen fork batera",
+              "unpin": "Desainguratu blueprinta eta berrekin jatorrizko iturriaren jarraipenari"
+            }
+          },
+          "auto_fix": {
+            "title": "Modernizazio-adabakiaren aurrebista",
+            "description": "Berrikusi **{name}** (`{path}`) blueprinterako proposatutako modernizazio-aldaketak.\n\n{patch_notice}\n\n```diff\n{diff_text}\n```\n\nZuzenketa hau aplikatzean, `.bak.1` babeskopia bat sortuko da eta blueprint hau automatikoki ainguratuko da atzeko planoan, jatorrizko iturriko eguneratze akastunek zure zuzenketa gainidatz ez dezaten. Jatorrizko egileak eguneratze bateragarri ofizial bat argitaratzen duenean, automatikoki desainguratuko da.",
+            "data": {
+              "confirm_apply": "Aplikatu modernizazio-aldaketak"
+            }
+          },
+          "retry_pin": {
+            "title": "Saiatu berriro blueprinta ainguratzen",
+            "description": "Adabakia instalatu da, baina ezin izan da aingura gorde. Bidali aingura gordetzen berriro saiatzeko, adabakia berrinstalatu gabe."
+          },
+          "acknowledge": {
+            "title": "Onartu bateragarritasun-abisua",
+            "description": "**{name}** (`{path}`) blueprintaren zaharkitze-abisu hau baztertzen ari zara.\n\nAbisu hau errore blokeatzaile bihurtuko da Home Assistant {breaks_in_ha_version} bertsioan. Home Assistant bertsio berri batera eguneratzen baduzu edo blueprint-fitxategia editatzen baduzu, abisua automatikoki ebaluatuko da berriro.",
+            "data": {
+              "confirm_acknowledge": "Baztertu abisu hau oraingoz"
+            }
+          },
+          "change_url": {
+            "title": "Aldatu komunitatearen fork batera",
+            "description": "Sartu **{name}** (`{path}`) blueprintarentzako komunitate-fork eguneratu baten URLa.\n\nLehendik dauden automatizazioak hautsi gabe mantentzeko, blueprinta fitxategi-sistemako uneko bidean geratzen da (`{relative_path}`), eta eguneratzeek URL berriari jarraituko diote.",
+            "data": {
+              "url": "Komunitate-forkaren URLa"
+            }
+          },
+          "confirm_fork": {
+            "title": "Berretsi forkera aldatzea",
+            "description": "Berrikusi forkaren bateragarritasuna eta aldaketak **{name}** blueprintarentzat:\n\n{fork_notice}\n\n```diff\n{diff_text}\n```",
+            "data": {
+              "fork_action": "Ekintza"
+            }
+          },
+          "unpin": {
+            "title": "Desainguratu blueprinta",
+            "description": "Ziur **{name}** (`{path}`) desainguratu nahi duzula?\n\nJatorrizko egilearen ({source_url}) jarraipena berrekingo da eta eguneratze automatikoak baimenduko dira.",
+            "data": {
+              "confirm_unpin": "Desainguratu eta berrekin jatorrizko iturriaren jarraipenari"
+            }
+          }
+        },
+        "error": {
+          "missing_url": "URLa beharrezkoa da.",
+          "invalid_url": "Blueprintaren URLa baliogabea da edo ezin da atzitu.",
+          "revision_capture_failed": "Ezin izan da blueprint-fitxategia irakurri berrikusteko. Saiatu berriro.",
+          "file_changed": "Blueprint-fitxategia aldatu egin da. Berrikusi berriro uneko bertsioa.",
+          "fork_breaking_error": "Fork honek ez du Home Assistant {ha_version} bertsioaren baliozkotzea gainditzen: {error}",
+          "confirmation_required": "Berrespena behar da.",
+          "unpin_failed": "Ezin izan da blueprinta desainguratu: {error}"
+        },
+        "abort": {
+          "missing_issue_data": "Blueprintaren arazoari buruzko derrigorrezko datuak falta dira.",
+          "patch_failed": "Ezin izan da modernizazio-adabakia aplikatu: {error}",
+          "file_changed": "Blueprint-fitxategia aldatu egin da adabakia aplikatu aurretik: {error}",
+          "replacement_unverified": "Ezin izan da ordezkapena egiaztatu. Begiratu uneko blueprint-fitxategia: {error}",
+          "finalize_failed": "Blueprint-fitxategia instalatu da, baina ezin izan da konponketa osatu: {error}",
+          "apply_success": "Modernizazio-adabakia ondo aplikatu da eta blueprinta ainguratu da.",
+          "fork_applied": "Blueprintaren jarraipena ondo aldatu da forkera.",
+          "unpin_failed": "Ezin izan da blueprinta desainguratu: {error}",
+          "unpinned_success": "Blueprinta ondo desainguratu da."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "missing_entity_id": {
+      "message": "entity_id parametroa falta da."
+    },
+    "invalid_entity": {
+      "message": "Blueprintaren eguneratze-entitatea baliogabea da."
+    },
+    "not_found": {
+      "message": "Ez da jatorrizko blueprint-fitxategia aurkitu."
+    },
+    "previous_restore_recovered": {
+      "message": "Etendako leheneratze bat amaitu da; beraz, eskatutako leheneratzea ez da exekutatu. Babeskopien zenbakiak aldatu egin dira. Egiaztatu babeskopiak berriro saiatu aurretik."
+    },
+    "restore_verification_pending": {
+      "message": "Leheneratzearen egiaztapena egiteke dago. Baliteke fitxategi aktiboa eta zenbakidun babeskopiak dagoeneko aldatuta egotea. Ez errepikatu leheneratzea."
+    },
+    "restore_finalization_pending": {
+      "message": "Babeskopia leheneratu da. Metadatuak berrestea falta da. Ez errepikatu leheneratzea."
+    },
+    "success": {
+      "message": "Babeskopia ondo leheneratu da."
+    },
+    "missing_backup": {
+      "message": "Babeskopia-fitxategia falta da. Baliteke aurreko eguneratzean babeskopiarik ez sortu izana."
+    },
+    "invalid_version": {
+      "message": "{version} babeskopia-bertsioa baliogabea da. 1 eta {max_backups} artean egon behar du."
+    },
+    "system_error": {
+      "message": "Sistema-errorea leheneratzean: {error}"
+    },
+    "missing_url": {
+      "message": "URL parametroa falta da."
+    },
+    "no_coordinator": {
+      "message": "Ez da koordinatzaile aktiborik aurkitu. Egiaztatu integrazioaren konfigurazioa."
+    },
+    "confirmation_required": {
+      "message": "Kanpoko iturrietatik inportatzeko berrespen esplizitua behar da. Markatu 'Berretsi kanpoko iturria' laukia."
+    },
+    "unsupported_source": {
+      "message": "Iturria ez da onartzen. GitHub, GitHub Gist, Home Assistant Community, GitLab, Codeberg, Bitbucket eta YAML esteka zuzenak soilik onartzen dira."
+    },
+    "import_path_conflict": {
+      "message": "Izen hau duen blueprint bat badago dagoeneko, beste iturri batekoa ({existing_url}). Kendu lehenik gatazkak saihesteko."
+    },
+    "invalid_content_type": {
+      "message": "Eduki mota baliogabea: {content_type}. text/plain edo YAML espero zen."
+    },
+    "invalid_yaml": {
+      "message": "Inportatutako fitxategia ez da YAML blueprint baliozkoa."
+    },
+    "empty_blueprint_content": {
+      "message": "Eduki hutsa jaso da"
+    },
+    "fetch_blueprint_error": {
+      "message": "Eskuratze-errorea: {error}"
+    },
+    "unsafe_blueprint_url": {
+      "message": "URL ez-segurua: {url}"
+    },
+    "unsafe_blueprint_path": {
+      "message": "Helburuko bidea ez da segurua: {path}"
+    },
+    "blueprint_validation_error": {
+      "message": "Baliozkotze-errorea: {error}"
+    },
+    "import_invalid_source_type": {
+      "message": "source_url mota baliogabea: {type}. Kate bat espero zen."
+    }
+  },
+  "common": {
+    "auto_update_title": "Blueprints Updater: automatikoki eguneratuta",
+    "auto_update_message": "Blueprint hauek automatikoki eguneratu dira:\n\n{blueprints}",
+    "update_available_short": "Eguneratzea erabilgarri",
+    "update_available": "Eguneratzea erabilgarri iturri honetan: {source_url}",
+    "update_safety_message": "Segurtasun-aholkua: babeskopiaren aukera gaitzea gomendatzen da eguneratzeak instalatu aurretik, behar izanez gero atzera egin ahal izateko.",
+    "backup_automatic_notice": "Segurtasun-oharra: babeskopia lokal bat sortuko da automatikoki eguneratu aurretik, behar izanez gero atzera egin ahal izateko.",
+    "usage_warning": "Abisua: eguneratze honek [martxan dauden {count} {domain}]({usage_url}) entitateei eragingo die.",
+    "up_to_date": "Eguneratuta",
+    "install_error": "Ezin da blueprinta instalatu: {error}. Urruneko fitxategiak erroreak ditu eta ezin da modu seguruan aplikatu.",
+    "invalid_blueprint": "Blueprint baliogabea: 'blueprint' erro-gakoa falta da",
+    "incompatible": "Bateraezina: {errors}",
+    "validation_error": "Baliozkotze-errorea: {error}",
+    "empty_content": "Eduki hutsa jaso da",
+    "yaml_syntax_error": "YAML sintaxi-errorea: {error}",
+    "fetch_error": "Eskuratze-errorea: {error}",
+    "processing_error": "Prozesatze-errorea: {error}",
+    "auto_update_failed": "Eguneratze automatikoak huts egin du: {error}",
+    "unsafe_url": "URL ez-segurua: {url}",
+    "unsafe_path": "Helburuko bidea ez da segurua: {path}",
+    "content_missing": "Blueprintaren edukia falta da edo ezin izan da eskuratu",
+    "git_diff_title": "Kode-aldaketak (Git Diff)",
+    "semantic_sync_notice": "Blueprint hau semantikoki berdina da, baina egitura-eguneratze bat behar du formatu kanoniko berrira egokitzeko (adib. lerro-jauzien normalizazioa, metadatuen txertatzea).",
+    "breaking_risks_title": "[ABISUA] BALIZKO ALDAKETA BATERAEZINAK",
+    "auto_update_blocked_by_breaking_change": "{name} blueprintaren eguneratze automatikoa blokeatu da, aldaketa bateraezinak hauteman direlako",
+    "risk_new_mandatory": "{input} derrigorrezko sarrera berria gehitu da.",
+    "risk_missing_input": "{entity} entitateari bertsio berriak eskatzen duen {input} derrigorrezko sarrera falta zaio.",
+    "risk_removed_input": "{input} sarrera kendu da, baina une honetan {count} entitatek erabiltzen dute.",
+    "risk_selector_mismatch": "{input} sarreraren hautatzaile mota aldatu da: {old_type} motatik {new_type} motara ({count} entitateri eragiten die).",
+    "risk_selector_config_changed": "{input} sarreraren hautatzailearen aukerak/iragazkiak aldatu dira ({type} hautatzailea) ({count} entitateri eragiten die).",
+    "risk_validation_failed_blueprint": "Blueprintaren eduki berria baliogabea da: {error}",
+    "risk_unknown": "Arrisku ezezaguna",
+    "risk_compatibility": "Bateragarritasun-errorea {entity} entitatean: {error}",
+    "risk_system_error": "Sistema-errorea: {error}",
+    "breaking_risks_report": "{name} blueprintaren eguneratze automatikoa blokeatu da, badaezpada. Hautemandako arriskuak:\n{risks}\n\nBerrikusi aldaketa hauek eta instalatu eskuz, jarraitu nahi baduzu.",
+    "auto_update_blocked_by_system_error": "{name} blueprintaren eguneratze automatikoa pausatu da, ustekabeko errore bat gertatu delako bateragarritasuna egiaztatzean.",
+    "withdrawn_blueprint_error": "Blueprintaren iturria ez dago erabilgarri jada: {error}",
+    "take_control_tip": "Aholkua: 'Hartu kontrola' erabil dezakezu blueprint honen mendeko automatizazio, script edo txantiloi-entitateetan, ezabatu aurretik guztiz lokal bihurtzeko."
+  }
+}
