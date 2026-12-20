@@ -1,0 +1,368 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Blueprints Updater Kurulumu",
+        "description": "Blueprints Updater'ı kurmak istiyor musunuz? Yerel şablonlarınızı (blueprint) tarar ve güncellemeleri kontrol eder.",
+        "data": {
+          "auto_update": "Otomatik Güncellemeyi Etkinleştir",
+          "check_compatibility": "Şablon Uyumluluğunu Denetle",
+          "update_interval": "Güncelleme Aralığı (saat)",
+          "filter_mode": "Filtre Modu",
+          "selected_blueprints": "Şablonlar (isteğe bağlı)",
+          "max_backups": "En Fazla Yedek Sürüm"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Blueprints Updater için yalnızca tek bir örnek eklenebilir."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ayarlar",
+        "description": "Blueprints Updater davranışını ve ayarlarını yapılandırın.",
+        "data": {
+          "auto_update": "Otomatik Güncellemeyi Etkinleştir",
+          "check_compatibility": "Şablon Uyumluluğunu Denetle",
+          "update_interval": "Güncelleme Aralığı (saat)",
+          "filter_mode": "Filtre Modu",
+          "selected_blueprints": "Seçili Şablonlar",
+          "max_backups": "En Fazla Yedek Sürüm"
+        }
+      }
+    }
+  },
+  "selector": {
+    "filter_mode": {
+      "options": {
+        "all": "Tümünü Güncelle",
+        "whitelist": "Beyaz Liste (Yalnızca seçili şablonları güncelle)",
+        "blacklist": "Kara Liste (Seçili şablonları güncelleme)"
+      }
+    },
+    "repair_risk_action": {
+      "options": {
+        "proceed": "Güncellemeye devam et (yedek oluştur)",
+        "different_url": "Farklı bir URL gir",
+        "stop_tracking": "İptal et ve izlemeyi durdur"
+      }
+    },
+    "repair_incompatible_action": {
+      "options": {
+        "auto_fix": "Modernizasyon yamasını incele ve uygula (Otomatik Düzeltme)",
+        "acknowledge": "Uyarıyı onayla ve kapat",
+        "change_url": "İzlemeyi topluluk çatalına (fork) geçir",
+        "unpin": "Şablon sabitlemesini kaldır ve ana kaynağı izlemeye devam et"
+      }
+    },
+    "repair_fork_action": {
+      "options": {
+        "proceed": "Çataldan (fork) güncellemeye devam et",
+        "auto_fix": "Bu çatala geç ve Otomatik Düzeltme uygula",
+        "different_url": "Farklı bir URL gir"
+      }
+    }
+  },
+  "entity": {
+    "update": {
+      "blueprint": {
+        "name": "{name}"
+      }
+    }
+  },
+  "services": {
+    "reload": {
+      "name": "Şablonları yeniden yükle",
+      "description": "Tüm yerel şablonları yeni dosyalar için tarar ve güncellemeleri hemen kontrol eder."
+    },
+    "restore_blueprint": {
+      "name": "Şablonu Geri Yükle",
+      "description": "Varsa numaralı bir yedek dosyasından (.bak.1, .bak.2 vb.) şablonu geri yükler.",
+      "fields": {
+        "entity_id": {
+          "name": "Şablon Varlığı",
+          "description": "Geri yüklemek istediğiniz şablonun güncelleme varlığı."
+        },
+        "version": {
+          "name": "Yedek Sürümü",
+          "description": "Geri yüklenecek yedek sürümü (1 = en yeni, 2 = daha eski vb.)"
+        }
+      }
+    },
+    "update_all": {
+      "name": "Tüm Şablonları Güncelle",
+      "description": "Mevcut tüm şablon güncellemelerini aynı anda otomatik olarak indirir ve kurar.",
+      "fields": {
+        "backup": {
+          "name": "Yedek Oluştur",
+          "description": "Üzerine yazmadan önce güncellenen tüm şablonlar için numaralı yedek dosyaları oluşturur."
+        }
+      }
+    },
+    "import_blueprint": {
+      "name": "Şablon İçe Aktar",
+      "description": "Bir URL'den şablon indirir ve kurar.",
+      "fields": {
+        "url": {
+          "name": "Şablon URL'si",
+          "description": "Şablonun URL'si. Doğrudan YAML bağlantılarını veya sağlayıcı URL'lerini (GitHub, GitHub Gist, Home Assistant Community, GitLab, Codeberg, Bitbucket) destekler."
+        },
+        "confirm": {
+          "name": "Harici Kaynağı Onayla",
+          "description": "Harici/doğrulanmamış kaynaklardan içe aktarmayı onaylamak için gereklidir."
+        }
+      }
+    }
+  },
+  "issues": {
+    "withdrawn_blueprint": {
+      "title": "Şablon kaynağı artık kullanılamıyor: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Geri Çekilen Şablonu Çözümle",
+            "description": "{name} ({path}) şablonu {source_url} adresinden geri çekildi. Ne yapmak istersiniz?",
+            "menu_options": {
+              "change_url": "Kaynak URL'sini güncelle",
+              "stop_tracking": "Yerel kopyayı koru ve izlemeyi durdur",
+              "delete_blueprint": "Şablonu sil"
+            }
+          },
+          "change_url": {
+            "title": "Kaynak URL'sini Güncelle",
+            "description": "{name} ({path}) için yeni bir kaynak URL'si girin.",
+            "data": {
+              "url": "Yeni Şablon URL'si"
+            }
+          },
+          "confirm_risks": {
+            "title": "Değişiklikleri İncele",
+            "description": "{name} için değişiklikleri inceleyin:\n\n{risk_report}\n\nNasıl devam etmek istersiniz?",
+            "data": {
+              "risk_action": "Eylem"
+            }
+          },
+          "delete_blueprint": {
+            "title": "Şablonu Sil",
+            "description": "{name} ({path}) şablonunu silmek istediğinizden emin misiniz?\n\nŞu anda {usage_count} varlık tarafından kullanılıyor: {entities}.{take_control_tip}",
+            "data": {
+              "confirm_delete_in_use": "Silme işlemi listelenen varlıkları etkileyebilir. Yeni keşfedilen her kullanım başka bir onay gerektirir."
+            }
+          }
+        },
+        "error": {
+          "missing_url": "URL gereklidir.",
+          "invalid_url": "Geçersiz veya erişilemeyen şablon URL'si.",
+          "confirmation_required": "Bu şablonu silmek için onay gereklidir.",
+          "usage_discovery_failed": "Şablon kullanımı belirlenemedi. Lütfen tekrar deneyin.",
+          "backup_recovery_failed": "Bazı şablon yedekleri geri yüklenemedi. Kurtarmayı yeniden denemek için tekrar gönderin.",
+          "revision_capture_failed": "Şablon dosyası inceleme için okunamadı. Lütfen tekrar deneyin.",
+          "file_changed": "Şablon dosyası değişti. Lütfen güncel dosyayı inceleyip tekrar onaylayın."
+        },
+        "abort": {
+          "missing_issue_data": "Gerekli şablon sorun verileri eksik.",
+          "patch_failed": "Şablon kaynak URL'si güncellenemedi: {error}",
+          "file_changed": "Onarım tamamlanmadan önce şablon dosyası değişti: {error}",
+          "delete_failed": "Şablon silinemedi: {path}",
+          "deletion_unconfirmed": "Şablon zaten silinmiş olabilir ancak silme doğrulanamadı: {path}",
+          "backup_verification_failed": "{path} yedekleri doğrulanamadığı için silme işlemi durduruldu. Lütfen tekrar deneyin.",
+          "delete_recovery_failed": "Silme sonrası kurtarma başarısız oldu ve şablon dosyası hâlâ eksik: {path}",
+          "delete_recovery_unknown": "Şablon dosyasının geri yüklendiği doğrulanamadı. {path} konumundaki dosyayı kontrol edin.",
+          "delete_recovery_failed_preserved": "{path} için yeniden yükleme kurtarması kaydedilemedi. Lütfen şablon dosyasını kontrol edin.",
+          "delete_cleanup_failed": "Şablon silindi ancak yedek temizliği doğrulanamadı: {path}",
+          "backup_cleanup_failed": "Yedek temizliği doğrulanamadı. Bazı yedekler zaten silinmiş olabilir: {path}",
+          "replacement_unverified": "Değişiklik doğrulanamadı. Güncel şablon dosyasını kontrol edin: {error}",
+          "finalize_failed": "Şablon dosyası kuruldu ancak onarım tamamlanamadı: {error}"
+        }
+      }
+    },
+    "incompatible_blueprint": {
+      "title": "Şablon Home Assistant ile uyumsuz: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Uyumsuz Şablonu Çözümle",
+            "description": "**{name}** (`{path}`) şablonu Home Assistant {ha_version} ile tam uyumlu değil.\n\n**Sorun Ayrıntıları:**\n{error_summary}\n\n**Etkilenen Varlıklar:**\n{affected_entities}\n\n**Kaynaklar:**\n{resource_links}\n\n**Tanılama Raporu:**\n```markdown\n{diagnostic_snippet}\n```\n\nNasıl devam etmek istersiniz?",
+            "menu_options": {
+              "auto_fix": "Modernizasyon yamasını incele ve uygula (Otomatik Düzeltme)",
+              "acknowledge": "Uyarıyı onayla ve kapat",
+              "change_url": "İzlemeyi topluluk çatalına (fork) geçir",
+              "unpin": "Şablon sabitlemesini kaldır ve ana kaynağı izlemeye devam et"
+            }
+          },
+          "auto_fix": {
+            "title": "Modernizasyon Yamasını Önizle",
+            "description": "**{name}** (`{path}`) için önerilen modernleştirilmiş değişiklikleri inceleyin.\n\n{patch_notice}\n\n```diff\n{diff_text}\n```\n\nBu düzeltmeyi uygulamak bir `.bak.1` yedeği oluşturur ve bozuk ana kaynak güncellemelerinin düzeltmenizin üzerine yazmasını önlemek için bu şablonu arka planda otomatik olarak sabitler. Ana kaynak yazarı uyumlu resmi bir güncelleme yayımladığında sabitleme otomatik olarak kalkar.",
+            "data": {
+              "confirm_apply": "Modernleştirilmiş değişiklikleri uygula"
+            }
+          },
+          "retry_pin": {
+            "title": "Şablonu sabitlemeyi yeniden dene",
+            "description": "Yama kuruldu ancak sabitleme kaydedilemedi. Yamayı yeniden kurmadan sabitlemeyi kaydetmeyi yeniden denemek için gönderin."
+          },
+          "acknowledge": {
+            "title": "Uyumluluk Uyarısını Onayla",
+            "description": "**{name}** (`{path}`) için bu kullanımdan kaldırma uyarısını kapatıyorsunuz.\n\nBu uyarının Home Assistant {breaks_in_ha_version} sürümünde bozucu bir hataya dönüşmesi planlanmaktadır. Home Assistant'ı yeni bir sürüme güncellerseniz veya şablon dosyasını düzenlerseniz uyarı otomatik olarak yeniden değerlendirilir.",
+            "data": {
+              "confirm_acknowledge": "Bu uyarıyı şimdilik kapat"
+            }
+          },
+          "change_url": {
+            "title": "Topluluk Çatalına Geç",
+            "description": "**{name}** (`{path}`) için güncel bir topluluk çatalının (fork) URL'sini girin.\n\nMevcut otomasyonları bozmadan korumak için şablon geçerli dosya sistemi yolunda (`{relative_path}`) kalırken güncellemeler yeni URL'yi izleyecektir.",
+            "data": {
+              "url": "Topluluk Çatalı URL'si"
+            }
+          },
+          "confirm_fork": {
+            "title": "Çatal Geçişini Onayla",
+            "description": "**{name}** için çatal uyumluluğunu ve değişiklikleri inceleyin:\n\n{fork_notice}\n\n```diff\n{diff_text}\n```",
+            "data": {
+              "fork_action": "Eylem"
+            }
+          },
+          "unpin": {
+            "title": "Şablon Sabitlemesini Kaldır",
+            "description": "**{name}** (`{path}`) sabitlemesini kaldırmak istediğinizden emin misiniz?\n\nBu işlem ana kaynak yazarını ({source_url}) izlemeye geri döner ve otomatik güncellemelere izin verir.",
+            "data": {
+              "confirm_unpin": "Sabitlemeyi kaldır ve ana kaynağı izlemeye devam et"
+            }
+          }
+        },
+        "error": {
+          "missing_url": "URL gereklidir.",
+          "invalid_url": "Geçersiz veya erişilemeyen şablon URL'si.",
+          "revision_capture_failed": "Şablon dosyası inceleme için okunamadı. Lütfen tekrar deneyin.",
+          "file_changed": "Şablon dosyası değişti. Lütfen güncel sürümü yeniden inceleyin.",
+          "fork_breaking_error": "Bu çatal Home Assistant {ha_version} doğrulamasından geçemedi: {error}",
+          "confirmation_required": "Onay gereklidir.",
+          "unpin_failed": "Şablon sabitlemesi kaldırılamadı: {error}"
+        },
+        "abort": {
+          "missing_issue_data": "Gerekli şablon sorun verileri eksik.",
+          "patch_failed": "Modernizasyon yaması uygulanamadı: {error}",
+          "file_changed": "Yama uygulanmadan önce şablon dosyası değiştirildi: {error}",
+          "replacement_unverified": "Değişiklik doğrulanamadı. Güncel şablon dosyasını kontrol edin: {error}",
+          "finalize_failed": "Şablon dosyası kuruldu ancak onarım tamamlanamadı: {error}",
+          "apply_success": "Modernizasyon yaması başarıyla uygulandı ve şablon sabitlendi.",
+          "fork_applied": "Şablon izlemesi başarıyla çatala geçirildi.",
+          "unpin_failed": "Şablon sabitlemesi kaldırılamadı: {error}",
+          "unpinned_success": "Şablon sabitlemesi başarıyla kaldırıldı."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "missing_entity_id": {
+      "message": "entity_id parametresi eksik."
+    },
+    "invalid_entity": {
+      "message": "Geçersiz şablon güncelleme varlığı."
+    },
+    "not_found": {
+      "message": "Özgün şablon dosyası bulunamadı."
+    },
+    "previous_restore_recovered": {
+      "message": "Yarıda kalan bir geri yükleme tamamlandı, bu nedenle istenen geri yükleme çalıştırılmadı. Yedek numaraları değişti. Tekrar denemeden önce yedekleri kontrol edin."
+    },
+    "restore_verification_pending": {
+      "message": "Geri yükleme doğrulaması beklemede. Etkin dosya ve numaralı yedekler zaten değişmiş olabilir. Geri yüklemeyi tekrarlamayın."
+    },
+    "restore_finalization_pending": {
+      "message": "Yedek geri yüklendi. Üstveri onayı beklemede. Geri yüklemeyi tekrarlamayın."
+    },
+    "success": {
+      "message": "Yedek başarıyla geri yüklendi."
+    },
+    "missing_backup": {
+      "message": "Yedek dosyası eksik. Önceki güncelleme sırasında yedek oluşturulmamış olabilir."
+    },
+    "invalid_version": {
+      "message": "Geçersiz yedek sürümü {version}. 1 ile {max_backups} arasında olmalıdır."
+    },
+    "system_error": {
+      "message": "Geri yükleme sırasında sistem hatası: {error}"
+    },
+    "missing_url": {
+      "message": "URL parametresi eksik."
+    },
+    "no_coordinator": {
+      "message": "Etkin koordinatör bulunamadı. Lütfen entegrasyon kurulumunu kontrol edin."
+    },
+    "confirmation_required": {
+      "message": "Harici kaynaklardan içe aktarma açık onay gerektirir. Lütfen 'Onayla' kutusunu işaretleyin."
+    },
+    "unsupported_source": {
+      "message": "Desteklenmeyen kaynak. Yalnızca GitHub, GitHub Gist, Home Assistant Community, GitLab, Codeberg, Bitbucket ve doğrudan YAML bağlantıları desteklenir."
+    },
+    "import_path_conflict": {
+      "message": "Bu ada sahip bir şablon farklı bir kaynaktan ({existing_url}) zaten mevcut. Çakışmaları önlemek için lütfen önce onu kaldırın."
+    },
+    "invalid_content_type": {
+      "message": "Geçersiz içerik türü: {content_type}. text/plain veya YAML bekleniyordu."
+    },
+    "invalid_yaml": {
+      "message": "İçe aktarılan dosya geçerli bir YAML şablonu değil."
+    },
+    "empty_blueprint_content": {
+      "message": "Boş içerik alındı"
+    },
+    "fetch_blueprint_error": {
+      "message": "Getirme Hatası: {error}"
+    },
+    "unsafe_blueprint_url": {
+      "message": "Güvensiz URL: {url}"
+    },
+    "unsafe_blueprint_path": {
+      "message": "Hedef yol güvensiz: {path}"
+    },
+    "blueprint_validation_error": {
+      "message": "Doğrulama Hatası: {error}"
+    },
+    "import_invalid_source_type": {
+      "message": "Geçersiz source_url türü: {type}. Metin (string) bekleniyordu."
+    }
+  },
+  "common": {
+    "auto_update_title": "Blueprints Updater: Otomatik Güncellendi",
+    "auto_update_message": "Aşağıdaki şablonlar otomatik olarak güncellendi:\n\n{blueprints}",
+    "update_available_short": "Güncelleme mevcut",
+    "update_available": "{source_url} adresinden güncelleme mevcut",
+    "update_safety_message": "Güvenlik İpucu: Gerekirse geri dönebilmek için güncellemeleri kurmadan önce yedekleme seçeneğini etkinleştirmeniz önerilir.",
+    "backup_automatic_notice": "Güvenlik Notu: Gerekirse geri dönebilmek için güncellemeden önce otomatik olarak yerel bir yedek oluşturulacaktır.",
+    "usage_warning": "Uyarı: Bu güncelleme [{count} çalışan {domain}]({usage_url}) varlığını etkileyecektir.",
+    "up_to_date": "Güncel",
+    "install_error": "Şablon kurulamıyor: {error}. Uzak dosyada hatalar var ve güvenle uygulanamıyor.",
+    "invalid_blueprint": "Geçersiz şablon: 'blueprint' kök anahtarı eksik",
+    "incompatible": "Uyumsuz: {errors}",
+    "validation_error": "Doğrulama Hatası: {error}",
+    "empty_content": "Boş içerik alındı",
+    "yaml_syntax_error": "YAML Söz Dizimi Hatası: {error}",
+    "fetch_error": "Getirme Hatası: {error}",
+    "processing_error": "İşleme Hatası: {error}",
+    "auto_update_failed": "Otomatik güncelleme başarısız: {error}",
+    "unsafe_url": "Güvensiz URL: {url}",
+    "unsafe_path": "Hedef yol güvensiz: {path}",
+    "content_missing": "Şablon içeriği eksik veya alınamadı",
+    "git_diff_title": "Kod Değişiklikleri (Git Diff)",
+    "semantic_sync_notice": "Bu şablon anlamsal olarak özdeş ancak yeni standart biçimlendirmeye (ör. satır sonu normalizasyonu, üstveri ekleme) uyum için yapısal güncelleme gerektiriyor.",
+    "breaking_risks_title": "[UYARI] OLASI BOZUCU DEĞİŞİKLİKLER",
+    "auto_update_blocked_by_breaking_change": "Algılanan bozucu değişiklikler nedeniyle {name} için otomatik güncelleme engellendi",
+    "risk_new_mandatory": "Yeni zorunlu girdi {input} eklendi.",
+    "risk_missing_input": "{entity} varlığında yeni sürümün gerektirdiği zorunlu {input} girdisi eksik.",
+    "risk_removed_input": "{input} girdisi kaldırıldı ancak şu anda {count} varlık tarafından kullanılıyor.",
+    "risk_selector_mismatch": "{input} için seçici türü değişti: {old_type} -> {new_type} ({count} varlığı etkiler).",
+    "risk_selector_config_changed": "{input} ({type} seçicisi) için seçici seçenekleri/filtreleri değişti ({count} varlığı etkiler).",
+    "risk_validation_failed_blueprint": "Yeni şablon içeriği geçersiz: {error}",
+    "risk_unknown": "Bilinmeyen risk",
+    "risk_compatibility": "{entity} için Uyumluluk Hatası: {error}",
+    "risk_system_error": "Sistem hatası: {error}",
+    "breaking_risks_report": "Önlem olarak {name} için otomatik güncelleme engellendi. Algılanan riskler:\n{risks}\n\nDevam etmek istiyorsanız lütfen bu değişiklikleri inceleyip elle kurun.",
+    "auto_update_blocked_by_system_error": "Uyumluluk denetimi sırasında beklenmeyen bir hata nedeniyle {name} için otomatik güncelleme duraklatıldı.",
+    "withdrawn_blueprint_error": "Şablon kaynağı artık kullanılamıyor: {error}",
+    "take_control_tip": "İpucu: Silmeden önce bu şablona bağlı otomasyonların, betiklerin veya şablon varlıklarının tamamen yerel olması için 'Kontrolü Ele Al' seçeneğini kullanabilirsiniz."
+  }
+}
