@@ -70,12 +70,13 @@ _VENVS_ROOT = os.path.join(_REPO_ROOT, ".venvs")
 _VENV_DEPENDENCY_MARKER = ".blueprints_updater_test_dependencies.json"
 
 _AIODNS_PACKAGE = "aiodns"
+_HABLUETOOTH_PACKAGE = "habluetooth"
 # Home Assistant pins httpx even where httpx2 is the runtime engine because
 # libraries such as respx still depend on it. Keep that pin, and install the
 # HTTP/2 dependency separately instead of relying on the legacy [http2] extra.
 _HTTPX_PACKAGE = "httpx"
 _HTTP2_PACKAGE = "h2"
-_HA_CONSTRAINED_TEST_DEPS = (_AIODNS_PACKAGE, _HTTPX_PACKAGE)
+_HA_CONSTRAINED_TEST_DEPS = (_AIODNS_PACKAGE, _HABLUETOOTH_PACKAGE, _HTTPX_PACKAGE)
 _REQUIRED_TEST_DEPS = (
     *_HA_CONSTRAINED_TEST_DEPS,
     _HTTP2_PACKAGE,
