@@ -85,7 +85,7 @@ def test_resolve_test_dependency_versions_pins_httpx_and_installs_h2(
 
     def fake_required_version(ha_ver: str, package_name: str) -> str:
         assert ha_ver == "2026.11.0b5"
-        return {"aiodns": "4.0.4", "httpx": "0.28.1"}[package_name]
+        return {"aiodns": "4.0.4", "habluetooth": "7.1.2", "httpx": "0.28.1"}[package_name]
 
     monkeypatch.setattr(
         validate_compatibility,
@@ -100,10 +100,12 @@ def test_resolve_test_dependency_versions_pins_httpx_and_installs_h2(
 
     assert resolved == {
         "aiodns": "4.0.4",
+        "habluetooth": "7.1.2",
         "httpx": "0.28.1",
         "pytest-homeassistant": "2026.11.0b5",
     }
     required = validate_compatibility._required_test_deps(resolved)
+    assert "habluetooth==7.1.2" in required
     assert "httpx==0.28.1" in required
     assert "h2" in required
     harness_deps = [
