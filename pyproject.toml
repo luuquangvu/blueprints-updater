@@ -64,6 +64,9 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+filterwarnings = [
+  'error::DeprecationWarning:custom_components\.blueprints_updater(\.|$)'
+]
 addopts = [
   "-p",
   "no:respx",

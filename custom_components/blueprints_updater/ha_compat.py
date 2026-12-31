@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import contextvars
 import importlib
+import inspect
 from collections.abc import Awaitable, Callable
 from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
+from homeassistant.components.template import config as template_config
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.storage import Store as HAStore
 
 from .const import CURRENT_HASH_ALGORITHM_VERSION, STORAGE_KEY_HASH_ALGORITHM_VERSION
@@ -59,6 +63,24 @@ if TYPE_CHECKING:
 else:
     httpx, httpcore = _active_http_libraries()
     vol = _import_first("probatio", "voluptuous")
+
+
+async def async_validate_template_config(hass: HomeAssistant, config: dict[str, object]) -> object:
+    """Validate one template section without reporting setup errors to the user."""
+    validate_section = getattr(template_config, "async_validate_config_section", None)
+    if validate_section is not None:
+        return await validate_section(hass, config)
+
+    # Core 2027.1 inlines these steps in async_validate_config. The whole-domain
+    # validator logs and consumes invalid sections instead of propagating errors.
+    resolve = getattr(template_config, "_async_resolve_template_config", None)
+    validate = getattr(template_config, "_async_validate_triggers_and_conditions", None)
+    if not inspect.iscoroutinefunction(resolve) or not inspect.iscoroutinefunction(validate):
+        raise HomeAssistantError("Home Assistant template section validators are unavailable")
+    section = await resolve(hass, config)
+    await validate(hass, section)
+    return section
+
 
 # Per-task write confirmation for Store saves. A plain instance flag is
 # shared by every concurrent save, so one save finishing could make a

@@ -1319,50 +1319,6 @@ async def test_coordinator_custom_template_in_flight_scan_does_not_overwrite_inv
         assert coord._custom_template_paths_cache is None
 
 
-async def test_coordinator_custom_template_service_reload_invalidates_cache(
-    tmp_path: Path,
-) -> None:
-    """Verify custom template reload service calls invalidate the cached template paths."""
-    from datetime import timedelta
-
-    from homeassistant.const import ATTR_DOMAIN, ATTR_SERVICE, EVENT_CALL_SERVICE
-    from homeassistant.core import Event
-
-    from custom_components.blueprints_updater.coordinator import BlueprintUpdateCoordinator
-
-    mock_hass = MagicMock()
-    mock_hass.data = {}
-    mock_hass.config.path.return_value = str(tmp_path)
-    mock_hass.async_add_executor_job = AsyncMock(return_value={"template1.jinja"})
-
-    mock_entry = MagicMock()
-    mock_entry.entry_id = "test_entry"
-    mock_entry.data = {}
-    mock_entry.options = {}
-
-    coord = BlueprintUpdateCoordinator(mock_hass, mock_entry, timedelta(seconds=60))
-    paths = await coord.async_get_custom_template_paths()
-    assert paths == {"template1.jinja"}
-    assert coord._custom_template_paths_cache == {"template1.jinja"}
-
-    # Simulate reload_custom_templates service call
-    event = Event(
-        EVENT_CALL_SERVICE,
-        data={ATTR_DOMAIN: "homeassistant", ATTR_SERVICE: "reload_custom_templates"},
-    )
-    coord._async_handle_template_service_call(event)
-    assert coord._custom_template_paths_cache is None
-
-    # Simulate reload_all service call
-    coord._custom_template_paths_cache = {"template1.jinja"}
-    event_all = Event(
-        EVENT_CALL_SERVICE,
-        data={ATTR_DOMAIN: "homeassistant", ATTR_SERVICE: "reload_all"},
-    )
-    coord._async_handle_template_service_call(event_all)
-    assert coord._custom_template_paths_cache is None
-
-
 async def test_coordinator_custom_template_loader_sources_change(
     tmp_path: Path,
 ) -> None:

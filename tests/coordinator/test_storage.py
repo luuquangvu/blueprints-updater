@@ -1063,7 +1063,7 @@ async def test_store_shim_confirms_completed_backend_write(coordinator, monkeypa
 
 @pytest.mark.asyncio
 async def test_store_shim_unconfirmed_when_backend_write_fails(coordinator, monkeypatch):
-    """A failed backend write leaves the flag False despite HA swallowing the error."""
+    """Preserve Core's error behavior and never confirm a failed backend write."""
     store = _make_shim_store(coordinator, "shim_failed_write")
 
     async def _fail_write(self, *args):
@@ -1071,8 +1071,16 @@ async def test_store_shim_unconfirmed_when_backend_write_fails(coordinator, monk
         raise WriteError("disk full")
 
     monkeypatch.setattr(HAStore, "_async_write_data", _fail_write)
+    # Core 2027.1 propagates WriteError; earlier releases logged it internally.
+    core_store = HAStore(coordinator.hass, 2, "core_failed_write")
     store.last_write_succeeded = True
-    await store.async_save({"metadata": {}})
+    try:
+        await core_store.async_save({"metadata": {}})
+    except WriteError:
+        with pytest.raises(WriteError, match="disk full"):
+            await store.async_save({"metadata": {}})
+    else:
+        await store.async_save({"metadata": {}})
     assert store.last_write_succeeded is False
 
 

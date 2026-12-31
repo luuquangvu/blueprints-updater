@@ -801,6 +801,40 @@ def test_published_versions_descending_filters_and_orders(
     )
 
 
+def test_yanked_releases_are_excluded_from_latest_and_harness_matching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Keep a mixed release eligible while rejecting fully yanked releases."""
+    releases: dict[str, object] = {
+        "2027.1.0b1": [{"yanked": True}],
+        "2027.1.0b0": [{"yanked": True}, {"yanked": False}],
+    }
+    payload = {"releases": releases}
+    latest = validate_compatibility._newest_published_version(payload, "homeassistant")
+    assert latest == "2027.1.0b0"
+
+    _mock_remote_responses(
+        monkeypatch,
+        {
+            validate_compatibility._PYPI_NEW_TEST_HARNESS_JSON_URL: _json_text(
+                {
+                    **_make_releases_payload("2027.1.0b1", "2027.1.0b0"),
+                    "info": {
+                        "version": "2027.1.0b1",
+                        "requires_dist": ["homeassistant==2027.1.0b1"],
+                    },
+                }
+            ),
+            validate_compatibility._PYPI_NEW_TEST_HARNESS_VERSION_JSON_URL_TEMPLATE.format(
+                version="2027.1.0b0"
+            ): _json_text({"info": {"requires_dist": ["homeassistant==2027.1.0b0"]}}),
+        },
+    )
+    assert validate_compatibility._matched_pair_for_package(
+        validate_compatibility._NEW_TEST_HARNESS_PACKAGE, releases
+    ) == ("2027.1.0b0", "2027.1.0b0")
+
+
 def test_published_versions_descending_raises_when_all_labels_rejected() -> None:
     """Raise ValueError when all published releases have rejected version labels."""
     payload = _make_releases_payload("0.13.9+local", "0.13.8-rc1")

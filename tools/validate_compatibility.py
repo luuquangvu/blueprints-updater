@@ -740,6 +740,13 @@ def _format_cmd_str(cmd: object) -> str:
     return str(cmd)
 
 
+def _has_available_artifact(artifacts: object) -> bool:
+    """Require at least one PyPI file that has not been yanked."""
+    return isinstance(artifacts, list) and any(
+        isinstance(file, dict) and not file.get("yanked", False) for file in artifacts
+    )
+
+
 def _published_versions_descending(payload: object, package_name: str) -> list[str]:
     """Return all valid published versions sorted in descending order."""
     if not isinstance(payload, dict) or not isinstance(
@@ -749,7 +756,7 @@ def _published_versions_descending(payload: object, package_name: str) -> list[s
         raise ValueError(f"PyPI metadata for {package_name} has no releases object")
     published_versions: list[tuple[Version, str]] = []
     for raw_version, artifacts in releases.items():
-        if not isinstance(raw_version, str) or not isinstance(artifacts, list) or not artifacts:
+        if not isinstance(raw_version, str) or not _has_available_artifact(artifacts):
             continue
         try:
             published_versions.append((Version(raw_version), raw_version))
@@ -890,8 +897,7 @@ def _ha_release_is_published(ha_releases: dict[str, object], ha_version: str) ->
     """Return whether Home Assistant metadata has a matching published artifact."""
     return any(
         isinstance(rel_ver, str)
-        and isinstance(rel_artifacts, list)
-        and rel_artifacts
+        and _has_available_artifact(rel_artifacts)
         and not versions_differ(rel_ver, ha_version)
         for rel_ver, rel_artifacts in ha_releases.items()
     )
