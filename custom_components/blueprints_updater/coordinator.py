@@ -54,9 +54,6 @@ from homeassistant.components.script.config import (
 from homeassistant.components.script.config import (
     async_validate_config_item as async_validate_script_config,
 )
-from homeassistant.components.template.config import (
-    async_validate_config_section as async_validate_template_config,
-)
 from homeassistant.components.template.helpers import blueprint_in_template
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
@@ -207,7 +204,7 @@ from .file_store import (
     FileRevisionPrecondition,
     FileTransactionResult,
 )
-from .ha_compat import Store, httpx, vol
+from .ha_compat import Store, async_validate_template_config, httpx, vol
 from .network import (
     async_resolve_public_addresses,
     get_guarded_async_client,

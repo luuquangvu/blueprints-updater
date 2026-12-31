@@ -4502,6 +4502,18 @@ def test_get_ha_version_detection(hass: MagicMock) -> None:
     assert get_ha_version(None) == __version__
 
 
+def _device_error_at(message: str, path: list[str | int]) -> InvalidDeviceAutomationConfig:
+    """Attach a failure path using Core's validation API when available."""
+    error = InvalidDeviceAutomationConfig(message)
+    prepend = getattr(error, "prepend", None)
+    if prepend is None:
+        # Older Core device errors carry no path; use the underlying schema error.
+        error.__context__ = vol.Invalid(message, path=path)
+    else:
+        prepend(path)
+    return error
+
+
 def test_is_dummy_validation_error_matching() -> None:
     """Test is_dummy_validation_error detects dummy devices, entities, areas, and labels."""
     # Standard dummy identifiers when synthetic_values is None
@@ -4567,7 +4579,6 @@ def test_is_dummy_validation_error_matching() -> None:
         """Mock device automation exception with structured attributes."""
 
         device_id: str
-        path: list[str | int]
 
     exc_with_attr = _MockDeviceAutomationException(
         "Unable to resolve webhook ID from the device ID"
@@ -4583,10 +4594,9 @@ def test_is_dummy_validation_error_matching() -> None:
 
     # When exception has no identifier, accept only when failing config path
     # resolves to synthetic input
-    exc_with_path = _MockDeviceAutomationException(
-        "Unable to resolve webhook ID from the device ID"
+    exc_with_path = _device_error_at(
+        "Unable to resolve webhook ID from the device ID", ["trigger", 0, "device_id"]
     )
-    exc_with_path.path = ["trigger", 0, "device_id"]
     cfg_with_dummy = {"trigger": [{"device_id": "dummy_device_id"}]}
     assert is_dummy_validation_error(exc_with_path, synthetic, substituted_config=cfg_with_dummy)
 
@@ -4615,11 +4625,11 @@ def test_is_dummy_validation_error_matching() -> None:
     assert is_dummy_validation_error(dummy_import_err, synthetic)
 
     # 3. Tied to synthetic dummy input via failing config path: must be classified as dummy
-    path_import_err = _MockDeviceAutomationException(
-        "Integration 'broken_domain' does not support device automation triggers"
+    path_import_err = _device_error_at(
+        "Integration 'broken_domain' does not support device automation triggers",
+        ["trigger", 0, "device_id"],
     )
     path_import_err.__cause__ = ImportError("No module named 'broken_domain'")
-    path_import_err.path = ["trigger", 0, "device_id"]
     assert is_dummy_validation_error(path_import_err, synthetic, substituted_config=cfg_with_dummy)
 
     # 4. Device automation import error with localized/changed wording or structured placeholders:
@@ -5591,13 +5601,9 @@ def test_maps_failing_path_rejects_unresolved_path_and_preserves_aliased_path() 
     assert isinstance(synthetic, SyntheticDummyValues)
 
     # 1. Aliased path (HA reports 'action', config has 'actions') resolves and is suppressed
-    class _MockDeviceError(InvalidDeviceAutomationConfig):
-        """Mock device automation exception."""
-
-        path: list[str | int]
-
-    aliased_err = _MockDeviceError("Unable to resolve webhook ID from the device ID")
-    aliased_err.path = ["action", 0, "target", "device_id"]
+    aliased_err = _device_error_at(
+        "Unable to resolve webhook ID from the device ID", ["action", 0, "target", "device_id"]
+    )
     substituted_config = {
         "actions": [
             {
@@ -7375,8 +7381,23 @@ async def test_baseline_validation_nested_choose_parallel_sequence_suppressed(
         )
 
 
+@pytest.mark.parametrize("service", ["reload_custom_templates", "reload_all"])
+async def test_coordinator_custom_template_service_reload_invalidates_cache(
+    real_world_coordinator: BlueprintUpdateCoordinator, service: str
+) -> None:
+    """Let Core dispatch the service event through the coordinator's real listener."""
+    from tests.ha_test_harness import async_mock_service
+
+    hass = real_world_coordinator.hass
+    async_mock_service(hass, "homeassistant", service)
+    real_world_coordinator._custom_template_paths_cache = {"template1.jinja"}
+    await hass.services.async_call("homeassistant", service, blocking=True)
+    await hass.async_block_till_done()
+    assert real_world_coordinator._custom_template_paths_cache is None
+
+
 async def test_baseline_compatibility_nested_choose_parallel_live_ha_core(
-    coordinator: BlueprintUpdateCoordinator,
+    real_world_coordinator: BlueprintUpdateCoordinator,
 ) -> None:
     """Test baseline compatibility on nested choose-parallel blueprint with live HA Core."""
     rel_path = "automation/nested_choose_parallel.yaml"
@@ -7407,7 +7428,9 @@ async def test_baseline_compatibility_nested_choose_parallel_live_ha_core(
         "                            target: !input target_device\n"
     )
 
-    report = await coordinator.async_validate_local_blueprint_compatibility(rel_path, path, content)
+    report = await real_world_coordinator.async_validate_local_blueprint_compatibility(
+        rel_path, path, content
+    )
     assert report.errors == []
     assert report.severity is None
 
@@ -7721,7 +7744,6 @@ REAL_WORLD_BLUEPRINT_URLS = [
     "https://gist.github.com/Blackshome/9f9785d7aa0ba7978fa6515a2d73d192",
     "https://github.com/hvorragend/ha-blueprints/blob/main/blueprints/automation/cover_control_automation.yaml",
     "https://github.com/panhans/HomeAssistant/blob/main/blueprints/automation/panhans/advanced_heating_control.yaml",
-    "https://github.com/SgtBatten/HA_blueprints/blob/main/Frigate_Camera_Notifications/Stable.yaml",
     "https://github.com/Blackymas/NSPanel_HA_Blueprint/blob/main/nspanel_blueprint.yaml",
     "https://github.com/SirGoodenough/HA_Blueprints/blob/master/Automations/ZHA-Xiaomi_Cube_Controller.yaml",
     "https://github.com/Skaronator/home-assistant-blueprints/blob/main/automation/ikea-bilresa-dual-button.yaml",

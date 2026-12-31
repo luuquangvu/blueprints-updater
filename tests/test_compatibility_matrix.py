@@ -801,6 +801,19 @@ def test_published_versions_descending_filters_and_orders(
     )
 
 
+def test_yanked_releases_are_excluded_from_latest_and_harness_matching() -> None:
+    """Keep a mixed release eligible while rejecting fully yanked releases."""
+    releases: dict[str, object] = {
+        "2027.1.0b1": [{"yanked": True}],
+        "2027.1.0b0": [{"yanked": True}, {"yanked": False}],
+    }
+    payload = {"releases": releases}
+    latest = validate_compatibility._newest_published_version(payload, "homeassistant")
+    assert latest == "2027.1.0b0"
+    assert not validate_compatibility._ha_release_is_published(releases, "2027.1.0b1")
+    assert validate_compatibility._ha_release_is_published(releases, "2027.1.0b0")
+
+
 def test_published_versions_descending_raises_when_all_labels_rejected() -> None:
     """Raise ValueError when all published releases have rejected version labels."""
     payload = _make_releases_payload("0.13.9+local", "0.13.8-rc1")

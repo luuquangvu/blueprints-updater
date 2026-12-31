@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import pytest
-from homeassistant.components.update import SERVICE_INSTALL
+from homeassistant.components import update
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 
@@ -106,9 +106,10 @@ async def test_full_update_lifecycle(
     assert state is not None
     assert state.state == "on"
 
+    update_service = getattr(update, "UpdateService", None)
     await hass.services.async_call(
         "update",
-        SERVICE_INSTALL,
+        update_service.INSTALL if update_service is not None else "install",
         {"entity_id": entity_id},
         blocking=True,
     )

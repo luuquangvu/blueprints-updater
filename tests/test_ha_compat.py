@@ -1,10 +1,63 @@
 """Tests for Home Assistant compatibility imports."""
 
+import inspect
 from types import ModuleType
 
 import pytest
+from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 
 from custom_components.blueprints_updater import ha_compat
+
+
+def test_core_storage_write_hook() -> None:
+    """Detect changes to the private hook used to confirm durable writes."""
+    write = ha_compat.HAStore._async_write_data
+    assert inspect.iscoroutinefunction(write)
+    assert tuple(inspect.signature(write).parameters) in {
+        ("self", "path", "data"),
+        ("self", "data"),
+    }
+
+
+def test_core_template_validators() -> None:
+    """Verify the active Core helpers still accept the section validator's arguments."""
+    module = ha_compat.template_config
+    names = (
+        ("async_validate_config_section",)
+        if hasattr(module, "async_validate_config_section")
+        else ("_async_resolve_template_config", "_async_validate_triggers_and_conditions")
+    )
+    for name in names:
+        helper = getattr(module, name)
+        assert inspect.iscoroutinefunction(helper), name
+        assert tuple(inspect.signature(helper).parameters) == ("hass", "config"), name
+
+
+async def test_template_section_validation(hass: HomeAssistant) -> None:
+    """Check that Core returns one resolved section and propagates schema errors."""
+    section = await ha_compat.async_validate_template_config(
+        hass, {"sensor": [{"name": "Test", "state": "42"}]}
+    )
+    assert isinstance(section, dict)
+    assert "sensor" in section
+    with pytest.raises(ha_compat.vol.Invalid):
+        await ha_compat.async_validate_template_config(hass, {"invalid_platform": []})
+    # Only the event trigger platform checks for event_type. A schema-only
+    # fallback would silently accept this section.
+    with pytest.raises(ha_compat.vol.Invalid, match="event_type"):
+        await ha_compat.async_validate_template_config(
+            hass, {"trigger": [{"platform": "event"}], "sensor": [{"name": "Test", "state": "42"}]}
+        )
+
+
+async def test_template_helper_drift(hass: HomeAssistant, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Reject incomplete validation if Core removes a required helper."""
+    module = ha_compat.template_config
+    monkeypatch.delattr(module, "async_validate_config_section", raising=False)
+    monkeypatch.delattr(module, "_async_validate_triggers_and_conditions", raising=False)
+    with pytest.raises(HomeAssistantError, match="validators are unavailable"):
+        await ha_compat.async_validate_template_config(hass, {})
 
 
 def test_active_http_libraries_follow_legacy_ha_factory(
