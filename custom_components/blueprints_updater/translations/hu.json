@@ -1,0 +1,368 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Blueprints Updater beállítása",
+        "description": "Beállítod a Blueprints Updatert? Átvizsgálja a helyi tervrajzokat, és frissítéseket keres hozzájuk.",
+        "data": {
+          "auto_update": "Automatikus frissítés bekapcsolása",
+          "check_compatibility": "Tervrajzok kompatibilitásának ellenőrzése",
+          "update_interval": "Frissítési gyakoriság (óra)",
+          "filter_mode": "Szűrési mód",
+          "selected_blueprints": "Tervrajzok (nem kötelező)",
+          "max_backups": "Megőrzött biztonsági mentések száma"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "A Blueprints Updaterből csak egy példány állítható be."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Beállítások",
+        "description": "A Blueprints Updater működésének beállítása.",
+        "data": {
+          "auto_update": "Automatikus frissítés bekapcsolása",
+          "check_compatibility": "Tervrajzok kompatibilitásának ellenőrzése",
+          "update_interval": "Frissítési gyakoriság (óra)",
+          "filter_mode": "Szűrési mód",
+          "selected_blueprints": "Kiválasztott tervrajzok",
+          "max_backups": "Megőrzött biztonsági mentések száma"
+        }
+      }
+    }
+  },
+  "selector": {
+    "filter_mode": {
+      "options": {
+        "all": "Összes frissítése",
+        "whitelist": "Engedélylista (csak a kiválasztott tervrajzokat frissíti)",
+        "blacklist": "Tiltólista (a kiválasztott tervrajzokat nem frissíti)"
+      }
+    },
+    "repair_risk_action": {
+      "options": {
+        "proceed": "Frissítés folytatása (biztonsági mentéssel)",
+        "different_url": "Másik URL megadása",
+        "stop_tracking": "Megszakítás és a követés leállítása"
+      }
+    },
+    "repair_incompatible_action": {
+      "options": {
+        "auto_fix": "Korszerűsítő javítás áttekintése és alkalmazása (automatikus javítás)",
+        "acknowledge": "Figyelmeztetés tudomásulvétele és elrejtése",
+        "change_url": "Követés átállítása egy közösségi változatra (fork)",
+        "unpin": "Tervrajz rögzítésének feloldása és az eredeti forrás követésének folytatása"
+      }
+    },
+    "repair_fork_action": {
+      "options": {
+        "proceed": "Frissítés folytatása a forkból",
+        "auto_fix": "Átállás erre a forkra és az automatikus javítás alkalmazása",
+        "different_url": "Másik URL megadása"
+      }
+    }
+  },
+  "entity": {
+    "update": {
+      "blueprint": {
+        "name": "{name}"
+      }
+    }
+  },
+  "services": {
+    "reload": {
+      "name": "Tervrajzok újratöltése",
+      "description": "Új fájlokat keres a helyi tervrajzok között, és azonnal ellenőrzi a frissítéseket."
+    },
+    "restore_blueprint": {
+      "name": "Tervrajz visszaállítása",
+      "description": "Visszaállít egy tervrajzot egy számozott biztonsági mentésből (.bak.1, .bak.2 stb.), ha van ilyen.",
+      "fields": {
+        "entity_id": {
+          "name": "Tervrajz entitása",
+          "description": "A visszaállítandó tervrajz frissítési entitása."
+        },
+        "version": {
+          "name": "Biztonsági mentés sorszáma",
+          "description": "Melyik biztonsági mentést állítsa vissza (1 = legújabb, 2 = régebbi stb.)"
+        }
+      }
+    },
+    "update_all": {
+      "name": "Összes tervrajz frissítése",
+      "description": "Egyszerre letölti és telepíti az összes elérhető tervrajzfrissítést.",
+      "fields": {
+        "backup": {
+          "name": "Biztonsági mentés készítése",
+          "description": "Felülírás előtt számozott biztonsági mentést készít minden frissített tervrajzról."
+        }
+      }
+    },
+    "import_blueprint": {
+      "name": "Tervrajz importálása",
+      "description": "Letölt és telepít egy tervrajzot egy URL-ről.",
+      "fields": {
+        "url": {
+          "name": "Tervrajz URL-je",
+          "description": "A tervrajz URL-je. Lehet közvetlen YAML-hivatkozás vagy egy szolgáltató címe (GitHub, GitHub Gist, Home Assistant Community, GitLab, Codeberg, Bitbucket)."
+        },
+        "confirm": {
+          "name": "Külső forrás megerősítése",
+          "description": "Külső vagy nem ellenőrzött forrásból való importáláshoz kötelező jóváhagyni."
+        }
+      }
+    }
+  },
+  "issues": {
+    "withdrawn_blueprint": {
+      "title": "A tervrajz forrása már nem érhető el: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Visszavont tervrajz rendezése",
+            "description": "A(z) {name} ({path}) tervrajzot visszavonták innen: {source_url}. Mit szeretnél tenni?",
+            "menu_options": {
+              "change_url": "Forrás URL-jének módosítása",
+              "stop_tracking": "Helyi példány megtartása és a követés leállítása",
+              "delete_blueprint": "Tervrajz törlése"
+            }
+          },
+          "change_url": {
+            "title": "Forrás URL-jének módosítása",
+            "description": "Add meg a(z) {name} ({path}) új forrásának URL-jét.",
+            "data": {
+              "url": "Tervrajz új URL-je"
+            }
+          },
+          "confirm_risks": {
+            "title": "Változások áttekintése",
+            "description": "Nézd át a(z) {name} változásait:\n\n{risk_report}\n\nHogyan szeretnéd folytatni?",
+            "data": {
+              "risk_action": "Művelet"
+            }
+          },
+          "delete_blueprint": {
+            "title": "Tervrajz törlése",
+            "description": "Biztosan törlöd ezt: {name} ({path})?\n\nJelenleg {usage_count} entitás használja: {entities}.{take_control_tip}",
+            "data": {
+              "confirm_delete_in_use": "A törlés miatt a felsorolt entitások működése megszakadhat. Ha közben újabb használat derül ki, azt külön meg kell erősíteni."
+            }
+          }
+        },
+        "error": {
+          "missing_url": "Az URL megadása kötelező.",
+          "invalid_url": "A tervrajz URL-je érvénytelen vagy nem érhető el.",
+          "confirmation_required": "A tervrajz törléséhez megerősítés szükséges.",
+          "usage_discovery_failed": "Nem sikerült megállapítani, mi használja a tervrajzot. Próbáld újra.",
+          "backup_recovery_failed": "A tervrajz néhány biztonsági mentését nem sikerült helyreállítani. Küldd el újra a helyreállítás megismétléséhez.",
+          "revision_capture_failed": "A tervrajz fájlját nem sikerült beolvasni az áttekintéshez. Próbáld újra.",
+          "file_changed": "A tervrajz fájlja megváltozott. Nézd át a jelenlegi fájlt, és erősítsd meg újra."
+        },
+        "abort": {
+          "missing_issue_data": "Hiányoznak a tervrajz hibájának szükséges adatai.",
+          "patch_failed": "Nem sikerült módosítani a tervrajz forrásának URL-jét: {error}",
+          "file_changed": "A tervrajz fájlja megváltozott, mielőtt a javítás befejeződött volna: {error}",
+          "delete_failed": "Nem sikerült törölni a tervrajzot: {path}",
+          "deletion_unconfirmed": "A tervrajz valószínűleg már nincs meg, de a törlést nem sikerült megerősíteni: {path}",
+          "backup_verification_failed": "A törlés leállt, mert a(z) {path} biztonsági mentéseit nem sikerült ellenőrizni. Próbáld újra.",
+          "delete_recovery_failed": "A törlés utáni helyreállítás nem sikerült, a tervrajz fájlja továbbra is hiányzik: {path}",
+          "delete_recovery_unknown": "Nem sikerült megerősíteni, hogy a tervrajz fájlja helyreállt. Ellenőrizd a fájlt itt: {path}.",
+          "delete_recovery_failed_preserved": "Az újratöltés helyreállítási adatait nem sikerült menteni ehhez: {path}. Ellenőrizd a tervrajz fájlját.",
+          "delete_cleanup_failed": "A tervrajz törölve, de a biztonsági mentések eltávolítását nem sikerült megerősíteni: {path}",
+          "backup_cleanup_failed": "A biztonsági mentések eltávolítását nem sikerült megerősíteni. Lehet, hogy néhány mentés már törlődött: {path}",
+          "replacement_unverified": "Nem sikerült ellenőrizni a cserét. Ellenőrizd a tervrajz jelenlegi fájlját: {error}",
+          "finalize_failed": "A tervrajz fájlja telepítve van, de a javítást nem sikerült befejezni: {error}"
+        }
+      }
+    },
+    "incompatible_blueprint": {
+      "title": "A tervrajz nem kompatibilis a Home Assistanttal: {name}",
+      "fix_flow": {
+        "step": {
+          "init": {
+            "title": "Nem kompatibilis tervrajz rendezése",
+            "description": "A(z) **{name}** (`{path}`) tervrajz nem teljesen kompatibilis a Home Assistant {ha_version} verziójával.\n\n**A hiba részletei:**\n{error_summary}\n\n**Érintett entitások:**\n{affected_entities}\n\n**Források:**\n{resource_links}\n\n**Diagnosztikai jelentés:**\n```markdown\n{diagnostic_snippet}\n```\n\nHogyan szeretnéd folytatni?",
+            "menu_options": {
+              "auto_fix": "Korszerűsítő javítás áttekintése és alkalmazása (automatikus javítás)",
+              "acknowledge": "Figyelmeztetés tudomásulvétele és elrejtése",
+              "change_url": "Követés átállítása egy közösségi változatra (fork)",
+              "unpin": "Tervrajz rögzítésének feloldása és az eredeti forrás követésének folytatása"
+            }
+          },
+          "auto_fix": {
+            "title": "Korszerűsítő javítás előnézete",
+            "description": "Nézd át a(z) **{name}** (`{path}`) javasolt korszerűsítő változásait.\n\n{patch_notice}\n\n```diff\n{diff_text}\n```\n\nA javítás alkalmazásakor `.bak.1` biztonsági mentés készül, és a tervrajz a háttérben automatikusan rögzítve lesz, hogy egy hibás külső frissítés ne írja felül a javítást. Amint az eredeti szerző hivatalos, kompatibilis frissítést ad ki, a rögzítés automatikusan feloldódik.",
+            "data": {
+              "confirm_apply": "Korszerűsítő változások alkalmazása"
+            }
+          },
+          "retry_pin": {
+            "title": "Tervrajz rögzítésének megismétlése",
+            "description": "A javítás telepítve van, de a rögzítést nem sikerült menteni. Küldd el a rögzítés újbóli mentéséhez; a javítást nem telepíti újra."
+          },
+          "acknowledge": {
+            "title": "Kompatibilitási figyelmeztetés tudomásulvétele",
+            "description": "Elrejted a(z) **{name}** (`{path}`) elavulási figyelmeztetését.\n\nEz a Home Assistant {breaks_in_ha_version} verziójától már működést gátló hiba lesz. Ha új verzióra frissíted a Home Assistantot, vagy módosítod a tervrajz fájlját, a figyelmeztetés automatikusan újraértékelődik.",
+            "data": {
+              "confirm_acknowledge": "Figyelmeztetés elrejtése egyelőre"
+            }
+          },
+          "change_url": {
+            "title": "Átállás közösségi változatra (fork)",
+            "description": "Add meg a(z) **{name}** (`{path}`) egyik frissített közösségi forkjának URL-jét.\n\nHogy a meglévő automatizmusok ne romoljanak el, a tervrajz a jelenlegi helyén marad (`{relative_path}`), a frissítések viszont az új URL-t követik.",
+            "data": {
+              "url": "Közösségi fork URL-je"
+            }
+          },
+          "confirm_fork": {
+            "title": "Átállás megerősítése",
+            "description": "Nézd át a(z) **{name}** forkjának kompatibilitását és változásait:\n\n{fork_notice}\n\n```diff\n{diff_text}\n```",
+            "data": {
+              "fork_action": "Művelet"
+            }
+          },
+          "unpin": {
+            "title": "Tervrajz rögzítésének feloldása",
+            "description": "Biztosan feloldod a(z) **{name}** (`{path}`) rögzítését?\n\nEzután ismét az eredeti szerzőt ({source_url}) követi, és az automatikus frissítés is engedélyezett lesz.",
+            "data": {
+              "confirm_unpin": "Rögzítés feloldása és az eredeti forrás követésének folytatása"
+            }
+          }
+        },
+        "error": {
+          "missing_url": "Az URL megadása kötelező.",
+          "invalid_url": "A tervrajz URL-je érvénytelen vagy nem érhető el.",
+          "revision_capture_failed": "A tervrajz fájlját nem sikerült beolvasni az áttekintéshez. Próbáld újra.",
+          "file_changed": "A tervrajz fájlja megváltozott. Nézd át újra a jelenlegi változatot.",
+          "fork_breaking_error": "Ez a fork nem felel meg a Home Assistant {ha_version} ellenőrzésének: {error}",
+          "confirmation_required": "Megerősítés szükséges.",
+          "unpin_failed": "Nem sikerült feloldani a tervrajz rögzítését: {error}"
+        },
+        "abort": {
+          "missing_issue_data": "Hiányoznak a tervrajz hibájának szükséges adatai.",
+          "patch_failed": "Nem sikerült alkalmazni a korszerűsítő javítást: {error}",
+          "file_changed": "A tervrajz fájlja megváltozott, mielőtt a javítást alkalmazni lehetett volna: {error}",
+          "replacement_unverified": "Nem sikerült ellenőrizni a cserét. Ellenőrizd a tervrajz jelenlegi fájlját: {error}",
+          "finalize_failed": "A tervrajz fájlja telepítve van, de a javítást nem sikerült befejezni: {error}",
+          "apply_success": "A korszerűsítő javítás alkalmazva, a tervrajz rögzítve.",
+          "fork_applied": "A tervrajz követése átállt a forkra.",
+          "unpin_failed": "Nem sikerült feloldani a tervrajz rögzítését: {error}",
+          "unpinned_success": "A tervrajz rögzítése feloldva."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "missing_entity_id": {
+      "message": "Hiányzik az entity_id paraméter."
+    },
+    "invalid_entity": {
+      "message": "Érvénytelen tervrajzfrissítési entitás."
+    },
+    "not_found": {
+      "message": "Az eredeti tervrajzfájl nem található."
+    },
+    "previous_restore_recovered": {
+      "message": "Egy korábban megszakadt visszaállítás fejeződött be, ezért a kért visszaállítás nem futott le. A biztonsági mentések sorszáma megváltozott. Ellenőrizd a mentéseket, mielőtt újra próbálod."
+    },
+    "restore_verification_pending": {
+      "message": "A visszaállítás ellenőrzése folyamatban van. Lehet, hogy az aktív fájl és a számozott mentések már megváltoztak. Ne ismételd meg a visszaállítást."
+    },
+    "restore_finalization_pending": {
+      "message": "A biztonsági mentés visszaállítva. A metaadatok megerősítése folyamatban van. Ne ismételd meg a visszaállítást."
+    },
+    "success": {
+      "message": "A biztonsági mentés visszaállítása sikerült."
+    },
+    "missing_backup": {
+      "message": "Hiányzik a biztonsági mentés fájlja. Lehet, hogy az előző frissítéskor nem készült mentés."
+    },
+    "invalid_version": {
+      "message": "Érvénytelen mentéssorszám: {version}. 1 és {max_backups} közötti szám lehet."
+    },
+    "system_error": {
+      "message": "Rendszerhiba a visszaállítás közben: {error}"
+    },
+    "missing_url": {
+      "message": "Hiányzik az URL paraméter."
+    },
+    "no_coordinator": {
+      "message": "Nem található aktív koordinátor. Ellenőrizd az integráció beállítását."
+    },
+    "confirmation_required": {
+      "message": "A külső forrásból való importálást külön meg kell erősíteni. Jelöld be a megerősítő mezőt."
+    },
+    "unsupported_source": {
+      "message": "Nem támogatott forrás. Csak GitHub-, GitHub Gist-, Home Assistant Community-, GitLab-, Codeberg-, Bitbucket- és közvetlen YAML-hivatkozás használható."
+    },
+    "import_path_conflict": {
+      "message": "Ilyen nevű tervrajz már létezik egy másik forrásból ({existing_url}). Az ütközés elkerüléséhez előbb távolítsd el."
+    },
+    "invalid_content_type": {
+      "message": "Érvénytelen tartalomtípus: {content_type}. text/plain vagy YAML szükséges."
+    },
+    "invalid_yaml": {
+      "message": "Az importált fájl nem érvényes YAML-tervrajz."
+    },
+    "empty_blueprint_content": {
+      "message": "Üres tartalom érkezett"
+    },
+    "fetch_blueprint_error": {
+      "message": "Letöltési hiba: {error}"
+    },
+    "unsafe_blueprint_url": {
+      "message": "Nem biztonságos URL: {url}"
+    },
+    "unsafe_blueprint_path": {
+      "message": "A célútvonal nem biztonságos: {path}"
+    },
+    "blueprint_validation_error": {
+      "message": "Ellenőrzési hiba: {error}"
+    },
+    "import_invalid_source_type": {
+      "message": "Érvénytelen source_url típus: {type}. Szöveg szükséges."
+    }
+  },
+  "common": {
+    "auto_update_title": "Blueprints Updater: automatikus frissítés",
+    "auto_update_message": "A következő tervrajzok automatikusan frissültek:\n\n{blueprints}",
+    "update_available_short": "Frissítés érhető el",
+    "update_available": "Frissítés érhető el innen: {source_url}",
+    "update_safety_message": "Biztonsági tanács: a frissítések telepítése előtt érdemes bekapcsolni a biztonsági mentést, hogy szükség esetén vissza tudj állni.",
+    "backup_automatic_notice": "Biztonsági megjegyzés: a frissítés előtt automatikusan helyi biztonsági mentés készül, hogy szükség esetén vissza tudj állni.",
+    "usage_warning": "Figyelem: ez a frissítés [{count} futó elemet érint ({domain})]({usage_url}).",
+    "up_to_date": "Naprakész",
+    "install_error": "A tervrajz nem telepíthető: {error}. A távoli fájl hibás, ezért nem alkalmazható biztonságosan.",
+    "invalid_blueprint": "Érvénytelen tervrajz: hiányzik a „blueprint” gyökérkulcs",
+    "incompatible": "Nem kompatibilis: {errors}",
+    "validation_error": "Ellenőrzési hiba: {error}",
+    "empty_content": "Üres tartalom érkezett",
+    "yaml_syntax_error": "YAML-szintaxishiba: {error}",
+    "fetch_error": "Letöltési hiba: {error}",
+    "processing_error": "Feldolgozási hiba: {error}",
+    "auto_update_failed": "Az automatikus frissítés nem sikerült: {error}",
+    "unsafe_url": "Nem biztonságos URL: {url}",
+    "unsafe_path": "A célútvonal nem biztonságos: {path}",
+    "content_missing": "A tervrajz tartalma hiányzik vagy nem tölthető le",
+    "git_diff_title": "Kódváltozások (Git diff)",
+    "semantic_sync_notice": "Ez a tervrajz tartalmilag azonos, de szerkezeti frissítés szükséges, hogy megfeleljen az új egységes formázásnak (pl. sortörések egységesítése, metaadatok beillesztése).",
+    "breaking_risks_title": "[FIGYELEM] A MŰKÖDÉST ESETLEG MEGSZAKÍTÓ VÁLTOZÁSOK",
+    "auto_update_blocked_by_breaking_change": "A(z) {name} automatikus frissítése letiltva a működést megszakító változások miatt",
+    "risk_new_mandatory": "Új kötelező bemenet: {input}.",
+    "risk_missing_input": "A(z) {entity} entitásnál hiányzik az új verzióhoz kötelező {input} bemenet.",
+    "risk_removed_input": "A(z) {input} bemenet megszűnt, de jelenleg {count} entitás használja.",
+    "risk_selector_mismatch": "A(z) {input} választójának típusa megváltozott: {old_type} helyett {new_type} ({count} entitást érint).",
+    "risk_selector_config_changed": "A(z) {input} választójának lehetőségei vagy szűrői megváltoztak ({type} választó) ({count} entitást érint).",
+    "risk_validation_failed_blueprint": "A tervrajz új tartalma érvénytelen: {error}",
+    "risk_unknown": "Ismeretlen kockázat",
+    "risk_compatibility": "Kompatibilitási hiba ennél: {entity}: {error}",
+    "risk_system_error": "Rendszerhiba: {error}",
+    "breaking_risks_report": "A(z) {name} automatikus frissítése elővigyázatosságból letiltva. Észlelt kockázatok:\n{risks}\n\nNézd át a változásokat, és ha folytatni szeretnéd, telepítsd kézzel.",
+    "auto_update_blocked_by_system_error": "A(z) {name} automatikus frissítése szünetel, mert a kompatibilitás ellenőrzésekor váratlan hiba történt.",
+    "withdrawn_blueprint_error": "A tervrajz forrása már nem érhető el: {error}",
+    "take_control_tip": "Tipp: törlés előtt „átveheted az irányítást” a tervrajzra épülő automatizmusok, szkriptek vagy sablonentitások felett, így azok teljesen helyivé válnak."
+  }
+}
